@@ -1,0 +1,26 @@
+[workspace]
+members = [
+    "baryon-core",
+    "baryon-collision",
+    "baryon-dynamics",
+    "baryon-debugger",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+glam = { version = "0.29", features = ["serde"] }
+slotmap = { version = "1.0", features = ["serde"] }
+bitflags = { version = "2.11", features = ["serde"] }
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive", "rc"] }
+serde_json = "1.0"
+rayon = "1.12"
+eframe = "0.31"
+baryon-core = { path = "baryon-core" }
+baryon-collision = { path = "baryon-collision" }
+baryon-dynamics = { path = "baryon-dynamics" }

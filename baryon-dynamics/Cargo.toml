@@ -1,0 +1,16 @@
+[package]
+name = "baryon-dynamics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+baryon-core.workspace = true
+baryon-collision.workspace = true
+glam.workspace = true
+slotmap.workspace = true
+rayon.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

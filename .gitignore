@@ -1,15 +1,19 @@
-\.cache
-\build*
-\docs
-\baryon\Doxyfile
-\egitim
-\.vscode
-*.py
+# Rust / Cargo
+/target
+**/*.rs.bk
+*.pdb
+
+# IDE / OS
+/.vscode
+/.idea
+.DS_Store
+Thumbs.db
+
+# Local assets / scratch outputs
+/Asset
+/docs
+*.csv
+*.zip
 *.exe
 *.dll
 *.lib
-*.zip
-\docs
-imgui.ini
-out.csv
-\Asset
