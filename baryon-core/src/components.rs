@@ -63,8 +63,6 @@ impl CollisionFilter {
 pub struct Motion {
     pub linear_velocity: Vec3,
     pub angular_velocity: Vec3,
-    pub split_linear_velocity: Vec3,
-    pub split_angular_velocity: Vec3,
     pub linear_damping: f32,
     pub angular_damping: f32,
     pub gravity_scale: f32,
@@ -77,8 +75,6 @@ impl Default for Motion {
         Self {
             linear_velocity: Vec3::ZERO,
             angular_velocity: Vec3::ZERO,
-            split_linear_velocity: Vec3::ZERO,
-            split_angular_velocity: Vec3::ZERO,
             linear_damping: 0.05,
             angular_damping: 0.05,
             gravity_scale: 1.0,
@@ -126,37 +122,56 @@ impl MassProps {
         body_type: BodyType,
         locked_axes: LockAxis,
     ) {
-        if body_type != BodyType::Dynamic {
+        let all_angular = LockAxis::ANGULAR_X | LockAxis::ANGULAR_Y | LockAxis::ANGULAR_Z;
+        if body_type != BodyType::Dynamic || locked_axes.contains(all_angular) {
             self.inverse_inertia_tensor = Mat3::ZERO;
             return;
         }
         let rot = Mat3::from_quat(orientation.normalize());
-        let mut world_inv = rot * self.inverse_local_inertia_tensor * rot.transpose();
+        if !locked_axes.intersects(all_angular) {
+            self.inverse_inertia_tensor =
+                rot * self.inverse_local_inertia_tensor * rot.transpose();
+            return;
+        }
 
+        // Constrained-subspace inversion: decouple locked world axes in I_world before inverting
+        // so free subspace effective inertias match exact 1/(n^T I n) instead of (I^{-1})_{ii}.
+        let mut w_i = rot * self.local_inertia_tensor * rot.transpose();
         if locked_axes.contains(LockAxis::ANGULAR_X) {
-            world_inv.x_axis = Vec3::ZERO;
-            world_inv.y_axis.x = 0.0;
-            world_inv.z_axis.x = 0.0;
+            w_i.x_axis = Vec3::X;
+            w_i.y_axis.x = 0.0;
+            w_i.z_axis.x = 0.0;
         }
         if locked_axes.contains(LockAxis::ANGULAR_Y) {
-            world_inv.y_axis = Vec3::ZERO;
-            world_inv.x_axis.y = 0.0;
-            world_inv.z_axis.y = 0.0;
+            w_i.y_axis = Vec3::Y;
+            w_i.x_axis.y = 0.0;
+            w_i.z_axis.y = 0.0;
         }
         if locked_axes.contains(LockAxis::ANGULAR_Z) {
-            world_inv.z_axis = Vec3::ZERO;
-            world_inv.x_axis.z = 0.0;
-            world_inv.y_axis.z = 0.0;
+            w_i.z_axis = Vec3::Z;
+            w_i.x_axis.z = 0.0;
+            w_i.y_axis.z = 0.0;
         }
-        self.inverse_inertia_tensor = world_inv;
+        let mut inv = try_inverse_mat3(w_i).unwrap_or(Mat3::ZERO);
+        if locked_axes.contains(LockAxis::ANGULAR_X) {
+            inv.x_axis.x = 0.0;
+        }
+        if locked_axes.contains(LockAxis::ANGULAR_Y) {
+            inv.y_axis.y = 0.0;
+        }
+        if locked_axes.contains(LockAxis::ANGULAR_Z) {
+            inv.z_axis.z = 0.0;
+        }
+        self.inverse_inertia_tensor = inv;
     }
 }
 
-/// Surface friction and restitution properties.
+/// Surface friction, restitution, and rolling resistance properties.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Material {
     pub friction: f32,
     pub restitution: f32,
+    pub rolling_friction: f32,
 }
 
 impl Default for Material {
@@ -164,6 +179,7 @@ impl Default for Material {
         Self {
             friction: 0.4,
             restitution: 0.0,
+            rolling_friction: 0.0,
         }
     }
 }

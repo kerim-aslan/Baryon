@@ -1,92 +1,112 @@
 # Baryon Physics Engine (Rust)
 
-Baryon, tamamen güvenli (`#![forbid(unsafe_code)]`), deterministik ve modüler bir **Rust 3D fizik simülasyon motoru**dur.
+Baryon is a safe (`#![forbid(unsafe_code)]`), deterministic, modular **3D rigid-body physics engine and custom ECS** written in pure Rust.
 
 ---
 
-## Workspace Yapısı
+## Workspace Structure
 
-Proje 4 crate'ten oluşan bir Cargo Workspace olarak yapılandırılmıştır:
+The workspace is organized into 6 crates with a clean, one-way dependency graph:
 
-- **`baryon-core`**: `slotmap` tabanlı generational `BodyHandle`/`JointHandle` anahtarları, `BodyPairKey`, `glam` güvenli matematik yardımcıları, `LockAxis` (`bitflags`), 32-bit `CollisionFilter`, `SimulationSettings`, `PhysicsConstants`, `PhysicsError` (`thiserror`).
-- **`baryon-collision`**: 10 geometrik şekilli `Shape` enum'ı (`Sphere`, `Box`, `Capsule`, `Cylinder`, `Cone`, `ConvexHull`, `Triangle`, 8-bin SAH BVH'li `StaticMesh`, `Heightfield`, `Compound`), `Option<u32>` indeksli `DynamicBvh`, GJK/EPA + SAT/clipping narrowphase, 5→4 alan-maksimizasyonlu `ContactManifold` + warm-start, `raycast` / `overlap` / `sweep` sorguları.
-- **`baryon-dynamics`**: `PhysicsWorld`, `BodyDesc`/`BodyRecord`, 7 eklem tipi (`Distance`, `Revolute`, `Fixed`, `BallSocket`, `Prismatic`, `Spring`, `ConeTwist`) için ayrı `SlotMap<JointHandle, Joint>` deposu ve `body_to_joints` adjacency temizliği, SO(3) exp-map + opsiyonel RK4 jiroskopik tork integratörü, Union-Find tabanlı uyku/ada sistemi, `rayon` paralel deterministik Sequential Impulses + PCG çözücüsü, spekülatif temas + muhafazakâr CCD, döngü-güvenli hiyerarşi ve `serde` tabanlı `WorldSnapshot`.
-- **`baryon-debugger`**: `eframe` / `egui` ile sıfırdan Rust dilinde yazılmış interaktif 3D görsel hata ayıklayıcı (12 yerleşik test sahnesi, yörünge/pan/zoom kamerası, AABB/temas/normal/hız/eklem katmanları, canlı `StepProfile` profilleyici, olay günlüğü ve snapshot kaydet/yükle).
-
----
-
-## Gereksinimler
-
-- **Rust & Cargo** (2021 edition destekleyen güncel Rust araç zinciri)
+- **`baryon`**: Single-dependency facade crate re-exporting `core`, `collision`, `dynamics`, `ecs`, `glam`, and `baryon::prelude::*`, plus runnable examples under `baryon/examples/`.
+- **`baryon-ecs`**: Zero-external-ECS, `#![forbid(unsafe_code)]` Entity Component System featuring generational `Entity` handles, tightly packed SoA `SparseSet<T>` columns, type-safe read/mutable queries with `With<T>`/`Without<T>` filters, `Resources`, double-buffered `Events<E>`, deferred `Commands`, and deterministic topological `Schedule`/`SystemStage` execution.
+- **`baryon-core`**: Generation-safe `BodyHandle`/`JointHandle`/`BodyPairKey`, scale-invariant safe math helpers, `f64` SO(3) quaternion integration, `LockAxis`, 32-bit `CollisionFilter`, `SimulationSettings`, `PhysicsConstants`, and `PhysicsError`.
+- **`baryon-collision`**: Modular geometry & narrowphase (`shape/`, `narrowphase/`), 10 shape types (`Sphere`, `Box`, `Capsule`, `Cylinder`, `Cone`, `ConvexHull`, `Triangle`, 8-bin SAH BVH `StaticMesh`, `Heightfield`, nested `Compound`), active-edge ghost-collision filtering, `DynamicBvh`, GJK/EPA + SAT/clipping, 5→4 area-maximizing `ContactManifold`, and conservative-advancement `raycast`/`overlap`/`sweep` queries.
+- **`baryon-dynamics`**: ECS-backed `PhysicsWorld` (`world/`, `collision_system/`, `solver/`), 7 joint types (`Distance`, `Revolute`, `Fixed`, `BallSocket`, `Prismatic`, `Spring`, `ConeTwist`) with breakage events, zero-copy parallel integrator with optional `f64` RK4 gyroscopic torque, multi-core `DynamicBvh` broadphase, linear & **rotational CCD**, `ContactFilter` & `ContactModify` hooks, Post-Integration NGS + Newton-PCG + **Graph Coloring** intra-island parallel solver, grounded bottom-up sleep, and JSON-serializable `WorldSnapshot`.
+- **`baryon-debugger`**: Interactive 3D visual debugger built with `eframe`/`egui` (15 built-in scenes including 1000-box dense piles, 500v500 head-on collisions, and 850 m/s supersonic CCD, live `StepProfile`, event log, and snapshot save/load).
 
 ---
 
-## Kurulum, Test ve Çalıştırma
+## Quick Start
 
-### 1. Derleme ve Statik Analiz (Clippy)
-```bash
-cargo clippy --workspace --all-targets -- -D warnings
+Add `baryon` as a single dependency:
+
+```toml
+[dependencies]
+baryon = { path = "baryon" }
 ```
-
-### 2. Otomatik Test Paketi
-```bash
-cargo test --workspace
-```
-
-Test paketi 7 entegrasyon test dosyasını (25 senaryo) içerir:
-- `tunneling_tests` (CCD & spekülatif temas)
-- `tower_stability_tests` (kule stabilitesi)
-- `restitution_tests` (esneklik & sekme)
-- `sleep_tests` (uyku & uyanma)
-- `joint_breakage_tests` (eklem kırılması ve tüm 7 eklem tipi)
-- `degenerate_narrowphase_tests` (dejenere geometri & panic-free matematik)
-- `determinism_and_architecture_tests` (deterministik snapshot, paralel tutarlılık, generational handle güvenliği)
-
-### 3. 3D Görsel Hata Ayıklayıcı (`baryon-debugger`)
-```bash
-cargo run -p baryon-debugger --release
-```
-
-Kamera kontrolleri:
-- **Sol tık sürükle**: Orbit (döndür)
-- **Sağ / orta tık sürükle**: Pan (kaydır)
-- **Tekerlek**: Zoom
-
----
-
-## Minimal Kullanım Örneği
 
 ```rust
-use baryon_collision::Shape;
-use baryon_core::{BodyType, Pose};
-use baryon_dynamics::{BodyDesc, PhysicsWorld};
-use glam::Vec3;
+use baryon::prelude::*;
 
 fn main() {
-    let mut world = PhysicsWorld::default();
+    let mut world = PhysicsWorld::new();
+    world.set_acceleration_field(Vec3::new(0.0, -9.81, 0.0));
 
-    let mut ground = BodyDesc::new(Shape::Box {
-        half_extents: Vec3::new(20.0, 0.5, 20.0),
-    });
-    ground.body_type = BodyType::Static;
-    ground.pose = Pose::from_position(Vec3::new(0.0, -0.5, 0.0));
-    world.create_body(ground);
+    world
+        .create_body_desc(BodyDesc {
+            pose: Pose::from_position(Vec3::new(0.0, -0.5, 0.0)),
+            shape: Shape::Box {
+                half_extents: Vec3::new(20.0, 0.5, 20.0),
+            },
+            body_type: BodyType::Static,
+            friction: 0.6,
+            ..Default::default()
+        })
+        .unwrap();
 
-    let mut sphere = BodyDesc::new(Shape::Sphere { radius: 0.5 });
-    sphere.pose = Pose::from_position(Vec3::new(0.0, 5.0, 0.0));
-    let handle = world.create_body(sphere);
+    let sphere = world
+        .create_body_desc(BodyDesc {
+            pose: Pose::from_position(Vec3::new(0.0, 5.0, 0.0)),
+            shape: Shape::Sphere { radius: 0.5 },
+            ..Default::default()
+        })
+        .unwrap();
 
     for _ in 0..60 {
         world.step(1.0 / 60.0);
     }
 
-    let pose = world.body_pose(handle).expect("body exists");
-    println!("Sphere height: {:.3} m", pose.position.y);
+    let pos = world.body_position(sphere).unwrap();
+    println!("Sphere height: {:.3} m", pos.y);
 }
 ```
 
 ---
 
-## Lisans
+## Build, Test, Docs & Examples
 
-Bu proje **GNU General Public License v3.0 (GPLv3)** ile lisanslanmıştır. Detaylar için [LICENSE](LICENSE) dosyasına bakabilirsiniz.
+### Lint & Static Analysis
+```bash
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+### Run Test Suite
+```bash
+cargo test --workspace
+```
+
+Core integration test suites:
+- `baryon-ecs/tests/`: `entity_storage_query_tests`, `resource_event_command_schedule_tests`, `determinism_and_edge_cases_tests`
+- `baryon-core/tests/`: `core_foundation_tests`
+- `baryon-collision/tests/`: `collision_verification_tests`
+- `baryon-dynamics/tests/`: `integrator_and_newtonian`, `contact_friction_restitution`, `joints_and_chains`, `stacking_ccd_and_sleep`, `determinism_queries_hierarchy`
+- `baryon/tests/`: `facade_api`, `performance_stress` (`--release -- --ignored --nocapture`)
+
+### Generate API Documentation
+```bash
+cargo doc --workspace --no-deps
+```
+
+### Run Examples
+```bash
+cargo run -p baryon --example basic_stacking
+cargo run -p baryon --example ecs_integration
+cargo run -p baryon --example contact_hooks_and_ccd
+```
+
+### Launch 3D Visual Debugger
+```bash
+cargo run -p baryon-debugger --release
+```
+
+Camera controls:
+- **Left-drag**: Orbit
+- **Right / middle-drag**: Pan
+- **Scroll wheel**: Zoom
+
+---
+
+## License
+
+Licensed under **GNU General Public License v3.0 (GPLv3)**. See [LICENSE](LICENSE) for details.

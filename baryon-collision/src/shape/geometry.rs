@@ -1,700 +1,8 @@
+use super::{CompoundChild, Shape, SupportingFace, MAX_SUPPORTING_FACE_VERTS};
 use crate::aabb::Aabb;
 use baryon_core::{try_normalize_vec3, PhysicsError, Pose};
 use glam::{Mat3, Vec3};
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::f32::consts::{FRAC_1_SQRT_2, PI, TAU};
-use std::sync::Arc;
-
-type QuantizedEdgeKey = ([i64; 3], [i64; 3]);
-type EdgeAdjacencyMap = BTreeMap<QuantizedEdgeKey, Vec<(usize, Vec3)>>;
-
-/// Bitmask flags indicating which edges of a triangle are convex/boundary (active).
-/// Inactive (flat or concave internal) edges suppress ghost collisions.
-pub const ACTIVE_EDGE_01: u8 = 0b001;
-pub const ACTIVE_EDGE_12: u8 = 0b010;
-pub const ACTIVE_EDGE_20: u8 = 0b100;
-pub const ACTIVE_EDGES_ALL: u8 = 0b111;
-
-/// Maximum vertices in a stack-allocated supporting face polygon.
-pub const MAX_SUPPORTING_FACE_VERTS: usize = 16;
-
-/// Stack-allocated supporting face (point, segment, or convex CCW polygon) in world space.
-#[derive(Debug, Clone, Copy)]
-pub struct SupportingFace {
-    pub vertices: [Vec3; MAX_SUPPORTING_FACE_VERTS],
-    pub count: usize,
-    pub face_id: u32,
-}
-
-impl Default for SupportingFace {
-    fn default() -> Self {
-        Self {
-            vertices: [Vec3::ZERO; MAX_SUPPORTING_FACE_VERTS],
-            count: 0,
-            face_id: 0,
-        }
-    }
-}
-
-impl SupportingFace {
-    #[inline]
-    #[must_use]
-    pub fn as_slice(&self) -> &[Vec3] {
-        &self.vertices[..self.count]
-    }
-
-    #[inline]
-    pub fn push(&mut self, v: Vec3) {
-        if self.count < MAX_SUPPORTING_FACE_VERTS {
-            self.vertices[self.count] = v;
-            self.count += 1;
-        }
-    }
-}
-
-/// Triangle primitive in local coordinates.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct Triangle {
-    pub v0: Vec3,
-    pub v1: Vec3,
-    pub v2: Vec3,
-}
-
-impl Triangle {
-    #[inline]
-    #[must_use]
-    pub const fn new(v0: Vec3, v1: Vec3, v2: Vec3) -> Self {
-        Self { v0, v1, v2 }
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn bounds(&self) -> Aabb {
-        Aabb::new(
-            self.v0.min(self.v1).min(self.v2),
-            self.v0.max(self.v1).max(self.v2),
-        )
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct MeshTriangleData {
-    tri: Triangle,
-    bounds: Aabb,
-    centroid: Vec3,
-    active_edges: u8,
-}
-
-/// Quantized vertex key for topological edge welding when computing active edges.
-#[inline]
-fn quantize_vertex(v: Vec3) -> [i64; 3] {
-    [
-        (v.x * 10_000.0).round() as i64,
-        (v.y * 10_000.0).round() as i64,
-        (v.z * 10_000.0).round() as i64,
-    ]
-}
-
-#[inline]
-fn edge_key(a: [i64; 3], b: [i64; 3]) -> ([i64; 3], [i64; 3]) {
-    if a <= b {
-        (a, b)
-    } else {
-        (b, a)
-    }
-}
-
-/// Determines whether edge `(v_start -> v_end)` of a triangle with outward unit normal `n_self`
-/// forms a convex ridge with an adjacent triangle whose unit normal is `n_adj`.
-#[inline]
-fn is_convex_dihedral(v_start: Vec3, v_end: Vec3, n_self: Vec3, n_adj: Vec3) -> bool {
-    let edge_vec = v_end - v_start;
-    let outward_in_plane = edge_vec.cross(n_self);
-    let len_sq = outward_in_plane.length_squared();
-    if len_sq <= 1e-12 {
-        return false;
-    }
-    let outward_unit = outward_in_plane * len_sq.sqrt().recip();
-    // Positive dot means n_adj tilts *away* from the plane (convex ridge > ~1 deg).
-    // Near-zero (flat) or negative (concave valley) is an inactive internal edge.
-    n_adj.dot(outward_unit) > 0.0175
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct MeshBvhNode {
-    bounds: Aabb,
-    left_first: u32,
-    tri_count: u32,
-}
-
-/// Static triangle mesh with an 8-bin SAH bounding volume hierarchy.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct StaticMeshData {
-    triangles: Vec<MeshTriangleData>,
-    nodes: Vec<MeshBvhNode>,
-    bounds: Aabb,
-}
-
-impl StaticMeshData {
-    /// Builds a static mesh and SAH BVH from vertex and index buffers.
-    pub fn new(vertices: &[Vec3], indices: &[u32]) -> Result<Self, PhysicsError> {
-        if vertices.iter().any(|v| !v.is_finite()) {
-            return Err(PhysicsError::DegenerateGeometry);
-        }
-        let mut triangles = Vec::with_capacity(indices.len() / 3);
-        let mut min_b = Vec3::splat(1e10);
-        let mut max_b = Vec3::splat(-1e10);
-
-        for &[c0, c1, c2] in indices.as_chunks::<3>().0 {
-            let (i0, i1, i2) = (c0 as usize, c1 as usize, c2 as usize);
-            let (&v0, &v1, &v2) = match (vertices.get(i0), vertices.get(i1), vertices.get(i2)) {
-                (Some(a), Some(b), Some(c)) => (a, b, c),
-                _ => return Err(PhysicsError::InvalidValue("mesh index out of bounds")),
-            };
-            let tri = Triangle::new(v0, v1, v2);
-            let tb = tri.bounds();
-            let centroid = (v0 + v1 + v2) * (1.0 / 3.0);
-            min_b = min_b.min(tb.min);
-            max_b = max_b.max(tb.max);
-            triangles.push(MeshTriangleData {
-                tri,
-                bounds: tb,
-                centroid,
-                active_edges: ACTIVE_EDGES_ALL,
-            });
-        }
-
-        if triangles.is_empty() {
-            return Ok(Self {
-                triangles,
-                nodes: Vec::new(),
-                bounds: Aabb::default(),
-            });
-        }
-
-        // Precompute active-edge bitmasks from deterministic edge adjacency (BTreeMap).
-        // Inactive edges (flat or concave internal seams) suppress ghost collisions.
-        let mut edge_map: EdgeAdjacencyMap = BTreeMap::new();
-        let mut face_normals: Vec<Option<Vec3>> = Vec::with_capacity(triangles.len());
-        for (t_idx, td) in triangles.iter().enumerate() {
-            let n = try_normalize_vec3((td.tri.v1 - td.tri.v0).cross(td.tri.v2 - td.tri.v0));
-            face_normals.push(n);
-            if let Some(normal) = n {
-                let q0 = quantize_vertex(td.tri.v0);
-                let q1 = quantize_vertex(td.tri.v1);
-                let q2 = quantize_vertex(td.tri.v2);
-                edge_map.entry(edge_key(q0, q1)).or_default().push((t_idx, normal));
-                edge_map.entry(edge_key(q1, q2)).or_default().push((t_idx, normal));
-                edge_map.entry(edge_key(q2, q0)).or_default().push((t_idx, normal));
-            }
-        }
-        for (t_idx, td) in triangles.iter_mut().enumerate() {
-            let Some(n_self) = face_normals[t_idx] else {
-                td.active_edges = 0;
-                continue;
-            };
-            let q = [
-                quantize_vertex(td.tri.v0),
-                quantize_vertex(td.tri.v1),
-                quantize_vertex(td.tri.v2),
-            ];
-            let edges = [
-                (td.tri.v0, td.tri.v1, edge_key(q[0], q[1]), ACTIVE_EDGE_01),
-                (td.tri.v1, td.tri.v2, edge_key(q[1], q[2]), ACTIVE_EDGE_12),
-                (td.tri.v2, td.tri.v0, edge_key(q[2], q[0]), ACTIVE_EDGE_20),
-            ];
-            let mut mask = 0u8;
-            for (vs, ve, key, bit) in edges {
-                let Some(neighbors) = edge_map.get(&key) else {
-                    mask |= bit;
-                    continue;
-                };
-                let mut has_neighbor = false;
-                let mut any_convex = false;
-                for &(n_idx, n_adj) in neighbors {
-                    if n_idx == t_idx {
-                        continue;
-                    }
-                    has_neighbor = true;
-                    if is_convex_dihedral(vs, ve, n_self, n_adj) {
-                        any_convex = true;
-                    }
-                }
-                if !has_neighbor || any_convex {
-                    mask |= bit;
-                }
-            }
-            td.active_edges = mask;
-        }
-
-        let bounds = Aabb::new(min_b, max_b);
-        let mut nodes = Vec::with_capacity(triangles.len() * 2);
-        nodes.push(MeshBvhNode {
-            bounds,
-            left_first: 0,
-            tri_count: triangles.len() as u32,
-        });
-
-        let mut mesh = Self {
-            triangles,
-            nodes,
-            bounds,
-        };
-        mesh.subdivide(0);
-        Ok(mesh)
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn bounds(&self) -> Aabb {
-        self.bounds
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn triangle_count(&self) -> usize {
-        self.triangles.len()
-    }
-
-    pub fn query_triangles(&self, target_aabb: &Aabb, mut callback: impl FnMut(&Triangle)) {
-        self.query_triangles_with_edges(target_aabb, |tri, _| callback(tri));
-    }
-
-    pub fn query_triangles_with_edges(
-        &self,
-        target_aabb: &Aabb,
-        mut callback: impl FnMut(&Triangle, u8),
-    ) {
-        if self.nodes.is_empty() || !self.bounds.intersects(target_aabb) {
-            return;
-        }
-        let mut stack = [0u32; 128];
-        let mut sp = 1usize;
-        stack[0] = 0u32;
-        while sp > 0 {
-            sp -= 1;
-            let node_idx = stack[sp];
-            let node = &self.nodes[node_idx as usize];
-            if !node.bounds.intersects(target_aabb) {
-                continue;
-            }
-            if node.tri_count > 0 {
-                let start = node.left_first as usize;
-                let end = start + node.tri_count as usize;
-                for td in &self.triangles[start..end] {
-                    if td.bounds.intersects(target_aabb) {
-                        callback(&td.tri, td.active_edges);
-                    }
-                }
-            } else if sp + 2 <= stack.len() {
-                stack[sp] = node.left_first;
-                stack[sp + 1] = node.left_first + 1;
-                sp += 2;
-            }
-        }
-    }
-
-    fn update_node_bounds(&mut self, node_idx: usize) {
-        let first = self.nodes[node_idx].left_first as usize;
-        let count = self.nodes[node_idx].tri_count as usize;
-        let mut min_b = Vec3::splat(1e10);
-        let mut max_b = Vec3::splat(-1e10);
-        for td in &self.triangles[first..first + count] {
-            min_b = min_b.min(td.bounds.min);
-            max_b = max_b.max(td.bounds.max);
-        }
-        self.nodes[node_idx].bounds = Aabb::new(min_b, max_b);
-    }
-
-    fn subdivide(&mut self, node_idx: usize) {
-        let first = self.nodes[node_idx].left_first as usize;
-        let count = self.nodes[node_idx].tri_count as usize;
-        if count <= 4 {
-            return;
-        }
-
-        let mut c_min = Vec3::splat(1e10);
-        let mut c_max = Vec3::splat(-1e10);
-        for td in &self.triangles[first..first + count] {
-            c_min = c_min.min(td.centroid);
-            c_max = c_max.max(td.centroid);
-        }
-
-        let extent = c_max - c_min;
-        let mut axis = 0usize;
-        if extent.y > extent.x {
-            axis = 1;
-        }
-        if extent.z > extent[axis] {
-            axis = 2;
-        }
-
-        let axis_min = c_min[axis];
-        let axis_extent = extent[axis];
-        if axis_extent < 1e-6 {
-            return;
-        }
-
-        const K_BINS: usize = 8;
-        #[derive(Clone, Copy)]
-        struct Bin {
-            bounds: Aabb,
-            count: u32,
-        }
-        let mut bins = [Bin {
-            bounds: Aabb::EMPTY,
-            count: 0,
-        }; K_BINS];
-
-        let inv_extent = K_BINS as f32 / axis_extent;
-        for td in &self.triangles[first..first + count] {
-            let b = (((td.centroid[axis] - axis_min) * inv_extent) as isize)
-                .clamp(0, (K_BINS - 1) as isize) as usize;
-            bins[b].count += 1;
-            bins[b].bounds.merge(&td.bounds);
-        }
-
-        let mut left_area = [0.0_f32; K_BINS - 1];
-        let mut left_count = [0_u32; K_BINS - 1];
-        let mut acc_l = Aabb::EMPTY;
-        let mut sum_l = 0_u32;
-        for i in 0..(K_BINS - 1) {
-            if bins[i].count > 0 {
-                acc_l.merge(&bins[i].bounds);
-                sum_l += bins[i].count;
-            }
-            left_count[i] = sum_l;
-            left_area[i] = if sum_l > 0 { acc_l.surface_area() } else { 0.0 };
-        }
-
-        let mut best_cost = 1e30_f32;
-        let mut best_split = -1_isize;
-        let mut acc_r = Aabb::EMPTY;
-        let mut sum_r = 0_u32;
-        for i in (1..K_BINS).rev() {
-            if bins[i].count > 0 {
-                acc_r.merge(&bins[i].bounds);
-                sum_r += bins[i].count;
-            }
-            let lc = left_count[i - 1];
-            if lc > 0 && sum_r > 0 {
-                let cost = (lc as f32) * left_area[i - 1] + (sum_r as f32) * acc_r.surface_area();
-                if cost < best_cost {
-                    best_cost = cost;
-                    best_split = i as isize;
-                }
-            }
-        }
-
-        let split_pos = if best_split > 0 {
-            axis_min + (best_split as f32) * axis_extent / (K_BINS as f32)
-        } else {
-            axis_min + axis_extent * 0.5
-        };
-
-        let mut i = first;
-        let mut j = first + count - 1;
-        while i <= j {
-            if self.triangles[i].centroid[axis] < split_pos {
-                i += 1;
-            } else {
-                self.triangles.swap(i, j);
-                if j == 0 {
-                    break;
-                }
-                j -= 1;
-            }
-        }
-
-        let mut left_cnt = i - first;
-        if left_cnt == 0 || left_cnt == count {
-            left_cnt = count / 2;
-        }
-
-        let left_child_idx = self.nodes.len() as u32;
-        self.nodes.push(MeshBvhNode {
-            bounds: Aabb::default(),
-            left_first: first as u32,
-            tri_count: left_cnt as u32,
-        });
-        self.nodes.push(MeshBvhNode {
-            bounds: Aabb::default(),
-            left_first: (first + left_cnt) as u32,
-            tri_count: (count - left_cnt) as u32,
-        });
-
-        self.nodes[node_idx].left_first = left_child_idx;
-        self.nodes[node_idx].tri_count = 0;
-
-        self.update_node_bounds(left_child_idx as usize);
-        self.update_node_bounds(left_child_idx as usize + 1);
-        self.subdivide(left_child_idx as usize);
-        self.subdivide(left_child_idx as usize + 1);
-    }
-}
-
-/// Grid-sampled heightfield terrain shape.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct HeightfieldData {
-    width_samples: usize,
-    length_samples: usize,
-    cell_size: f32,
-    heights: Vec<f32>,
-    bounds: Aabb,
-    centered: bool,
-}
-
-impl HeightfieldData {
-    #[must_use]
-    pub fn new(
-        nx: usize,
-        nz: usize,
-        cell_size: f32,
-        mut heights: Vec<f32>,
-        centered: bool,
-    ) -> Self {
-        let width_samples = nx.max(2);
-        let length_samples = nz.max(2);
-        let cell_size = if cell_size.is_finite() && cell_size > 1e-4 {
-            cell_size
-        } else {
-            1.0
-        };
-        let required = width_samples * length_samples;
-        if heights.len() < required {
-            heights.resize(required, 0.0);
-        }
-        for h in &mut heights {
-            if !h.is_finite() {
-                *h = 0.0;
-            }
-        }
-
-        let mut min_h = 1e10_f32;
-        let mut max_h = -1e10_f32;
-        for &h in &heights {
-            min_h = min_h.min(h);
-            max_h = max_h.max(h);
-        }
-        if min_h > max_h {
-            min_h = 0.0;
-            max_h = 0.0;
-        }
-
-        let total_w = (width_samples - 1) as f32 * cell_size;
-        let total_l = (length_samples - 1) as f32 * cell_size;
-        let bounds = if centered {
-            let hw = total_w * 0.5;
-            let hl = total_l * 0.5;
-            Aabb::new(Vec3::new(-hw, min_h, -hl), Vec3::new(hw, max_h, hl))
-        } else {
-            Aabb::new(Vec3::new(0.0, min_h, 0.0), Vec3::new(total_w, max_h, total_l))
-        };
-
-        Self {
-            width_samples,
-            length_samples,
-            cell_size,
-            heights,
-            bounds,
-            centered,
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn bounds(&self) -> Aabb {
-        self.bounds
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn width_samples(&self) -> usize {
-        self.width_samples
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn length_samples(&self) -> usize {
-        self.length_samples
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn cell_size(&self) -> f32 {
-        self.cell_size
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn is_centered(&self) -> bool {
-        self.centered
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn get_height(&self, x: usize, z: usize) -> f32 {
-        let cx = x.min(self.width_samples - 1);
-        let cz = z.min(self.length_samples - 1);
-        self.heights[cz * self.width_samples + cx]
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn get_vertex(&self, x: usize, z: usize) -> Vec3 {
-        let h = self.get_height(x, z);
-        let total_w = (self.width_samples - 1) as f32 * self.cell_size;
-        let total_l = (self.length_samples - 1) as f32 * self.cell_size;
-        let mut vx = x as f32 * self.cell_size;
-        let mut vz = z as f32 * self.cell_size;
-        if self.centered {
-            vx -= total_w * 0.5;
-            vz -= total_l * 0.5;
-        }
-        Vec3::new(vx, h, vz)
-    }
-
-    pub fn query_triangles(&self, target_aabb: &Aabb, mut callback: impl FnMut(&Triangle)) {
-        self.query_triangles_with_edges(target_aabb, |tri, _| callback(tri));
-    }
-
-    pub fn query_triangles_with_edges(
-        &self,
-        target_aabb: &Aabb,
-        mut callback: impl FnMut(&Triangle, u8),
-    ) {
-        if !self.bounds.intersects(target_aabb) {
-            return;
-        }
-        let total_w = (self.width_samples - 1) as f32 * self.cell_size;
-        let total_l = (self.length_samples - 1) as f32 * self.cell_size;
-        let offset_x = if self.centered { total_w * 0.5 } else { 0.0 };
-        let offset_z = if self.centered { total_l * 0.5 } else { 0.0 };
-
-        let max_i = (self.width_samples - 2) as isize;
-        let max_j = (self.length_samples - 2) as isize;
-
-        let i0 = (((target_aabb.min.x + offset_x) / self.cell_size).floor() as isize).clamp(0, max_i)
-            as usize;
-        let i1 = (((target_aabb.max.x + offset_x) / self.cell_size).floor() as isize).clamp(0, max_i)
-            as usize;
-        let j0 = (((target_aabb.min.z + offset_z) / self.cell_size).floor() as isize).clamp(0, max_j)
-            as usize;
-        let j1 = (((target_aabb.max.z + offset_z) / self.cell_size).floor() as isize).clamp(0, max_j)
-            as usize;
-
-        let cell_normals = |ci: usize, cj: usize| -> (Option<Vec3>, Option<Vec3>) {
-            let v00 = self.get_vertex(ci, cj);
-            let v10 = self.get_vertex(ci + 1, cj);
-            let v01 = self.get_vertex(ci, cj + 1);
-            let v11 = self.get_vertex(ci + 1, cj + 1);
-            let n1 = try_normalize_vec3((v01 - v00).cross(v11 - v00));
-            let n2 = try_normalize_vec3((v11 - v00).cross(v10 - v00));
-            (n1, n2)
-        };
-
-        for j in j0..=j1 {
-            for i in i0..=i1 {
-                let p00 = self.get_vertex(i, j);
-                let p10 = self.get_vertex(i + 1, j);
-                let p01 = self.get_vertex(i, j + 1);
-                let p11 = self.get_vertex(i + 1, j + 1);
-
-                let tri1 = Triangle::new(p00, p01, p11);
-                let tri2 = Triangle::new(p00, p11, p10);
-                let n1_opt = try_normalize_vec3((p01 - p00).cross(p11 - p00));
-                let n2_opt = try_normalize_vec3((p11 - p00).cross(p10 - p00));
-
-                if target_aabb.intersects(&tri1.bounds()) {
-                    let mut mask = 0u8;
-                    if let Some(n1) = n1_opt {
-                        // Edge 01: p00 -> p01 (shared with cell (i-1, j) tri2)
-                        if i == 0
-                            || cell_normals(i - 1, j)
-                                .1
-                                .is_none_or(|na| is_convex_dihedral(p00, p01, n1, na))
-                        {
-                            mask |= ACTIVE_EDGE_01;
-                        }
-                        // Edge 12: p01 -> p11 (shared with cell (i, j+1) tri2)
-                        if j + 1 >= self.length_samples - 1
-                            || cell_normals(i, j + 1)
-                                .1
-                                .is_none_or(|na| is_convex_dihedral(p01, p11, n1, na))
-                        {
-                            mask |= ACTIVE_EDGE_12;
-                        }
-                        // Edge 20: p11 -> p00 (diagonal shared with tri2 in same cell)
-                        if n2_opt.is_none_or(|na| is_convex_dihedral(p11, p00, n1, na)) {
-                            mask |= ACTIVE_EDGE_20;
-                        }
-                    }
-                    callback(&tri1, mask);
-                }
-
-                if target_aabb.intersects(&tri2.bounds()) {
-                    let mut mask = 0u8;
-                    if let Some(n2) = n2_opt {
-                        // Edge 01: p00 -> p11 (diagonal shared with tri1)
-                        if n1_opt.is_none_or(|na| is_convex_dihedral(p00, p11, n2, na)) {
-                            mask |= ACTIVE_EDGE_01;
-                        }
-                        // Edge 12: p11 -> p10 (shared with cell (i+1, j) tri1)
-                        if i + 1 >= self.width_samples - 1
-                            || cell_normals(i + 1, j)
-                                .0
-                                .is_none_or(|na| is_convex_dihedral(p11, p10, n2, na))
-                        {
-                            mask |= ACTIVE_EDGE_12;
-                        }
-                        // Edge 20: p10 -> p00 (shared with cell (i, j-1) tri1)
-                        if j == 0
-                            || cell_normals(i, j - 1)
-                                .0
-                                .is_none_or(|na| is_convex_dihedral(p10, p00, n2, na))
-                        {
-                            mask |= ACTIVE_EDGE_20;
-                        }
-                    }
-                    callback(&tri2, mask);
-                }
-            }
-        }
-    }
-}
-
-/// Child entry inside a `Shape::Compound`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CompoundChild {
-    pub shape: Box<Shape>,
-    pub local_pose: Pose,
-}
-
-impl CompoundChild {
-    #[must_use]
-    pub fn new(shape: Shape, local_pose: Pose) -> Self {
-        Self {
-            shape: Box::new(shape),
-            local_pose,
-        }
-    }
-}
-
-/// Exhaustive collision shape representation.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum Shape {
-    Sphere { radius: f32 },
-    Box { half_extents: Vec3 },
-    Capsule { radius: f32, height: f32 },
-    Cylinder { radius: f32, half_height: f32 },
-    Cone { radius: f32, height: f32 },
-    ConvexHull { vertices: Vec<Vec3> },
-    Triangle(Triangle),
-    StaticMesh(Arc<StaticMeshData>),
-    Heightfield(Arc<HeightfieldData>),
-    Compound(Vec<CompoundChild>),
-}
 
 impl Shape {
     #[inline]
@@ -841,6 +149,7 @@ impl Shape {
                 half_height,
             } => PI * radius * radius * (half_height * 2.0),
             Self::Cone { radius, height } => (1.0 / 3.0) * PI * radius * radius * height,
+            Self::Compound(children) => children.iter().map(|c| c.shape.volume_estimate()).sum(),
             Self::Heightfield(_) | Self::StaticMesh(_) => 0.0,
             _ => 1.0,
         }
@@ -851,16 +160,17 @@ impl Shape {
         if !mass.is_finite() || mass <= 0.0 {
             return Mat3::IDENTITY;
         }
+        const MIN_I: f32 = 1e-7;
         match self {
             Self::Sphere { radius } => {
-                let val = (0.4 * mass * radius * radius).max(1e-4);
+                let val = (0.4 * mass * radius * radius).max(MIN_I);
                 Mat3::from_diagonal(Vec3::splat(val))
             }
             Self::Box { half_extents } => {
                 let size = *half_extents * 2.0;
-                let ix = ((1.0 / 12.0) * mass * (size.y * size.y + size.z * size.z)).max(1e-6);
-                let iy = ((1.0 / 12.0) * mass * (size.x * size.x + size.z * size.z)).max(1e-6);
-                let iz = ((1.0 / 12.0) * mass * (size.x * size.x + size.y * size.y)).max(1e-6);
+                let ix = ((1.0 / 12.0) * mass * (size.y * size.y + size.z * size.z)).max(MIN_I);
+                let iy = ((1.0 / 12.0) * mass * (size.x * size.x + size.z * size.z)).max(MIN_I);
+                let iz = ((1.0 / 12.0) * mass * (size.x * size.x + size.y * size.y)).max(MIN_I);
                 Mat3::from_diagonal(Vec3::new(ix, iy, iz))
             }
             Self::Capsule { radius, height } => {
@@ -871,7 +181,7 @@ impl Shape {
                 let ix = cyl_mass * ((1.0 / 12.0) * h * h + 0.25 * r * r)
                     + cap_mass * (0.4 * r * r + (3.0 / 8.0) * h * r + 0.25 * h * h);
                 let iy = 0.5 * cyl_mass * r * r + 0.4 * cap_mass * r * r;
-                Mat3::from_diagonal(Vec3::new(ix.max(1e-4), iy.max(1e-4), ix.max(1e-4)))
+                Mat3::from_diagonal(Vec3::new(ix.max(MIN_I), iy.max(MIN_I), ix.max(MIN_I)))
             }
             Self::Cylinder {
                 radius,
@@ -879,37 +189,61 @@ impl Shape {
             } => {
                 let r = *radius;
                 let h = half_height * 2.0;
-                let mut ixz = (1.0 / 12.0) * mass * (3.0 * r * r + h * h);
-                let mut iy = 0.5 * mass * r * r;
-                if ixz < 1e-4 {
-                    ixz = 1.0;
-                }
-                if iy < 1e-4 {
-                    iy = 1.0;
-                }
+                let ixz = ((1.0 / 12.0) * mass * (3.0 * r * r + h * h)).max(MIN_I);
+                let iy = (0.5 * mass * r * r).max(MIN_I);
                 Mat3::from_diagonal(Vec3::new(ixz, iy, ixz))
             }
             Self::Cone { radius, height } => {
                 let r = *radius;
                 let h = *height;
-                let mut ixz = (3.0 / 20.0) * mass * (r * r + 0.25 * h * h);
-                let mut iy = 0.3 * mass * r * r;
-                if ixz < 1e-4 {
-                    ixz = 1.0;
-                }
-                if iy < 1e-4 {
-                    iy = 1.0;
-                }
+                let ixz = ((3.0 / 20.0) * mass * (r * r + 0.25 * h * h)).max(MIN_I);
+                let iy = (0.3 * mass * r * r).max(MIN_I);
                 Mat3::from_diagonal(Vec3::new(ixz, iy, ixz))
+            }
+            Self::ConvexHull { vertices } => {
+                if vertices.len() >= 4 {
+                    let n = vertices.len() as f32;
+                    let centroid: Vec3 = vertices.iter().copied().sum::<Vec3>() / n;
+                    let m_v = mass / n;
+                    let mut i_xx = 0.0_f32;
+                    let mut i_yy = 0.0_f32;
+                    let mut i_zz = 0.0_f32;
+                    let mut i_xy = 0.0_f32;
+                    let mut i_xz = 0.0_f32;
+                    let mut i_yz = 0.0_f32;
+                    for &v in vertices {
+                        let d = v - centroid;
+                        i_xx += m_v * (d.y * d.y + d.z * d.z);
+                        i_yy += m_v * (d.x * d.x + d.z * d.z);
+                        i_zz += m_v * (d.x * d.x + d.y * d.y);
+                        i_xy -= m_v * d.x * d.y;
+                        i_xz -= m_v * d.x * d.z;
+                        i_yz -= m_v * d.y * d.z;
+                    }
+                    let mat = Mat3::from_cols(
+                        Vec3::new(i_xx.max(MIN_I), i_xy, i_xz),
+                        Vec3::new(i_xy, i_yy.max(MIN_I), i_yz),
+                        Vec3::new(i_xz, i_yz, i_zz.max(MIN_I)),
+                    );
+                    if baryon_core::try_inverse_mat3(mat).is_some() {
+                        return mat;
+                    }
+                }
+                let local_aabb = self.compute_local_aabb();
+                let size = local_aabb.max - local_aabb.min;
+                let ix = ((1.0 / 12.0) * mass * (size.y * size.y + size.z * size.z)).max(MIN_I);
+                let iy = ((1.0 / 12.0) * mass * (size.x * size.x + size.z * size.z)).max(MIN_I);
+                let iz = ((1.0 / 12.0) * mass * (size.x * size.x + size.y * size.y)).max(MIN_I);
+                Mat3::from_diagonal(Vec3::new(ix, iy, iz))
             }
             Self::Heightfield(_) | Self::StaticMesh(_) => Mat3::IDENTITY,
             Self::Compound(children) => compute_compound_inertia(children, mass),
             _ => {
                 let local_aabb = self.compute_local_aabb();
                 let size = local_aabb.max - local_aabb.min;
-                let ix = ((1.0 / 12.0) * mass * (size.y * size.y + size.z * size.z)).max(1e-4);
-                let iy = ((1.0 / 12.0) * mass * (size.x * size.x + size.z * size.z)).max(1e-4);
-                let iz = ((1.0 / 12.0) * mass * (size.x * size.x + size.y * size.y)).max(1e-4);
+                let ix = ((1.0 / 12.0) * mass * (size.y * size.y + size.z * size.z)).max(MIN_I);
+                let iy = ((1.0 / 12.0) * mass * (size.x * size.x + size.z * size.z)).max(MIN_I);
+                let iz = ((1.0 / 12.0) * mass * (size.x * size.x + size.y * size.y)).max(MIN_I);
                 Mat3::from_diagonal(Vec3::new(ix, iy, iz))
             }
         }
@@ -1324,20 +658,12 @@ fn compute_compound_inertia(children: &[CompoundChild], total_mass: f32) -> Mat3
     }
 
     let mut total_vol = 0.0_f32;
-    let mut weighted_sum = Vec3::ZERO;
     let mut volumes = Vec::with_capacity(children.len());
     for child in children {
         let vol = child.shape.volume_estimate();
         volumes.push(vol);
         total_vol += vol;
-        weighted_sum += child.local_pose.position * vol;
     }
-
-    let com = if total_vol > 1e-8 {
-        weighted_sum / total_vol
-    } else {
-        Vec3::ZERO
-    };
 
     let mut total_i = Mat3::ZERO;
     for (i, child) in children.iter().enumerate() {
@@ -1350,7 +676,8 @@ fn compute_compound_inertia(children: &[CompoundChild], total_mass: f32) -> Mat3
         let r = child.local_pose.orientation_matrix();
         let i_rot = r * i_local * r.transpose();
 
-        let d = child.local_pose.position - com;
+        // Parallel Axis Theorem relative to the body's local origin Vec3::ZERO.
+        let d = child.local_pose.position;
         let parallel_axis = Mat3::from_cols(
             Vec3::new(
                 m_i * (d.y * d.y + d.z * d.z),

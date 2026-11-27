@@ -9,4 +9,5 @@ baryon-core.workspace = true
 baryon-collision.workspace = true
 baryon-dynamics.workspace = true
 glam.workspace = true
-eframe.workspace = true
+nimbus = { git = "https://github.com/Jixoid/Nimbus" }
+nimbus_rhi = { git = "https://github.com/Jixoid/Nimbus" }

@@ -11,5 +11,8 @@ pub use components::{BodyState, BodyType, CollisionFilter, Linkage, LockAxis, Ma
 pub use constants::PhysicsConstants;
 pub use error::PhysicsError;
 pub use handles::{BodyHandle, BodyPairKey, JointHandle};
-pub use math::{safe_div_vec3, try_inverse_mat3, try_normalize_quat, try_normalize_vec3, Pose};
+pub use math::{
+    integrate_quat_delta, safe_div_vec3, try_inverse_mat3, try_normalize_quat, try_normalize_vec3,
+    Pose,
+};
 pub use settings::SimulationSettings;

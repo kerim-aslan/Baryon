@@ -35,7 +35,7 @@ impl Default for SimulationSettings {
             enable_substepping: false,
             substep_count: 1,
             enable_speculative_contacts: false,
-            max_speculative_distance: 15.0,
+            max_speculative_distance: 2.0,
             enable_gyroscopic_torque: false,
             thread_count: 1,
         }

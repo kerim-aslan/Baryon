@@ -1,10 +1,13 @@
 [workspace]
 members = [
+    "baryon",
     "baryon-core",
     "baryon-collision",
     "baryon-dynamics",
     "baryon-debugger",
+    "baryon-ecs",
 ]
+exclude = ["e2e"]
 resolver = "2"
 
 [workspace.package]
@@ -20,7 +23,7 @@ thiserror = "2.0"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 rayon = "1.12"
-eframe = "0.31"
 baryon-core = { path = "baryon-core" }
 baryon-collision = { path = "baryon-collision" }
 baryon-dynamics = { path = "baryon-dynamics" }
+baryon-ecs = { path = "baryon-ecs" }

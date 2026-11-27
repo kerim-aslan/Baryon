@@ -49,6 +49,14 @@ pub struct ContactManifold {
     pub is_trigger_pair: bool,
     pub contacts: [ContactPoint; 4],
     pub contact_count: usize,
+    #[serde(default)]
+    pub friction_override: Option<f32>,
+    #[serde(default)]
+    pub restitution_override: Option<f32>,
+    #[serde(default)]
+    pub rolling_friction_override: Option<f32>,
+    #[serde(default)]
+    pub tangent_velocity: Vec3,
 }
 
 impl ContactManifold {
@@ -64,6 +72,10 @@ impl ContactManifold {
             is_trigger_pair: false,
             contacts: [ContactPoint::default(); 4],
             contact_count: 0,
+            friction_override: None,
+            restitution_override: None,
+            rolling_friction_override: None,
+            tangent_velocity: Vec3::ZERO,
         }
     }
 
@@ -274,9 +286,11 @@ impl ContactManifold {
 
             if let Some(bm) = best_match {
                 used_old[bm] = true;
+                let old_t = old.tangent1 * old.contacts[bm].tangent_impulse1
+                    + old.tangent2 * old.contacts[bm].tangent_impulse2;
                 new_cp.normal_impulse = old.contacts[bm].normal_impulse;
-                new_cp.tangent_impulse1 = old.contacts[bm].tangent_impulse1;
-                new_cp.tangent_impulse2 = old.contacts[bm].tangent_impulse2;
+                new_cp.tangent_impulse1 = old_t.dot(self.tangent1);
+                new_cp.tangent_impulse2 = old_t.dot(self.tangent2);
             }
         }
     }

@@ -173,9 +173,14 @@ impl<T: Copy + Eq> DynamicBvh<T> {
         let mut stack = [0u32; 128];
         let mut sp = 1usize;
         stack[0] = root;
-        while sp > 0 {
-            sp -= 1;
-            let idx = stack[sp];
+        let mut overflow: Vec<u32> = Vec::new();
+        while sp > 0 || !overflow.is_empty() {
+            let idx = if let Some(top) = overflow.pop() {
+                top
+            } else {
+                sp -= 1;
+                stack[sp]
+            };
             let node = &self.nodes[idx as usize];
             if !node.aabb.intersects(query) {
                 continue;
@@ -186,15 +191,19 @@ impl<T: Copy + Eq> DynamicBvh<T> {
                 }
             } else {
                 if let Some(l) = node.left {
-                    if sp < stack.len() {
+                    if sp < stack.len() && overflow.is_empty() {
                         stack[sp] = l;
                         sp += 1;
+                    } else {
+                        overflow.push(l);
                     }
                 }
                 if let Some(r) = node.right {
-                    if sp < stack.len() {
+                    if sp < stack.len() && overflow.is_empty() {
                         stack[sp] = r;
                         sp += 1;
+                    } else {
+                        overflow.push(r);
                     }
                 }
             }
@@ -208,9 +217,14 @@ impl<T: Copy + Eq> DynamicBvh<T> {
         let mut stack = [0u32; 128];
         let mut sp = 1usize;
         stack[0] = root;
-        while sp > 0 {
-            sp -= 1;
-            let idx = stack[sp];
+        let mut overflow: Vec<u32> = Vec::new();
+        while sp > 0 || !overflow.is_empty() {
+            let idx = if let Some(top) = overflow.pop() {
+                top
+            } else {
+                sp -= 1;
+                stack[sp]
+            };
             let node = &self.nodes[idx as usize];
             if node.aabb.test_ray(ray).is_none() {
                 continue;
@@ -221,15 +235,19 @@ impl<T: Copy + Eq> DynamicBvh<T> {
                 }
             } else {
                 if let Some(l) = node.left {
-                    if sp < stack.len() {
+                    if sp < stack.len() && overflow.is_empty() {
                         stack[sp] = l;
                         sp += 1;
+                    } else {
+                        overflow.push(l);
                     }
                 }
                 if let Some(r) = node.right {
-                    if sp < stack.len() {
+                    if sp < stack.len() && overflow.is_empty() {
                         stack[sp] = r;
                         sp += 1;
+                    } else {
+                        overflow.push(r);
                     }
                 }
             }
@@ -460,5 +478,66 @@ impl<T: Copy + Eq> DynamicBvh<T> {
             self.nodes[idx as usize].aabb = merged;
             node_opt = self.nodes[idx as usize].parent;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deep_tree_overflow_stack_visits_all_leaves() {
+        let mut bvh: DynamicBvh<u32> = DynamicBvh::new();
+        let depth = 200u32;
+        let aabb = Aabb::new(Vec3::splat(-1.0), Vec3::splat(1.0));
+        // Build a degenerate chain of depth > 128 to exercise the heap overflow stack.
+        let mut prev_node: Option<u32> = None;
+        for i in 0..depth {
+            let leaf = bvh.allocate_node();
+            bvh.nodes[leaf as usize].aabb = aabb;
+            bvh.nodes[leaf as usize].payload = Some(i);
+            bvh.nodes[leaf as usize].height = 0;
+
+            if let Some(child) = prev_node {
+                let dummy = bvh.allocate_node();
+                bvh.nodes[dummy as usize].aabb =
+                    Aabb::new(Vec3::splat(100.0), Vec3::splat(101.0));
+                bvh.nodes[dummy as usize].payload = Some(1000 + i);
+                bvh.nodes[dummy as usize].height = 0;
+
+                let internal = bvh.allocate_node();
+                bvh.nodes[internal as usize].aabb =
+                    aabb.merged(&bvh.nodes[dummy as usize].aabb);
+                bvh.nodes[internal as usize].left = Some(child);
+                bvh.nodes[internal as usize].right = Some(dummy);
+                bvh.nodes[internal as usize].height = (i as i32) + 1;
+                bvh.nodes[child as usize].parent = Some(internal);
+                bvh.nodes[dummy as usize].parent = Some(internal);
+
+                let top = bvh.allocate_node();
+                bvh.nodes[top as usize].aabb = aabb.merged(&bvh.nodes[internal as usize].aabb);
+                bvh.nodes[top as usize].left = Some(leaf);
+                bvh.nodes[top as usize].right = Some(internal);
+                bvh.nodes[top as usize].height = (i as i32) + 2;
+                bvh.nodes[leaf as usize].parent = Some(top);
+                bvh.nodes[internal as usize].parent = Some(top);
+                prev_node = Some(top);
+            } else {
+                prev_node = Some(leaf);
+            }
+        }
+        bvh.root = prev_node;
+
+        let mut hits = Vec::new();
+        bvh.query_aabb(&aabb, |p| hits.push(p));
+        hits.sort_unstable();
+        let expected: Vec<u32> = (0..depth).collect();
+        assert_eq!(hits, expected);
+
+        let ray = Ray::try_new(Vec3::new(-5.0, 0.0, 0.0), Vec3::X, 20.0).unwrap();
+        let mut ray_hits = Vec::new();
+        bvh.query_ray(&ray, |p| ray_hits.push(p));
+        ray_hits.sort_unstable();
+        assert_eq!(ray_hits, expected);
     }
 }

@@ -11,7 +11,7 @@ pub mod sweep;
 pub use aabb::Aabb;
 pub use bvh::DynamicBvh;
 pub use manifold::{CollisionEvent, ContactManifold, ContactPoint};
-pub use narrowphase::{CollisionInfo, NarrowPhase, Simplex};
+pub use narrowphase::{make_surface_contact, CollisionInfo, NarrowPhase, Simplex};
 pub use ray::{Ray, RaycastHit};
 pub use shape::{
     CompoundChild, HeightfieldData, Shape, StaticMeshData, SupportingFace, Triangle,

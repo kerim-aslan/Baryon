@@ -19,12 +19,17 @@ pub enum SceneKind {
     StaticMeshFloor,
     TriggerSensors,
     MultiIslandStress,
+    DenseBoxPile1000,
+    HeadOnCollision1000,
+    Ccd850Mps,
+    SqueezeAndDepenetration,
 }
 
 impl SceneKind {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 16] = [
         Self::BoxStacking,
         Self::TunnelingCcd,
+        Self::Ccd850Mps,
         Self::RestitutionBounce,
         Self::HeavyChainPcg,
         Self::JointBreakage,
@@ -35,6 +40,9 @@ impl SceneKind {
         Self::StaticMeshFloor,
         Self::TriggerSensors,
         Self::MultiIslandStress,
+        Self::DenseBoxPile1000,
+        Self::HeadOnCollision1000,
+        Self::SqueezeAndDepenetration,
     ];
 
     #[must_use]
@@ -42,6 +50,7 @@ impl SceneKind {
         match self {
             Self::BoxStacking => "Box Stacking Tower (n=10)",
             Self::TunnelingCcd => "High-Speed CCD Tunneling",
+            Self::Ccd850Mps => "850 m/s Supersonic CCD",
             Self::RestitutionBounce => "Restitution Bounce Showcase",
             Self::HeavyChainPcg => "Heavy Chain (BallSocket PCG)",
             Self::JointBreakage => "Joint Breakage (Cantilever)",
@@ -52,6 +61,9 @@ impl SceneKind {
             Self::StaticMeshFloor => "StaticMesh Floor & Primitives",
             Self::TriggerSensors => "Trigger Sensors & Events",
             Self::MultiIslandStress => "Multi-Island Parallel Stress",
+            Self::DenseBoxPile1000 => "Dense Box Pile (1000 Boxes)",
+            Self::HeadOnCollision1000 => "Head-On Collision (500 vs 500)",
+            Self::SqueezeAndDepenetration => "Squeeze & Depenetration Stress",
         }
     }
 
@@ -60,6 +72,7 @@ impl SceneKind {
         match self {
             Self::BoxStacking => "10-box aligned tower testing SAT clipping, warm-starting and split-impulse stability.",
             Self::TunnelingCcd => "100 m/s sphere and 60 m/s box against thin walls verifying conservative-advancement CCD.",
+            Self::Ccd850Mps => "850 m/s (~14.2m/frame!) sphere & box vs 4cm thin walls. Tip: use Step or Speed=0.10 to watch impact.",
             Self::RestitutionBounce => "Spheres dropped from 6m with restitution 0.0, 0.5, 0.8 and 1.0.",
             Self::HeavyChainPcg => "6-link BallSocket chain with a heavy 50kg wrecking ball solved via Block-Jacobi PCG.",
             Self::JointBreakage => "Cantilever Fixed joint that snaps under heavy load and drops freely.",
@@ -70,6 +83,9 @@ impl SceneKind {
             Self::StaticMeshFloor => "Triangulated SAH BVH StaticMesh terrain with rolling spheres and boxes.",
             Self::TriggerSensors => "Falling bodies passing through a trigger sensor volume, logging enter/exit events.",
             Self::MultiIslandStress => "Multiple independent box stacks showcasing multi-island solving and sleep.",
+            Self::DenseBoxPile1000 => "10x10x10 dense box pile testing grounded bottom-up sleep, NGS stability, and zero center jitter.",
+            Self::HeadOnCollision1000 => "500 vs 500 boxes launched head-on at +-25 m/s from a distance to stress active collisions before settling.",
+            Self::SqueezeAndDepenetration => "4 squeeze rigs side-by-side: 10-box chain compression, 5-box overlap, tight static vise, and 45-deg V-funnel.",
         }
     }
 }
@@ -147,6 +163,58 @@ pub fn load_scene(world: &mut PhysicsWorld, kind: SceneKind) {
                 let _ = world.set_body_linear_velocity(box_b, Vec3::new(50.0, 0.0, 0.0));
             }
         }
+        SceneKind::Ccd850Mps => {
+            world.set_acceleration_field(Vec3::ZERO);
+            // 4 cm thin straight wall at x=4, z=-2
+            if let Ok(wall) = world.create_body(
+                Pose::from_position(Vec3::new(4.0, 1.5, -2.0)),
+                Shape::Box {
+                    half_extents: Vec3::new(0.02, 2.5, 2.0),
+                },
+            ) {
+                let _ = world.set_body_type(wall, BodyType::Static);
+            }
+            // Backstop wall at x=-12 so bounced sphere stays in view
+            if let Ok(back_wall) = world.create_body(
+                Pose::from_position(Vec3::new(-12.0, 1.5, -2.0)),
+                Shape::Box {
+                    half_extents: Vec3::new(0.2, 2.5, 2.5),
+                },
+            ) {
+                let _ = world.set_body_type(back_wall, BodyType::Static);
+            }
+            if let Ok(bullet) = world.create_body(
+                Pose::from_position(Vec3::new(-8.0, 1.5, -2.0)),
+                Shape::Sphere { radius: 0.2 },
+            ) {
+                let _ = world.set_body_ccd(bullet, true);
+                let _ = world.set_body_material(bullet, 0.2, 0.8);
+                let _ = world.set_body_linear_velocity(bullet, Vec3::new(850.0, 0.0, 0.0));
+            }
+
+            // 4 cm thin 45-deg rotated wall at x=4, z=2.5
+            if let Ok(rot_wall) = world.create_body(
+                Pose::new(
+                    Vec3::new(4.0, 1.5, 2.5),
+                    Quat::from_axis_angle(Vec3::Y, FRAC_PI_4),
+                ),
+                Shape::Box {
+                    half_extents: Vec3::new(0.02, 2.5, 3.0),
+                },
+            ) {
+                let _ = world.set_body_type(rot_wall, BodyType::Static);
+            }
+            if let Ok(box_bullet) = world.create_body(
+                Pose::from_position(Vec3::new(-8.0, 1.5, 2.5)),
+                Shape::Box {
+                    half_extents: Vec3::splat(0.25),
+                },
+            ) {
+                let _ = world.set_body_ccd(box_bullet, true);
+                let _ = world.set_body_material(box_bullet, 0.2, 0.5);
+                let _ = world.set_body_linear_velocity(box_bullet, Vec3::new(850.0, 0.0, 0.0));
+            }
+        }
         SceneKind::RestitutionBounce => {
             add_ground(world, 15.0);
             for (idx, e) in [0.0_f32, 0.5, 0.8, 1.0].into_iter().enumerate() {
@@ -213,11 +281,17 @@ pub fn load_scene(world: &mut PhysicsWorld, kind: SceneKind) {
                     half_extents: Vec3::new(1.0, 0.2, 0.2),
                 },
             ) {
-                let _ = world.set_body_mass(beam, 25.0);
+                let _ = world.set_body_mass(beam, 15.0);
                 if let Ok(j) = world.create_fixed_joint(anchor, beam) {
                     let _ = world.set_joint_collide_connected(j, false);
-                    let _ = world.set_joint_break_force(j, 80.0, 1e10);
+                    let _ = world.set_joint_break_force(j, 300.0, 1e10);
                 }
+            }
+            if let Ok(weight) = world.create_body(
+                Pose::from_position(Vec3::new(2.2, 8.5, 0.0)),
+                Shape::Sphere { radius: 0.45 },
+            ) {
+                let _ = world.set_body_mass(weight, 20.0);
             }
         }
         SceneKind::RevoluteAndPrismatic => {
@@ -398,6 +472,19 @@ pub fn load_scene(world: &mut PhysicsWorld, kind: SceneKind) {
                     height: 1.2,
                 },
             );
+            let _ = world.create_body(
+                Pose::from_position(Vec3::new(5.0, 4.5, 0.0)),
+                Shape::ConvexHull {
+                    vertices: vec![
+                        Vec3::new(0.55, 0.0, 0.0),
+                        Vec3::new(-0.55, 0.0, 0.0),
+                        Vec3::new(0.0, 0.65, 0.0),
+                        Vec3::new(0.0, -0.65, 0.0),
+                        Vec3::new(0.0, 0.0, 0.55),
+                        Vec3::new(0.0, 0.0, -0.55),
+                    ],
+                },
+            );
         }
         SceneKind::DzhanibekovGyro => {
             world.set_acceleration_field(Vec3::ZERO);
@@ -486,6 +573,161 @@ pub fn load_scene(world: &mut PhysicsWorld, kind: SceneKind) {
                             let _ = world.set_body_material(b, 0.6, 0.0);
                         }
                     }
+                }
+            }
+        }
+        SceneKind::DenseBoxPile1000 => {
+            add_ground(world, 35.0);
+            let spacing = 1.02_f32;
+            for y in 0..10 {
+                for z in 0..10 {
+                    for x in 0..10 {
+                        let px = (x as f32 - 4.5) * spacing;
+                        let pz = (z as f32 - 4.5) * spacing;
+                        let py = 0.505 + (y as f32) * 1.005;
+                        if let Ok(b) = world.create_body(
+                            Pose::from_position(Vec3::new(px, py, pz)),
+                            Shape::Box {
+                                half_extents: Vec3::splat(0.5),
+                            },
+                        ) {
+                            let _ = world.set_body_material(b, 0.6, 0.0);
+                        }
+                    }
+                }
+            }
+        }
+        SceneKind::HeadOnCollision1000 => {
+            let mut settings = world.settings().clone();
+            settings.thread_count = 4;
+            world.set_settings(settings);
+            add_ground(world, 60.0);
+            let spacing = 1.05_f32;
+            let half_gap = 8.0_f32;
+            for y in 0..10 {
+                for z in 0..10 {
+                    for x in 0..10 {
+                        let is_left = x < 5;
+                        let px = if is_left {
+                            -half_gap - ((4 - x) as f32) * spacing
+                        } else {
+                            half_gap + ((x - 5) as f32) * spacing
+                        };
+                        let pz = (z as f32 - 4.5) * spacing;
+                        let py = 0.55 + (y as f32) * spacing;
+                        let vx = if is_left { 25.0 } else { -25.0 };
+                        if let Ok(b) = world.create_body(
+                            Pose::from_position(Vec3::new(px, py, pz)),
+                            Shape::Box {
+                                half_extents: Vec3::splat(0.5),
+                            },
+                        ) {
+                            let _ = world.set_body_material(b, 0.6, 0.2);
+                            let _ = world.set_body_linear_velocity(b, Vec3::new(vx, 0.0, 0.0));
+                        }
+                    }
+                }
+            }
+        }
+        SceneKind::SqueezeAndDepenetration => {
+            add_ground(world, 35.0);
+
+            // 1. Chain Compression (z = -7): 10 boxes in a row + 1 overlapping box spawned right in the center
+            let z_chain = -7.0_f32;
+            for i in 0..10 {
+                let x = (i as f32 - 4.5) * 1.01;
+                if let Ok(b) = world.create_body(
+                    Pose::from_position(Vec3::new(x, 0.5, z_chain)),
+                    Shape::Box {
+                        half_extents: Vec3::splat(0.5),
+                    },
+                ) {
+                    let _ = world.set_body_material(b, 0.6, 0.0);
+                }
+            }
+            if let Ok(wedge_box) = world.create_body(
+                Pose::from_position(Vec3::new(0.0, 0.5, z_chain)),
+                Shape::Box {
+                    half_extents: Vec3::splat(0.5),
+                },
+            ) {
+                let _ = world.set_body_material(wedge_box, 0.6, 0.0);
+            }
+
+            // 2. Overlap Depenetration (z = -2): 5 boxes spawned heavily overlapping at the same spot
+            let z_overlap = -2.0_f32;
+            let offsets = [
+                Vec3::new(0.0, 0.5, z_overlap),
+                Vec3::new(0.15, 0.55, z_overlap + 0.05),
+                Vec3::new(-0.12, 0.52, z_overlap - 0.08),
+                Vec3::new(0.05, 0.60, z_overlap - 0.15),
+                Vec3::new(-0.08, 0.58, z_overlap + 0.14),
+            ];
+            for pos in offsets {
+                if let Ok(b) = world.create_body(
+                    Pose::from_position(pos),
+                    Shape::Box {
+                        half_extents: Vec3::splat(0.5),
+                    },
+                ) {
+                    let _ = world.set_body_material(b, 0.5, 0.0);
+                }
+            }
+
+            // 3. Static Vise (z = +3): two static walls 1.90m apart squeezing two 1.0m boxes (10cm over-squeezed)
+            let z_vise = 3.0_f32;
+            for x in [-1.45_f32, 1.45_f32] {
+                if let Ok(wall) = world.create_body(
+                    Pose::from_position(Vec3::new(x, 1.5, z_vise)),
+                    Shape::Box {
+                        half_extents: Vec3::new(0.5, 1.5, 1.5),
+                    },
+                ) {
+                    let _ = world.set_body_type(wall, BodyType::Static);
+                    let _ = world.set_body_material(wall, 0.4, 0.0);
+                }
+            }
+            for (x, y) in [(-0.45_f32, 0.5_f32), (0.45_f32, 0.52_f32)] {
+                if let Ok(b) = world.create_body(
+                    Pose::from_position(Vec3::new(x, y, z_vise)),
+                    Shape::Box {
+                        half_extents: Vec3::splat(0.5),
+                    },
+                ) {
+                    let _ = world.set_body_material(b, 0.4, 0.0);
+                }
+            }
+
+            // 4. 45-deg V-Funnel Wedge (z = +9): 18 boxes dropped into a tight V-shaped static chute
+            let z_funnel = 9.0_f32;
+            for (x, angle) in [(-2.2_f32, -FRAC_PI_4), (2.2_f32, FRAC_PI_4)] {
+                if let Ok(ramp) = world.create_body(
+                    Pose::new(
+                        Vec3::new(x, 2.5, z_funnel),
+                        Quat::from_axis_angle(Vec3::Z, angle),
+                    ),
+                    Shape::Box {
+                        half_extents: Vec3::new(3.0, 0.25, 2.2),
+                    },
+                ) {
+                    let _ = world.set_body_type(ramp, BodyType::Static);
+                    let _ = world.set_body_material(ramp, 0.5, 0.0);
+                }
+            }
+            for i in 0..18 {
+                let row = i / 3;
+                let col = i % 3;
+                if let Ok(b) = world.create_body(
+                    Pose::from_position(Vec3::new(
+                        (col as f32 - 1.0) * 1.05,
+                        3.0 + row as f32 * 1.08,
+                        z_funnel + ((i % 2) as f32 - 0.5) * 0.25,
+                    )),
+                    Shape::Box {
+                        half_extents: Vec3::splat(0.45),
+                    },
+                ) {
+                    let _ = world.set_body_material(b, 0.5, 0.0);
                 }
             }
         }

@@ -15,6 +15,7 @@ pub struct BodyDesc {
     pub mass: f32,
     pub friction: f32,
     pub restitution: f32,
+    pub rolling_friction: f32,
     pub linear_damping: f32,
     pub angular_damping: f32,
     pub gravity_scale: f32,
@@ -37,6 +38,7 @@ impl Default for BodyDesc {
             mass: 1.0,
             friction: 0.4,
             restitution: 0.0,
+            rolling_friction: 0.0,
             linear_damping: 0.05,
             angular_damping: 0.05,
             gravity_scale: 1.0,
@@ -69,6 +71,23 @@ impl ColliderState {
     }
 }
 
+/// Lightweight read-only view of a body's geometry, motion, and state components.
+#[derive(Clone, Copy)]
+pub(crate) struct BodyRef<'a> {
+    pub pose: &'a Pose,
+    pub motion: &'a Motion,
+    pub state: &'a BodyState,
+    pub collider: &'a ColliderState,
+}
+
+#[inline]
+pub(crate) fn wake_state(state: &mut BodyState) {
+    if state.body_type == BodyType::Dynamic {
+        state.is_sleeping = false;
+        state.sleep_timer = 0.0;
+    }
+}
+
 /// Internal owned storage for a single physics body.
 ///
 /// External callers interact exclusively via `BodyHandle` on `PhysicsWorld`
@@ -92,6 +111,7 @@ impl BodyRecord {
             || !desc.mass.is_finite()
             || !desc.friction.is_finite()
             || !desc.restitution.is_finite()
+            || !desc.rolling_friction.is_finite()
             || !desc.linear_damping.is_finite()
             || !desc.angular_damping.is_finite()
             || !desc.gravity_scale.is_finite()
@@ -142,6 +162,7 @@ impl BodyRecord {
             material: Material {
                 friction: desc.friction.max(0.0),
                 restitution: desc.restitution.clamp(0.0, 1.0),
+                rolling_friction: desc.rolling_friction.max(0.0),
             },
             state,
             collider: ColliderState {
@@ -156,9 +177,16 @@ impl BodyRecord {
     }
 
     pub fn wake(&mut self) {
-        if self.state.body_type == BodyType::Dynamic {
-            self.state.is_sleeping = false;
-            self.state.sleep_timer = 0.0;
+        wake_state(&mut self.state);
+    }
+
+    #[inline]
+    pub(crate) fn as_ref(&self) -> BodyRef<'_> {
+        BodyRef {
+            pose: &self.pose,
+            motion: &self.motion,
+            state: &self.state,
+            collider: &self.collider,
         }
     }
 
@@ -195,8 +223,6 @@ impl BodyRecord {
             self.mass_props.inverse_mass = 0.0;
             self.motion.linear_velocity = Vec3::ZERO;
             self.motion.angular_velocity = Vec3::ZERO;
-            self.motion.split_linear_velocity = Vec3::ZERO;
-            self.motion.split_angular_velocity = Vec3::ZERO;
             self.mass_props.inverse_inertia_tensor = Mat3::ZERO;
             self.state.is_sleeping = false;
             self.state.sleep_timer = 0.0;

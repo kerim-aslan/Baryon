@@ -1,0 +1,10 @@
+[package]
+name = "baryon-ecs"
+description = "Safe, deterministic, zero-external-ECS Entity Component System for Baryon."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true

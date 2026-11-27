@@ -17,3 +17,8 @@ Thumbs.db
 *.exe
 *.dll
 *.lib
+
+#test
+/e2e
+/reactphysics3d-master
+/build

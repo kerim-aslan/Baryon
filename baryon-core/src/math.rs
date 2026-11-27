@@ -1,4 +1,4 @@
-use glam::{Mat3, Quat, Vec3};
+use glam::{DQuat, Mat3, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 /// Normalizes a `Vec3` safely, returning `None` if zero-length or non-finite.
@@ -49,12 +49,49 @@ pub fn try_inverse_mat3(m: Mat3) -> Option<Mat3> {
     if !m.is_finite() {
         return None;
     }
+    let col_norm_sq = m
+        .x_axis
+        .length_squared()
+        .max(m.y_axis.length_squared())
+        .max(m.z_axis.length_squared());
+    if !col_norm_sq.is_finite() || col_norm_sq <= 1e-30 {
+        return None;
+    }
+    let scale_cubed = col_norm_sq * col_norm_sq.sqrt();
     let det = m.determinant();
-    if !det.is_finite() || det.abs() <= 1e-10 {
+    if !det.is_finite() || det.abs() <= 1e-15 * scale_cubed {
         return None;
     }
     let inv = m.inverse();
     inv.is_finite().then_some(inv)
+}
+
+/// Integrates a unit orientation quaternion `q` by an angular displacement vector `dtheta`
+/// (in radians) using the exact SO(3) exponential map evaluated in `f64` for minimal drift.
+#[inline]
+#[must_use]
+pub fn integrate_quat_delta(q: Quat, dtheta: Vec3) -> Quat {
+    let d = dtheta.as_dvec3();
+    let angle_sq = d.length_squared();
+    if !angle_sq.is_finite() || angle_sq <= 1e-24 {
+        return q;
+    }
+    let angle = angle_sq.sqrt();
+    let half = 0.5 * angle;
+    let s = if half > 1e-4 {
+        half.sin() / angle
+    } else {
+        0.5 * (1.0 - (half * half) / 6.0)
+    };
+    let c = half.cos();
+    let dq = DQuat::from_xyzw(d.x * s, d.y * s, d.z * s, c);
+    let qd = DQuat::from_xyzw(q.x as f64, q.y as f64, q.z as f64, q.w as f64);
+    let out = (dq * qd).normalize();
+    if out.is_finite() {
+        try_normalize_quat(out.as_quat()).unwrap_or(q)
+    } else {
+        q
+    }
 }
 
 /// Rigid-body 3D transform (translation + unit quaternion orientation).
