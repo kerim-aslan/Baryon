@@ -67,7 +67,7 @@ impl Shape {
 			Self::Sphere { radius } => Aabb::new(Vec3::splat(-*radius), Vec3::splat(*radius)),
 			Self::Box { half_extents } => Aabb::new(-*half_extents, *half_extents),
 			Self::Capsule { radius, height } => {
-				let r = Vec3::new(*radius, (*height).mul_add(0.5, *radius), *radius);
+				let r = Vec3::new(*radius, (*height) * 0.5 + *radius, *radius);
 				Aabb::new(-r, r)
 			}
 			Self::Cylinder { radius, half_height } => Aabb::new(
@@ -96,7 +96,7 @@ impl Shape {
 				size.x * size.y * size.z
 			}
 			Self::Capsule { radius, height } => {
-				(PI * radius * radius).mul_add(*height, (4.0 / 3.0) * PI * radius * radius * radius)
+				(PI * radius * radius) * (*height) + (4.0 / 3.0) * PI * radius * radius * radius
 			}
 			Self::Cylinder { radius, half_height } => PI * radius * radius * (half_height * 2.0),
 			Self::Cone { radius, height } => (1.0 / 3.0) * PI * radius * radius * height,
@@ -122,26 +122,24 @@ impl Shape {
 			Self::Capsule { radius, height } => {
 				let r = *radius;
 				let h = *height;
-				let cyl_mass = mass * (h / (4.0_f32 / 3.0).mul_add(r, h));
+				let cyl_mass = mass * (h / ((4.0_f32 / 3.0) * r + h));
 				let cap_mass = mass - cyl_mass;
-				let ix = cyl_mass.mul_add(
-					(1.0_f32 / 12.0).mul_add(h * h, 0.25 * r * r),
-					cap_mass * (0.4 * r).mul_add(r, (3.0_f32 / 8.0).mul_add(h * r, 0.25 * h * h)),
-				);
-				let iy = (0.5 * cyl_mass * r).mul_add(r, 0.4 * cap_mass * r * r);
+				let ix = cyl_mass * ((1.0_f32 / 12.0) * h * h + 0.25 * r * r)
+					+ cap_mass * (0.4 * r * r + (3.0_f32 / 8.0) * h * r + 0.25 * h * h);
+				let iy = 0.5 * cyl_mass * r * r + 0.4 * cap_mass * r * r;
 				Mat3::from_diagonal(Vec3::new(ix.max(MIN_I), iy.max(MIN_I), ix.max(MIN_I)))
 			}
 			Self::Cylinder { radius, half_height } => {
 				let r = *radius;
 				let h = half_height * 2.0;
-				let ixz = ((1.0 / 12.0) * mass * (3.0 * r).mul_add(r, h * h)).max(MIN_I);
+				let ixz = ((1.0 / 12.0) * mass * (3.0 * r * r + h * h)).max(MIN_I);
 				let iy = (0.5 * mass * r * r).max(MIN_I);
 				Mat3::from_diagonal(Vec3::new(ixz, iy, ixz))
 			}
 			Self::Cone { radius, height } => {
 				let r = *radius;
 				let h = *height;
-				let ixz = ((3.0 / 20.0) * mass * (r * r).mul_add(1.0, 0.25 * h * h)).max(MIN_I);
+				let ixz = ((3.0 / 20.0) * mass * (r * r + 0.25 * h * h)).max(MIN_I);
 				let iy = (0.3 * mass * r * r).max(MIN_I);
 				Mat3::from_diagonal(Vec3::new(ixz, iy, ixz))
 			}
@@ -202,7 +200,7 @@ impl Shape {
 				} else {
 					-*half_height
 				};
-				let r_xz = local_dir.x.mul_add(local_dir.x, local_dir.z * local_dir.z).sqrt();
+				let r_xz = (local_dir.x * local_dir.x + local_dir.z * local_dir.z).sqrt();
 				let (x, z) = if r_xz > 1e-12 {
 					(*radius * (local_dir.x / r_xz), *radius * (local_dir.z / r_xz))
 				} else {
@@ -213,7 +211,7 @@ impl Shape {
 			Self::Cone { radius, height } => {
 				let local_dir = pose.orientation.conjugate() * world_dir;
 				let apex = Vec3::new(0.0, Self::cone_apex_y(*height), 0.0);
-				let r_xz = local_dir.x.mul_add(local_dir.x, local_dir.z * local_dir.z).sqrt();
+				let r_xz = (local_dir.x * local_dir.x + local_dir.z * local_dir.z).sqrt();
 				let (bx, bz) = if r_xz > 1e-12 {
 					(*radius * (local_dir.x / r_xz), *radius * (local_dir.z / r_xz))
 				} else {
@@ -349,9 +347,9 @@ impl Shape {
 }
 
 fn aabb_inertia(size: Vec3, mass: f32, min_i: f32) -> Mat3 {
-	let ix = ((1.0 / 12.0) * mass * size.y.mul_add(size.y, size.z * size.z)).max(min_i);
-	let iy = ((1.0 / 12.0) * mass * size.x.mul_add(size.x, size.z * size.z)).max(min_i);
-	let iz = ((1.0 / 12.0) * mass * size.x.mul_add(size.x, size.y * size.y)).max(min_i);
+	let ix = ((1.0 / 12.0) * mass * (size.y * size.y + size.z * size.z)).max(min_i);
+	let iy = ((1.0 / 12.0) * mass * (size.x * size.x + size.z * size.z)).max(min_i);
+	let iz = ((1.0 / 12.0) * mass * (size.x * size.x + size.y * size.y)).max(min_i);
 	Mat3::from_diagonal(Vec3::new(ix, iy, iz))
 }
 

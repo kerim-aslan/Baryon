@@ -537,9 +537,9 @@ fn compute_polygon_normal(face: &SupportingFace) -> Option<Vec3> {
 	for i in 0..face.count {
 		let cur = face.vertices[i];
 		let next = face.vertices[(i + 1) % face.count];
-		n.x = (cur.y - next.y).mul_add(cur.z + next.z, n.x);
-		n.y = (cur.z - next.z).mul_add(cur.x + next.x, n.y);
-		n.z = (cur.x - next.x).mul_add(cur.y + next.y, n.z);
+		n.x += (cur.y - next.y) * (cur.z + next.z);
+		n.y += (cur.z - next.z) * (cur.x + next.x);
+		n.z += (cur.x - next.x) * (cur.y + next.y);
 	}
 	try_normalize_vec3(n)
 }

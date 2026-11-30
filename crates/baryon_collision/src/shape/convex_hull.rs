@@ -35,12 +35,12 @@ pub(super) fn compute_inertia(vertices: &[Vec3], mass: f32, min_i: f32) -> Optio
 	let mut i_yz = 0.0_f32;
 	for &v in vertices {
 		let d = v - centroid;
-		i_xx = m_v.mul_add(d.y.mul_add(d.y, d.z * d.z), i_xx);
-		i_yy = m_v.mul_add(d.x.mul_add(d.x, d.z * d.z), i_yy);
-		i_zz = m_v.mul_add(d.x.mul_add(d.x, d.y * d.y), i_zz);
-		i_xy = (-m_v * d.x).mul_add(d.y, i_xy);
-		i_xz = (-m_v * d.x).mul_add(d.z, i_xz);
-		i_yz = (-m_v * d.y).mul_add(d.z, i_yz);
+		i_xx += m_v * (d.y * d.y + d.z * d.z);
+		i_yy += m_v * (d.x * d.x + d.z * d.z);
+		i_zz += m_v * (d.x * d.x + d.y * d.y);
+		i_xy += -m_v * d.x * d.y;
+		i_xz += -m_v * d.x * d.z;
+		i_yz += -m_v * d.y * d.z;
 	}
 	let mat = Mat3::from_cols(
 		Vec3::new(i_xx.max(min_i), i_xy, i_xz),
@@ -116,9 +116,8 @@ pub(super) fn fill_supporting_face(
 	let mut pts2: Vec<(f32, f32, Vec3)> = coplanar.into_iter().map(|p| (p.dot(t1), p.dot(t2), p)).collect();
 	pts2.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
 
-	let cross2 = |o: (f32, f32), a: (f32, f32), b: (f32, f32)| -> f32 {
-		(a.0 - o.0).mul_add(b.1 - o.1, -((a.1 - o.1) * (b.0 - o.0)))
-	};
+	let cross2 =
+		|o: (f32, f32), a: (f32, f32), b: (f32, f32)| -> f32 { (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0) };
 	let mut hull: Vec<(f32, f32, Vec3)> = Vec::with_capacity(pts2.len() * 2);
 	for &pt in &pts2 {
 		while hull.len() >= 2 {

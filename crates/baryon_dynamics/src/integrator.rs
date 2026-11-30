@@ -61,7 +61,7 @@ fn integrate_velocity_one(
 		return;
 	}
 
-	let lin_damp = motion.linear_damping.mul_add(dt, 1.0).recip();
+	let lin_damp = (1.0 + motion.linear_damping * dt).recip();
 	motion.linear_velocity *= lin_damp;
 	let linear_acc = acceleration_field * motion.gravity_scale + motion.external_force * mass_props.inverse_mass;
 	motion.linear_velocity += linear_acc * dt;
@@ -77,7 +77,7 @@ fn integrate_velocity_one(
 		motion.linear_velocity.z = 0.0;
 	}
 
-	let ang_damp = motion.angular_damping.mul_add(dt, 1.0).recip();
+	let ang_damp = (1.0 + motion.angular_damping * dt).recip();
 	motion.angular_velocity *= ang_damp;
 	let angular_acc = mass_props.inverse_inertia_tensor * motion.external_torque;
 	motion.angular_velocity += angular_acc * dt;

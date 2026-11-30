@@ -39,7 +39,7 @@ impl NarrowPhase {
 fn raycast_sphere(radius: f32, pose: &Pose, ray: &Ray) -> Option<RaycastHit> {
 	let m = ray.origin - pose.position;
 	let b = m.dot(ray.direction);
-	let c = radius.mul_add(-radius, m.dot(m));
+	let c = m.dot(m) - radius * radius;
 	if c <= 0.0 {
 		return Some(RaycastHit {
 			position: ray.origin,
@@ -51,7 +51,7 @@ fn raycast_sphere(radius: f32, pose: &Pose, ray: &Ray) -> Option<RaycastHit> {
 	if b > 0.0 {
 		return None;
 	}
-	let discr = b.mul_add(b, -c);
+	let discr = b * b - c;
 	if discr < 0.0 {
 		return None;
 	}
@@ -132,21 +132,20 @@ fn raycast_capsule(radius: f32, height: f32, pose: &Pose, ray: &Ray) -> Option<R
 	let mut local_norm = Vec3::Y;
 	let mut hit_any = false;
 
-	let a = d.x.mul_add(d.x, d.z * d.z);
-	let b = p.x.mul_add(d.x, p.z * d.z);
-	let c = p.x.mul_add(p.x, p.z.mul_add(p.z, -(radius * radius)));
+	let a = d.x * d.x + d.z * d.z;
+	let b = p.x * d.x + p.z * d.z;
+	let c = p.x * p.x + p.z * p.z - radius * radius;
 	if a > 1e-7 {
-		let discr = b.mul_add(b, -(a * c));
+		let discr = b * b - a * c;
 		if discr >= 0.0 {
 			let sqrt_d = discr.sqrt();
 			for t_cand in [(-b - sqrt_d) / a, (-b + sqrt_d) / a] {
 				if t_cand > 0.0 && t_cand <= ray.max_distance {
-					let y_at_hit = d.y.mul_add(t_cand, p.y);
+					let y_at_hit = d.y * t_cand + p.y;
 					if y_at_hit >= -half_h && y_at_hit <= half_h && t_cand < closest_t {
 						closest_t = t_cand;
-						local_norm =
-							try_normalize_vec3(Vec3::new(d.x.mul_add(t_cand, p.x), 0.0, d.z.mul_add(t_cand, p.z)))
-								.unwrap_or(Vec3::X);
+						local_norm = try_normalize_vec3(Vec3::new(d.x * t_cand + p.x, 0.0, d.z * t_cand + p.z))
+							.unwrap_or(Vec3::X);
 						hit_any = true;
 					}
 				}
@@ -158,8 +157,8 @@ fn raycast_capsule(radius: f32, height: f32, pose: &Pose, ray: &Ray) -> Option<R
 		let center = Vec3::new(0.0, cap_y, 0.0);
 		let m = p - center;
 		let b_s = m.dot(d);
-		let c_s = radius.mul_add(-radius, m.dot(m));
-		let discr_s = b_s.mul_add(b_s, -c_s);
+		let c_s = m.dot(m) - radius * radius;
+		let discr_s = b_s * b_s - c_s;
 		if discr_s >= 0.0 {
 			let t_s = -b_s - discr_s.sqrt();
 			if t_s > 0.0 && t_s <= ray.max_distance {
@@ -192,21 +191,20 @@ fn raycast_cylinder(radius: f32, half_h: f32, pose: &Pose, ray: &Ray) -> Option<
 	let mut local_norm = Vec3::Y;
 	let mut hit_any = false;
 
-	let a = d.x.mul_add(d.x, d.z * d.z);
-	let b = p.x.mul_add(d.x, p.z * d.z);
-	let c = p.x.mul_add(p.x, p.z.mul_add(p.z, -(radius * radius)));
+	let a = d.x * d.x + d.z * d.z;
+	let b = p.x * d.x + p.z * d.z;
+	let c = p.x * p.x + p.z * p.z - radius * radius;
 	if a > 1e-7 {
-		let discr = b.mul_add(b, -(a * c));
+		let discr = b * b - a * c;
 		if discr >= 0.0 {
 			let sqrt_d = discr.sqrt();
 			for t_cand in [(-b - sqrt_d) / a, (-b + sqrt_d) / a] {
 				if t_cand > 0.0 && t_cand <= ray.max_distance {
-					let y_at_hit = d.y.mul_add(t_cand, p.y);
+					let y_at_hit = d.y * t_cand + p.y;
 					if y_at_hit >= -half_h && y_at_hit <= half_h && t_cand < closest_t {
 						closest_t = t_cand;
-						local_norm =
-							try_normalize_vec3(Vec3::new(d.x.mul_add(t_cand, p.x), 0.0, d.z.mul_add(t_cand, p.z)))
-								.unwrap_or(Vec3::X);
+						local_norm = try_normalize_vec3(Vec3::new(d.x * t_cand + p.x, 0.0, d.z * t_cand + p.z))
+							.unwrap_or(Vec3::X);
 						hit_any = true;
 					}
 				}
@@ -218,9 +216,9 @@ fn raycast_cylinder(radius: f32, half_h: f32, pose: &Pose, ray: &Ray) -> Option<
 		for cap_y in [half_h, -half_h] {
 			let t_cap = (cap_y - p.y) / d.y;
 			if t_cap > 0.0 && t_cap <= ray.max_distance && t_cap < closest_t {
-				let x_hit = d.x.mul_add(t_cap, p.x);
-				let z_hit = d.z.mul_add(t_cap, p.z);
-				if x_hit.mul_add(x_hit, z_hit * z_hit) <= radius * radius {
+				let x_hit = d.x * t_cap + p.x;
+				let z_hit = d.z * t_cap + p.z;
+				if x_hit * x_hit + z_hit * z_hit <= radius * radius {
 					closest_t = t_cap;
 					local_norm = Vec3::new(0.0, if cap_y > 0.0 { 1.0 } else { -1.0 }, 0.0);
 					hit_any = true;
@@ -259,9 +257,9 @@ fn raycast_cone(radius: f32, height: f32, pose: &Pose, ray: &Ray) -> Option<Rayc
 	if d.y.abs() > 1e-7 {
 		let t_base = (y_base - p.y) / d.y;
 		if t_base > 0.0 && t_base <= ray.max_distance && t_base < closest_t {
-			let x_hit = d.x.mul_add(t_base, p.x);
-			let z_hit = d.z.mul_add(t_base, p.z);
-			if x_hit.mul_add(x_hit, z_hit * z_hit) <= radius * radius {
+			let x_hit = d.x * t_base + p.x;
+			let z_hit = d.z * t_base + p.z;
+			if x_hit * x_hit + z_hit * z_hit <= radius * radius {
 				closest_t = t_base;
 				local_norm = Vec3::NEG_Y;
 				hit_any = true;
@@ -270,18 +268,18 @@ fn raycast_cone(radius: f32, height: f32, pose: &Pose, ray: &Ray) -> Option<Rayc
 	}
 
 	let delta_y = y_apex - p.y;
-	let a = k2.mul_add(-(d.y * d.y), d.x.mul_add(d.x, d.z * d.z));
-	let b = (k2 * delta_y).mul_add(d.y, p.x.mul_add(d.x, p.z * d.z));
-	let c = k2.mul_add(-(delta_y * delta_y), p.x.mul_add(p.x, p.z * p.z));
+	let a = d.x * d.x + d.z * d.z - k2 * d.y * d.y;
+	let b = p.x * d.x + p.z * d.z + k2 * delta_y * d.y;
+	let c = p.x * p.x + p.z * p.z - k2 * delta_y * delta_y;
 
 	let mut check_t = |t_cand: f32| {
 		if t_cand > 0.0 && t_cand <= ray.max_distance && t_cand < closest_t {
-			let y_hit = d.y.mul_add(t_cand, p.y);
+			let y_hit = d.y * t_cand + p.y;
 			if y_hit >= y_base && y_hit <= y_apex {
 				closest_t = t_cand;
-				let x_hit = d.x.mul_add(t_cand, p.x);
-				let z_hit = d.z.mul_add(t_cand, p.z);
-				let r_xz = x_hit.mul_add(x_hit, z_hit * z_hit).sqrt();
+				let x_hit = d.x * t_cand + p.x;
+				let z_hit = d.z * t_cand + p.z;
+				let r_xz = (x_hit * x_hit + z_hit * z_hit).sqrt();
 				local_norm = if r_xz > 1e-6 {
 					try_normalize_vec3(Vec3::new(x_hit, k * r_xz, z_hit)).unwrap_or(Vec3::Y)
 				} else {
@@ -293,7 +291,7 @@ fn raycast_cone(radius: f32, height: f32, pose: &Pose, ray: &Ray) -> Option<Rayc
 	};
 
 	if a.abs() > 1e-7 {
-		let discr = b.mul_add(b, -(a * c));
+		let discr = b * b - a * c;
 		if discr >= 0.0 {
 			let sqrt_d = discr.sqrt();
 			check_t((-b - sqrt_d) / a);

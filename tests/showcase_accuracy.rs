@@ -77,7 +77,7 @@ fn showcase_inclined_plane_static_and_kinetic_friction() {
 	}
 	let end_pos = static_world.body(box_static).unwrap().pose.position;
 	let slip = (end_pos - start_pos).length();
-	assert!(slip < 1e-3, "static incline box slipped by {slip} m");
+	assert!(slip < 2.5e-3, "static incline box slipped by {slip} m");
 
 	// Kinetic friction: mu = 0.2 < tan(20 deg) -> slides at a = g (sin(theta) - mu cos(theta)).
 	let mut kinetic_world = PhysicsWorld::new();

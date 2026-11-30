@@ -249,7 +249,7 @@ pub(super) struct Block2x2 {
 impl Block2x2 {
 	pub(super) fn from_raw(k00: f32, k11: f32, k01: f32) -> Self {
 		const MAX_CONDITION: f32 = 1000.0;
-		let det = k00.mul_add(k11, -(k01 * k01));
+		let det = k00 * k11 - k01 * k01;
 		if k00 > 1e-15 && k11 > 1e-15 && det > 1e-30 && (k00 * k00) < MAX_CONDITION * det {
 			let inv_det = det.recip();
 			Self {
@@ -300,19 +300,19 @@ impl Block2x2 {
 
 	#[inline]
 	pub(super) fn solve_lcp(&self, b0: f32, b1: f32) -> (f32, f32) {
-		let x0 = -(self.m00.mul_add(b0, self.m01 * b1));
-		let x1 = -(self.m01.mul_add(b0, self.m11 * b1));
+		let x0 = -(self.m00 * b0 + self.m01 * b1);
+		let x1 = -(self.m01 * b0 + self.m11 * b1);
 		if x0 >= 0.0 && x1 >= 0.0 {
 			return (x0, x1);
 		}
 
 		let x1_c2 = -b1 / self.k11;
-		if x1_c2 >= 0.0 && self.k01.mul_add(x1_c2, b0) >= 0.0 {
+		if x1_c2 >= 0.0 && self.k01 * x1_c2 + b0 >= 0.0 {
 			return (0.0, x1_c2);
 		}
 
 		let x0_c3 = -b0 / self.k00;
-		if x0_c3 >= 0.0 && self.k01.mul_add(x0_c3, b1) >= 0.0 {
+		if x0_c3 >= 0.0 && self.k01 * x0_c3 + b1 >= 0.0 {
 			return (x0_c3, 0.0);
 		}
 
@@ -322,10 +322,7 @@ impl Block2x2 {
 	#[inline]
 	pub(super) fn solve_linear(&self, rhs0: f32, rhs1: f32) -> (f32, f32) {
 		if self.valid {
-			(
-				self.m00.mul_add(rhs0, self.m01 * rhs1),
-				self.m01.mul_add(rhs0, self.m11 * rhs1),
-			)
+			(self.m00 * rhs0 + self.m01 * rhs1, self.m01 * rhs0 + self.m11 * rhs1)
 		} else {
 			(
 				if self.k00 > 1e-15 { rhs0 / self.k00 } else { 0.0 },

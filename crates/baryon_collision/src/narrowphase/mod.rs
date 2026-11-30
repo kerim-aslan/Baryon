@@ -192,13 +192,13 @@ pub(super) fn closest_points_segments(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) ->
 			((-c / a).clamp(0.0, 1.0), 0.0)
 		} else {
 			let b = d1.dot(d2);
-			let denom = a.mul_add(e, -(b * b));
+			let denom = a * e - b * b;
 			let mut s = if denom.abs() > 1e-10 {
-				(b.mul_add(f, -(c * e)) / denom).clamp(0.0, 1.0)
+				((b * f - c * e) / denom).clamp(0.0, 1.0)
 			} else {
 				0.0
 			};
-			let mut t = b.mul_add(s, f) / e;
+			let mut t = (b * s + f) / e;
 			if t < 0.0 {
 				t = 0.0;
 				s = (-c / a).clamp(0.0, 1.0);

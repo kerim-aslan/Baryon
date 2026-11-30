@@ -108,7 +108,7 @@ fn compute_ccd_update(
 	} else {
 		local_aabb.min.abs().max(local_aabb.max.abs()).length()
 	};
-	let motion_dist = ang_speed_a.mul_add(rot_radius_a, lin_speed_a) * delta_time;
+	let motion_dist = (ang_speed_a * rot_radius_a + lin_speed_a) * delta_time;
 	let min_motion = if body.state.ccd_motion_threshold > 0.0 {
 		body.state.ccd_motion_threshold
 	} else {
@@ -133,7 +133,7 @@ fn compute_ccd_update(
 				.merged(&current_aabb)
 				.merged(&end_aabb)
 		} else {
-			let sagitta = rot_radius_a.mul_add(1.0 - (0.5 * theta_a).cos(), 1e-4);
+			let sagitta = rot_radius_a * (1.0 - (0.5 * theta_a).cos()) + 1e-4;
 			current_aabb.merged(&end_aabb).expanded(Vec3::splat(sagitta))
 		}
 	} else {
@@ -199,7 +199,7 @@ fn compute_ccd_update(
 
 		let mut check_convex_toi =
 			|sa: &Shape, lp_a: &Pose, id_a: bool, r_max_a: f32, sb: &Shape, lp_b: &Pose, r_max_b: f32| {
-				let max_closing = ang_speed_b.mul_add(r_max_b, ang_speed_a.mul_add(r_max_a, rel_lin_speed));
+				let max_closing = rel_lin_speed + ang_speed_a * r_max_a + ang_speed_b * r_max_b;
 				if max_closing < 0.001 {
 					return;
 				}
@@ -238,10 +238,8 @@ fn compute_ccd_update(
 					let normal = try_normalize_vec3(p_a - p_b)
 						.unwrap_or_else(|| try_normalize_vec3(-rel_lin).unwrap_or(Vec3::Y));
 					let lin_closing = -rel_lin.dot(normal);
-					let rot_closing = eff_ang_b
-						.cross(normal)
-						.length()
-						.mul_add(r_max_b, eff_ang_a.cross(normal).length() * r_max_a);
+					let rot_closing =
+						eff_ang_a.cross(normal).length() * r_max_a + eff_ang_b.cross(normal).length() * r_max_b;
 					let total_closing = lin_closing + rot_closing;
 					if total_closing <= 1e-4 {
 						break;
@@ -278,7 +276,7 @@ fn compute_ccd_update(
 						let mut qaabb = sweep_aabb.transform_by_pose(&inv_obs).expanded(Vec3::splat(1e-3));
 						if eff_lin_b.length_squared() > 1e-8 || ang_speed_b > 1e-4 {
 							let b_rad = rotational_max_radius(sb, lp_b);
-							let margin = ang_speed_b.mul_add(b_rad, eff_lin_b.length()) * delta_time;
+							let margin = (ang_speed_b * b_rad + eff_lin_b.length()) * delta_time;
 							qaabb = qaabb.expanded(Vec3::splat(margin));
 						}
 						mesh.query_triangles(&qaabb, |tri| {
@@ -297,7 +295,7 @@ fn compute_ccd_update(
 						let mut qaabb = sweep_aabb.transform_by_pose(&inv_obs).expanded(Vec3::splat(1e-3));
 						if eff_lin_b.length_squared() > 1e-8 || ang_speed_b > 1e-4 {
 							let b_rad = rotational_max_radius(sb, lp_b);
-							let margin = ang_speed_b.mul_add(b_rad, eff_lin_b.length()) * delta_time;
+							let margin = (ang_speed_b * b_rad + eff_lin_b.length()) * delta_time;
 							qaabb = qaabb.expanded(Vec3::splat(margin));
 						}
 						hf.query_triangles(&qaabb, |tri| {

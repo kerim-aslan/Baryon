@@ -34,7 +34,7 @@ cloned_instead_of_copied = "warn"
 needless_pass_by_value = "warn"
 large_types_passed_by_value = "warn"
 trivially_copy_pass_by_ref = "warn"
-suboptimal_flops = "warn"
+
 missing_errors_doc = "warn"
 must_use_candidate = "warn"
 

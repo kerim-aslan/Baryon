@@ -135,7 +135,7 @@ impl Aabb {
 	#[must_use]
 	pub fn surface_area(&self) -> f32 {
 		let d = self.max - self.min;
-		2.0 * d.x.mul_add(d.y, d.y.mul_add(d.z, d.x * d.z))
+		2.0 * crate::fma(d.x, d.y, crate::fma(d.y, d.z, d.x * d.z))
 	}
 
 	/// Computes the volume of the box.
@@ -176,18 +176,21 @@ impl Aabb {
 		let y_axis = pose.orientation * Vec3::Y;
 		let z_axis = pose.orientation * Vec3::Z;
 		let rot_ext = Vec3::new(
-			x_axis
-				.x
-				.abs()
-				.mul_add(extents.x, y_axis.x.abs().mul_add(extents.y, z_axis.x.abs() * extents.z)),
-			x_axis
-				.y
-				.abs()
-				.mul_add(extents.x, y_axis.y.abs().mul_add(extents.y, z_axis.y.abs() * extents.z)),
-			x_axis
-				.z
-				.abs()
-				.mul_add(extents.x, y_axis.z.abs().mul_add(extents.y, z_axis.z.abs() * extents.z)),
+			crate::fma(
+				x_axis.x.abs(),
+				extents.x,
+				crate::fma(y_axis.x.abs(), extents.y, z_axis.x.abs() * extents.z),
+			),
+			crate::fma(
+				x_axis.y.abs(),
+				extents.x,
+				crate::fma(y_axis.y.abs(), extents.y, z_axis.y.abs() * extents.z),
+			),
+			crate::fma(
+				x_axis.z.abs(),
+				extents.x,
+				crate::fma(y_axis.z.abs(), extents.y, z_axis.z.abs() * extents.z),
+			),
 		);
 		let world_center = pose.transform_point(center);
 		Self::new(world_center - rot_ext, world_center + rot_ext)

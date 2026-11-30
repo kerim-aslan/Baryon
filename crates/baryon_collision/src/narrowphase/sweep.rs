@@ -119,7 +119,7 @@ impl NarrowPhase {
 				break;
 			}
 			let closing_speed = approach / dist;
-			t += 0.5f32.mul_add(-HIT_TOLERANCE, dist).max(1e-4) / closing_speed;
+			t += (dist - 0.5 * HIT_TOLERANCE).max(1e-4) / closing_speed;
 			if t >= max_distance {
 				break;
 			}

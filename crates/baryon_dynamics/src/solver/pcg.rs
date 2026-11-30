@@ -241,10 +241,10 @@ pub(super) fn solve_distance_velocity_pcg(
 		let vb = bb.linear_velocity + bb.angular_velocity.cross(item.r_b);
 		let rhs = -(va - vb).dot(item.u);
 		scratch.res_s[i] = rhs;
-		res_sq0 = f64::from(rhs).mul_add(f64::from(rhs), res_sq0);
+		res_sq0 += f64::from(rhs) * f64::from(rhs);
 		scratch.z_s[i] = item.inv_k_diag * rhs;
 		scratch.p_s[i] = scratch.z_s[i];
-		rz_old = f64::from(rhs).mul_add(f64::from(scratch.z_s[i]), rz_old);
+		rz_old += f64::from(rhs) * f64::from(scratch.z_s[i]);
 	}
 
 	if res_sq0 < 1e-12 || rz_old <= 1e-18 {
@@ -281,8 +281,8 @@ pub(super) fn solve_distance_velocity_pcg(
 		for (i, item) in items.iter().enumerate() {
 			let dva = scratch.dv[item.ia] + scratch.dw[item.ia].cross(item.r_a);
 			let dvb = scratch.dv[item.ib] + scratch.dw[item.ib].cross(item.r_b);
-			scratch.q_s[i] = (item.k_diag * scratch.p_s[i]).mul_add(1e-7, (dva - dvb).dot(item.u));
-			p_ap = f64::from(scratch.p_s[i]).mul_add(f64::from(scratch.q_s[i]), p_ap);
+			scratch.q_s[i] = (item.k_diag * scratch.p_s[i]) * 1e-7 + (dva - dvb).dot(item.u);
+			p_ap += f64::from(scratch.p_s[i]) * f64::from(scratch.q_s[i]);
 		}
 		if p_ap <= 1e-18 {
 			break;
@@ -290,9 +290,9 @@ pub(super) fn solve_distance_velocity_pcg(
 		let alpha = (rz_old / p_ap) as f32;
 		let mut res_sq = 0.0_f64;
 		for i in 0..m {
-			scratch.lam_s[i] = scratch.p_s[i].mul_add(alpha, scratch.lam_s[i]);
-			scratch.res_s[i] = scratch.q_s[i].mul_add(-alpha, scratch.res_s[i]);
-			res_sq = f64::from(scratch.res_s[i]).mul_add(f64::from(scratch.res_s[i]), res_sq);
+			scratch.lam_s[i] += scratch.p_s[i] * alpha;
+			scratch.res_s[i] -= scratch.q_s[i] * alpha;
+			res_sq += f64::from(scratch.res_s[i]) * f64::from(scratch.res_s[i]);
 		}
 		if res_sq < 1e-12 {
 			break;
@@ -300,14 +300,14 @@ pub(super) fn solve_distance_velocity_pcg(
 		let mut rz_new = 0.0_f64;
 		for (i, item) in items.iter().enumerate() {
 			scratch.z_s[i] = item.inv_k_diag * scratch.res_s[i];
-			rz_new = f64::from(scratch.res_s[i]).mul_add(f64::from(scratch.z_s[i]), rz_new);
+			rz_new += f64::from(scratch.res_s[i]) * f64::from(scratch.z_s[i]);
 		}
 		if rz_new <= 1e-18 {
 			break;
 		}
 		let beta = (rz_new / rz_old) as f32;
 		for i in 0..m {
-			scratch.p_s[i] = scratch.p_s[i].mul_add(beta, scratch.z_s[i]);
+			scratch.p_s[i] = scratch.p_s[i] * beta + scratch.z_s[i];
 		}
 		rz_old = rz_new;
 	}
@@ -560,10 +560,10 @@ pub(super) fn solve_distance_position_pcg(
 	for (i, item) in items.iter().enumerate() {
 		let rhs = -item.pos_error * 0.85;
 		scratch.res_s[i] = rhs;
-		res_sq0 = f64::from(rhs).mul_add(f64::from(rhs), res_sq0);
+		res_sq0 += f64::from(rhs) * f64::from(rhs);
 		scratch.z_s[i] = item.inv_k_diag * rhs;
 		scratch.p_s[i] = scratch.z_s[i];
-		rz_old = f64::from(rhs).mul_add(f64::from(scratch.z_s[i]), rz_old);
+		rz_old += f64::from(rhs) * f64::from(scratch.z_s[i]);
 	}
 	if res_sq0 < 1e-12 || rz_old <= 1e-18 {
 		return;
@@ -599,8 +599,8 @@ pub(super) fn solve_distance_position_pcg(
 		for (i, item) in items.iter().enumerate() {
 			let dva = scratch.dv[item.ia] + scratch.dw[item.ia].cross(item.r_a);
 			let dvb = scratch.dv[item.ib] + scratch.dw[item.ib].cross(item.r_b);
-			scratch.q_s[i] = (item.k_diag * scratch.p_s[i]).mul_add(1e-7, (dva - dvb).dot(item.u));
-			p_ap = f64::from(scratch.p_s[i]).mul_add(f64::from(scratch.q_s[i]), p_ap);
+			scratch.q_s[i] = (item.k_diag * scratch.p_s[i]) * 1e-7 + (dva - dvb).dot(item.u);
+			p_ap += f64::from(scratch.p_s[i]) * f64::from(scratch.q_s[i]);
 		}
 		if p_ap <= 1e-18 {
 			break;
@@ -608,9 +608,9 @@ pub(super) fn solve_distance_position_pcg(
 		let alpha = (rz_old / p_ap) as f32;
 		let mut res_sq = 0.0_f64;
 		for i in 0..m {
-			scratch.lam_s[i] = scratch.p_s[i].mul_add(alpha, scratch.lam_s[i]);
-			scratch.res_s[i] = scratch.q_s[i].mul_add(-alpha, scratch.res_s[i]);
-			res_sq = f64::from(scratch.res_s[i]).mul_add(f64::from(scratch.res_s[i]), res_sq);
+			scratch.lam_s[i] += scratch.p_s[i] * alpha;
+			scratch.res_s[i] -= scratch.q_s[i] * alpha;
+			res_sq += f64::from(scratch.res_s[i]) * f64::from(scratch.res_s[i]);
 		}
 		if res_sq < 1e-12 {
 			break;
@@ -618,14 +618,14 @@ pub(super) fn solve_distance_position_pcg(
 		let mut rz_new = 0.0_f64;
 		for (i, item) in items.iter().enumerate() {
 			scratch.z_s[i] = item.inv_k_diag * scratch.res_s[i];
-			rz_new = f64::from(scratch.res_s[i]).mul_add(f64::from(scratch.z_s[i]), rz_new);
+			rz_new += f64::from(scratch.res_s[i]) * f64::from(scratch.z_s[i]);
 		}
 		if rz_new <= 1e-18 {
 			break;
 		}
 		let beta = (rz_new / rz_old) as f32;
 		for i in 0..m {
-			scratch.p_s[i] = scratch.p_s[i].mul_add(beta, scratch.z_s[i]);
+			scratch.p_s[i] = scratch.p_s[i] * beta + scratch.z_s[i];
 		}
 		rz_old = rz_new;
 	}

@@ -206,7 +206,7 @@ pub(crate) fn update_sleep(
 					all_ready_to_sleep = false;
 				}
 			} else if v_sq < 4.0 * lin_thresh_sq && w_sq < 4.0 * ang_thresh_sq {
-				state.sleep_timer = 2.0_f32.mul_add(-dt, state.sleep_timer).max(0.0);
+				state.sleep_timer = (state.sleep_timer - 2.0 * dt).max(0.0);
 				state.set_sleeping(false);
 				all_ready_to_sleep = false;
 			} else {

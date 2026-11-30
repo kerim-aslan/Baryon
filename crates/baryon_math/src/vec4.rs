@@ -77,9 +77,10 @@ impl Vec4 {
 	#[inline]
 	#[must_use]
 	pub fn dot(self, other: Self) -> f32 {
-		self.x.mul_add(
+		crate::fma(
+			self.x,
 			other.x,
-			self.y.mul_add(other.y, self.z.mul_add(other.z, self.w * other.w)),
+			crate::fma(self.y, other.y, crate::fma(self.z, other.z, self.w * other.w)),
 		)
 	}
 

@@ -97,17 +97,16 @@ impl Vec3 {
 	#[inline]
 	#[must_use]
 	pub fn dot(self, other: Self) -> f32 {
-		self.x.mul_add(other.x, self.y.mul_add(other.y, self.z * other.z))
+		crate::fma(self.x, other.x, crate::fma(self.y, other.y, self.z * other.z))
 	}
-
 	/// Computes the cross product `self × other`.
 	#[inline]
 	#[must_use]
 	pub fn cross(self, other: Self) -> Self {
 		Self::new(
-			self.y.mul_add(other.z, -(self.z * other.y)),
-			self.z.mul_add(other.x, -(self.x * other.z)),
-			self.x.mul_add(other.y, -(self.y * other.x)),
+			crate::fma(self.y, other.z, -(self.z * other.y)),
+			crate::fma(self.z, other.x, -(self.x * other.z)),
+			crate::fma(self.x, other.y, -(self.y * other.x)),
 		)
 	}
 
@@ -253,9 +252,9 @@ impl Vec3 {
 	#[must_use]
 	pub fn lerp(self, other: Self, t: f32) -> Self {
 		Self::new(
-			(other.x - self.x).mul_add(t, self.x),
-			(other.y - self.y).mul_add(t, self.y),
-			(other.z - self.z).mul_add(t, self.z),
+			crate::fma(other.x - self.x, t, self.x),
+			crate::fma(other.y - self.y, t, self.y),
+			crate::fma(other.z - self.z, t, self.z),
 		)
 	}
 
@@ -280,8 +279,8 @@ impl Vec3 {
 		let sign = if self.z >= 0.0 { 1.0 } else { -1.0 };
 		let a = -1.0 / (sign + self.z);
 		let b = self.x * self.y * a;
-		let t1 = Self::new((self.x * self.x * a).mul_add(sign, 1.0), sign * b, -sign * self.x);
-		let t2 = Self::new(b, self.y.mul_add(self.y * a, sign), -self.y);
+		let t1 = Self::new(crate::fma(self.x * self.x * a, sign, 1.0), sign * b, -sign * self.x);
+		let t2 = Self::new(b, crate::fma(self.y, self.y * a, sign), -self.y);
 		(t1, t2)
 	}
 }
@@ -470,7 +469,7 @@ impl DVec3 {
 	#[inline]
 	#[must_use]
 	pub fn dot(self, other: Self) -> f64 {
-		self.x.mul_add(other.x, self.y.mul_add(other.y, self.z * other.z))
+		crate::fma_f64(self.x, other.x, crate::fma_f64(self.y, other.y, self.z * other.z))
 	}
 
 	/// Computes the cross product `self × other`.
@@ -478,9 +477,9 @@ impl DVec3 {
 	#[must_use]
 	pub fn cross(self, other: Self) -> Self {
 		Self::new(
-			self.y.mul_add(other.z, -(self.z * other.y)),
-			self.z.mul_add(other.x, -(self.x * other.z)),
-			self.x.mul_add(other.y, -(self.y * other.x)),
+			crate::fma_f64(self.y, other.z, -(self.z * other.y)),
+			crate::fma_f64(self.z, other.x, -(self.x * other.z)),
+			crate::fma_f64(self.x, other.y, -(self.y * other.x)),
 		)
 	}
 

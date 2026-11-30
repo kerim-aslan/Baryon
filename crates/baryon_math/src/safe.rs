@@ -27,7 +27,35 @@ pub fn safe_div_vec3(v: Vec3, s: f32) -> Option<Vec3> {
 	let res = v / s;
 	res.is_finite().then_some(res)
 }
+/// Computes `a * b + c` using hardware FMA when `+fma` is enabled and `a * b + c` otherwise.
+/// Computes `a * b + c`, using hardware FMA when `+fma` is enabled and plain `a * b + c`
+/// otherwise so portable `x86_64` builds never emit slow `libm::fmaf` calls.
+#[inline(always)]
+#[must_use]
+pub fn fma(a: f32, b: f32, c: f32) -> f32 {
+	#[cfg(target_feature = "fma")]
+	{
+		a.mul_add(b, c)
+	}
+	#[cfg(not(target_feature = "fma"))]
+	{
+		a * b + c
+	}
+}
 
+/// `f64` counterpart of [`fma`].
+#[inline(always)]
+#[must_use]
+pub fn fma_f64(a: f64, b: f64, c: f64) -> f64 {
+	#[cfg(target_feature = "fma")]
+	{
+		a.mul_add(b, c)
+	}
+	#[cfg(not(target_feature = "fma"))]
+	{
+		a * b + c
+	}
+}
 /// Inverts a `Mat3` safely with a scale-invariant singularity check, returning `None`
 /// if singular or non-finite.
 #[inline]
@@ -118,11 +146,11 @@ pub fn solve_sym3(k: Mat3, rhs: Vec3) -> Vec3 {
 		let a = m[i][i];
 		let b = m[i][j];
 		let d = m[j][j];
-		let det = a.mul_add(d, -(b * b));
+		let det = crate::fma(a, d, -(b * b));
 		if det > 1e-10 * a * d {
 			let inv_det = 1.0 / det;
-			out[i] = d.mul_add(rhs[i], -(b * rhs[j])) * inv_det;
-			out[j] = (-b).mul_add(rhs[i], a * rhs[j]) * inv_det;
+			out[i] = crate::fma(d, rhs[i], -(b * rhs[j])) * inv_det;
+			out[j] = crate::fma(-b, rhs[i], a * rhs[j]) * inv_det;
 			return Vec3::from_array(out);
 		}
 	}

@@ -57,7 +57,7 @@ impl Vec2 {
 	#[inline]
 	#[must_use]
 	pub fn dot(self, other: Self) -> f32 {
-		self.x.mul_add(other.x, self.y * other.y)
+		crate::fma(self.x, other.x, self.y * other.y)
 	}
 
 	/// Returns the squared Euclidean length.
@@ -155,8 +155,8 @@ impl Vec2 {
 	#[must_use]
 	pub fn lerp(self, other: Self, t: f32) -> Self {
 		Self::new(
-			(other.x - self.x).mul_add(t, self.x),
-			(other.y - self.y).mul_add(t, self.y),
+			crate::fma(other.x - self.x, t, self.x),
+			crate::fma(other.y - self.y, t, self.y),
 		)
 	}
 

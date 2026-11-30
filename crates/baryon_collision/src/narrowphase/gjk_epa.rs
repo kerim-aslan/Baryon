@@ -114,7 +114,7 @@ fn closest_point_on_triangle_to_origin(a: Vec3, b: Vec3, c: Vec3) -> (Vec3, f32,
 		return (b, 0.0, 1.0, 0.0);
 	}
 
-	let vc = d1.mul_add(d4, -(d3 * d2));
+	let vc = d1 * d4 - d3 * d2;
 	if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
 		let denom = d1 - d3;
 		let t = if denom > 1e-20 { d1 / denom } else { 0.0 };
@@ -128,14 +128,14 @@ fn closest_point_on_triangle_to_origin(a: Vec3, b: Vec3, c: Vec3) -> (Vec3, f32,
 		return (c, 0.0, 0.0, 1.0);
 	}
 
-	let vb = d5.mul_add(d2, -(d1 * d6));
+	let vb = d5 * d2 - d1 * d6;
 	if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
 		let denom = d2 - d6;
 		let t = if denom > 1e-20 { d2 / denom } else { 0.0 };
 		return (a + ac * t, 1.0 - t, 0.0, t);
 	}
 
-	let va = d3.mul_add(d6, -(d5 * d4));
+	let va = d3 * d6 - d5 * d4;
 	if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
 		let denom = (d4 - d3) + (d5 - d6);
 		let t = if denom > 1e-20 { (d4 - d3) / denom } else { 0.0 };

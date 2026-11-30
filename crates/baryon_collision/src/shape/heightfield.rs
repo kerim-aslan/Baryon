@@ -122,8 +122,8 @@ impl HeightfieldData {
 		let mut vx = x as f32 * self.cell_size;
 		let mut vz = z as f32 * self.cell_size;
 		if self.centered {
-			vx = total_w.mul_add(-0.5, vx);
-			vz = total_l.mul_add(-0.5, vz);
+			vx -= total_w * 0.5;
+			vz -= total_l * 0.5;
 		}
 		Vec3::new(vx, h, vz)
 	}

@@ -92,7 +92,7 @@ impl Quat {
 	#[inline]
 	#[must_use]
 	pub fn from_rotation_arc(from: Vec3, to: Vec3) -> Self {
-		let one_minus_eps = 2.0f32.mul_add(-f32::EPSILON, 1.0);
+		let one_minus_eps = crate::fma(2.0, -f32::EPSILON, 1.0);
 		let dot = from.dot(to);
 		if dot > one_minus_eps {
 			Self::IDENTITY
@@ -163,9 +163,10 @@ impl Quat {
 	#[inline]
 	#[must_use]
 	pub fn dot(self, other: Self) -> f32 {
-		self.x.mul_add(
+		crate::fma(
+			self.x,
 			other.x,
-			self.y.mul_add(other.y, self.z.mul_add(other.z, self.w * other.w)),
+			crate::fma(self.y, other.y, crate::fma(self.z, other.z, self.w * other.w)),
 		)
 	}
 
@@ -265,10 +266,10 @@ impl Quat {
 		}
 		if dot > 0.9995 {
 			return Self::from_xyzw(
-				(other.x - self.x).mul_add(t, self.x),
-				(other.y - self.y).mul_add(t, self.y),
-				(other.z - self.z).mul_add(t, self.z),
-				(other.w - self.w).mul_add(t, self.w),
+				crate::fma(other.x - self.x, t, self.x),
+				crate::fma(other.y - self.y, t, self.y),
+				crate::fma(other.z - self.z, t, self.z),
+				crate::fma(other.w - self.w, t, self.w),
 			)
 			.normalize();
 		}
@@ -277,10 +278,10 @@ impl Quat {
 		let s0 = ((1.0 - t) * theta).sin() / sin_theta;
 		let s1 = (t * theta).sin() / sin_theta;
 		Self::from_xyzw(
-			self.x.mul_add(s0, other.x * s1),
-			self.y.mul_add(s0, other.y * s1),
-			self.z.mul_add(s0, other.z * s1),
-			self.w.mul_add(s0, other.w * s1),
+			crate::fma(self.x, s0, other.x * s1),
+			crate::fma(self.y, s0, other.y * s1),
+			crate::fma(self.z, s0, other.z * s1),
+			crate::fma(self.w, s0, other.w * s1),
 		)
 	}
 }
@@ -290,14 +291,26 @@ impl Mul for Quat {
 	#[inline]
 	fn mul(self, rhs: Self) -> Self {
 		Self::from_xyzw(
-			self.w
-				.mul_add(rhs.x, self.x.mul_add(rhs.w, self.y.mul_add(rhs.z, -(self.z * rhs.y)))),
-			self.w
-				.mul_add(rhs.y, self.y.mul_add(rhs.w, self.z.mul_add(rhs.x, -(self.x * rhs.z)))),
-			self.w
-				.mul_add(rhs.z, self.z.mul_add(rhs.w, self.x.mul_add(rhs.y, -(self.y * rhs.x)))),
-			self.w
-				.mul_add(rhs.w, -(self.x.mul_add(rhs.x, self.y.mul_add(rhs.y, self.z * rhs.z)))),
+			crate::fma(
+				self.w,
+				rhs.x,
+				crate::fma(self.x, rhs.w, crate::fma(self.y, rhs.z, -(self.z * rhs.y))),
+			),
+			crate::fma(
+				self.w,
+				rhs.y,
+				crate::fma(self.y, rhs.w, crate::fma(self.z, rhs.x, -(self.x * rhs.z))),
+			),
+			crate::fma(
+				self.w,
+				rhs.z,
+				crate::fma(self.z, rhs.w, crate::fma(self.x, rhs.y, -(self.y * rhs.x))),
+			),
+			crate::fma(
+				self.w,
+				rhs.w,
+				-crate::fma(self.x, rhs.x, crate::fma(self.y, rhs.y, self.z * rhs.z)),
+			),
 		)
 	}
 }
@@ -374,9 +387,10 @@ impl DQuat {
 	#[inline]
 	#[must_use]
 	pub fn dot(self, other: Self) -> f64 {
-		self.x.mul_add(
+		crate::fma_f64(
+			self.x,
 			other.x,
-			self.y.mul_add(other.y, self.z.mul_add(other.z, self.w * other.w)),
+			crate::fma_f64(self.y, other.y, crate::fma_f64(self.z, other.z, self.w * other.w)),
 		)
 	}
 
@@ -432,14 +446,26 @@ impl Mul for DQuat {
 	#[inline]
 	fn mul(self, rhs: Self) -> Self {
 		Self::from_xyzw(
-			self.w
-				.mul_add(rhs.x, self.x.mul_add(rhs.w, self.y.mul_add(rhs.z, -(self.z * rhs.y)))),
-			self.w
-				.mul_add(rhs.y, self.y.mul_add(rhs.w, self.z.mul_add(rhs.x, -(self.x * rhs.z)))),
-			self.w
-				.mul_add(rhs.z, self.z.mul_add(rhs.w, self.x.mul_add(rhs.y, -(self.y * rhs.x)))),
-			self.w
-				.mul_add(rhs.w, -(self.x.mul_add(rhs.x, self.y.mul_add(rhs.y, self.z * rhs.z)))),
+			crate::fma_f64(
+				self.w,
+				rhs.x,
+				crate::fma_f64(self.x, rhs.w, crate::fma_f64(self.y, rhs.z, -(self.z * rhs.y))),
+			),
+			crate::fma_f64(
+				self.w,
+				rhs.y,
+				crate::fma_f64(self.y, rhs.w, crate::fma_f64(self.z, rhs.x, -(self.x * rhs.z))),
+			),
+			crate::fma_f64(
+				self.w,
+				rhs.z,
+				crate::fma_f64(self.z, rhs.w, crate::fma_f64(self.x, rhs.y, -(self.y * rhs.x))),
+			),
+			crate::fma_f64(
+				self.w,
+				rhs.w,
+				-crate::fma_f64(self.x, rhs.x, crate::fma_f64(self.y, rhs.y, self.z * rhs.z)),
+			),
 		)
 	}
 }

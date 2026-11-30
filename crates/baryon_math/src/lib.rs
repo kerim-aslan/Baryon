@@ -25,8 +25,8 @@ pub use pose::Pose;
 pub use quat::{DQuat, Quat};
 pub use ray::Ray;
 pub use safe::{
-	integrate_quat_delta, orthonormal_basis, safe_div_vec3, solve_sym3, try_inverse_mat3, try_normalize_quat,
-	try_normalize_vec3,
+	fma, fma_f64, integrate_quat_delta, orthonormal_basis, safe_div_vec3, solve_sym3, try_inverse_mat3,
+	try_normalize_quat, try_normalize_vec3,
 };
 pub use vec2::Vec2;
 pub use vec3::{DVec3, Vec3};

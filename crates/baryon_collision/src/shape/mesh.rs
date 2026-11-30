@@ -295,7 +295,7 @@ impl StaticMeshData {
 			}
 			let lc = left_count[i - 1];
 			if lc > 0 && sum_r > 0 {
-				let cost = (lc as f32).mul_add(left_area[i - 1], (sum_r as f32) * acc_r.surface_area());
+				let cost = (lc as f32) * left_area[i - 1] + (sum_r as f32) * acc_r.surface_area();
 				if cost < best_cost {
 					best_cost = cost;
 					best_split = i as isize;
@@ -306,7 +306,7 @@ impl StaticMeshData {
 		let split_pos = if best_split > 0 {
 			((best_split as f32) * axis_extent / (K_BINS as f32)) + axis_min
 		} else {
-			axis_extent.mul_add(0.5, axis_min)
+			axis_min + axis_extent * 0.5
 		};
 
 		let mut i = first;

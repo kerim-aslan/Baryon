@@ -213,8 +213,8 @@ fn solve_contact_normal_pair_block_core(
 
 	let a0 = p0.normal_impulse;
 	let a1 = p1.normal_impulse;
-	let b0 = (vn0 - bias0) - block.k00.mul_add(a0, block.k01 * a1);
-	let b1 = (vn1 - bias1) - block.k01.mul_add(a0, block.k11 * a1);
+	let b0 = (vn0 - bias0) - (block.k00 * a0 + block.k01 * a1);
+	let b1 = (vn1 - bias1) - (block.k01 * a0 + block.k11 * a1);
 
 	let (x0, x1) = block.solve_lcp(b0, b1);
 	let d0 = x0 - a0;
@@ -271,17 +271,17 @@ fn solve_contact_velocity_core(
 		let old_t1 = pt.tangent_impulse1;
 		let old_t2 = pt.tangent_impulse2;
 		let mut new_t1 = if pt.tangent_mass1 > 0.0 {
-			rel_vel_tan.dot(t1).mul_add(-pt.tangent_mass1, old_t1)
+			old_t1 - rel_vel_tan.dot(t1) * pt.tangent_mass1
 		} else {
 			old_t1
 		};
 		let mut new_t2 = if pt.tangent_mass2 > 0.0 {
-			rel_vel_tan.dot(t2).mul_add(-pt.tangent_mass2, old_t2)
+			old_t2 - rel_vel_tan.dot(t2) * pt.tangent_mass2
 		} else {
 			old_t2
 		};
 
-		let mag_sq = new_t1.mul_add(new_t1, new_t2 * new_t2);
+		let mag_sq = new_t1 * new_t1 + new_t2 * new_t2;
 		let max_f_sq = max_friction * max_friction;
 		if mag_sq > max_f_sq {
 			if max_friction > 0.0 && mag_sq > 1e-12 {

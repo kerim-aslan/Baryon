@@ -79,9 +79,9 @@ pub(super) fn compute_inertia(children: &[CompoundChild], total_mass: f32) -> Ma
 		// Parallel Axis Theorem relative to the body's local origin Vec3::ZERO.
 		let d = child.local_pose.position;
 		let parallel_axis = Mat3::from_cols(
-			Vec3::new(m_i * d.y.mul_add(d.y, d.z * d.z), -m_i * d.x * d.y, -m_i * d.x * d.z),
-			Vec3::new(-m_i * d.x * d.y, m_i * d.x.mul_add(d.x, d.z * d.z), -m_i * d.y * d.z),
-			Vec3::new(-m_i * d.x * d.z, -m_i * d.y * d.z, m_i * d.x.mul_add(d.x, d.y * d.y)),
+			Vec3::new(m_i * (d.y * d.y + d.z * d.z), -m_i * d.x * d.y, -m_i * d.x * d.z),
+			Vec3::new(-m_i * d.x * d.y, m_i * (d.x * d.x + d.z * d.z), -m_i * d.y * d.z),
+			Vec3::new(-m_i * d.x * d.z, -m_i * d.y * d.z, m_i * (d.x * d.x + d.y * d.y)),
 		);
 		total_i = total_i + i_rot + parallel_axis;
 	}

@@ -21,7 +21,7 @@ impl NarrowPhase {
 		if dist > 1e-6 {
 			let normal = delta / dist;
 			let penetration = total_radius - dist;
-			let contact_point = pose_b.position + normal * penetration.mul_add(-0.5, r_b);
+			let contact_point = pose_b.position + normal * (r_b - 0.5 * penetration);
 			Some(CollisionInfo {
 				has_collision: true,
 				normal,
@@ -128,18 +128,10 @@ impl NarrowPhase {
 			if l.dot(d_vec) < 0.0 {
 				l = -l;
 			}
-			let r_a = ext_a.x.mul_add(
-				axes_a[0].dot(l).abs(),
-				ext_a
-					.y
-					.mul_add(axes_a[1].dot(l).abs(), ext_a.z * axes_a[2].dot(l).abs()),
-			);
-			let r_b = ext_b.x.mul_add(
-				axes_b[0].dot(l).abs(),
-				ext_b
-					.y
-					.mul_add(axes_b[1].dot(l).abs(), ext_b.z * axes_b[2].dot(l).abs()),
-			);
+			let r_a =
+				ext_a.x * axes_a[0].dot(l).abs() + ext_a.y * axes_a[1].dot(l).abs() + ext_a.z * axes_a[2].dot(l).abs();
+			let r_b =
+				ext_b.x * axes_b[0].dot(l).abs() + ext_b.y * axes_b[1].dot(l).abs() + ext_b.z * axes_b[2].dot(l).abs();
 			let s = d_vec.dot(l).abs();
 			let pen = (r_a + r_b) - s;
 			if pen <= 0.0 {
@@ -221,13 +213,13 @@ impl NarrowPhase {
 			let b = d1.dot(d2);
 			let c = d1.dot(r);
 			let f = d2.dot(r);
-			let denom = b.mul_add(-b, 1.0);
+			let denom = 1.0 - b * b;
 			let mut s_a = 0.0_f32;
 			let mut s_b = 0.0_f32;
 			if denom > 1e-6 {
-				s_a = (b.mul_add(f, -c) / denom).clamp(-ext_arr_a[e_a], ext_arr_a[e_a]);
-				s_b = b.mul_add(s_a, f).clamp(-ext_arr_b[e_b], ext_arr_b[e_b]);
-				s_a = b.mul_add(s_b, -c).clamp(-ext_arr_a[e_a], ext_arr_a[e_a]);
+				s_a = ((b * f - c) / denom).clamp(-ext_arr_a[e_a], ext_arr_a[e_a]);
+				s_b = (b * s_a + f).clamp(-ext_arr_b[e_b], ext_arr_b[e_b]);
+				s_a = (b * s_b - c).clamp(-ext_arr_a[e_a], ext_arr_a[e_a]);
 			}
 			let world_pos = ((pt_edge_a + d1 * s_a) + (pt_edge_b + d2 * s_b)) * 0.5;
 			let fid = (1u64 << 48) | ((best_axis_index as u64) << 16) | 1;
@@ -285,7 +277,7 @@ impl NarrowPhase {
 		let dist = dist_sq.sqrt();
 		let normal = if dist > 1e-6 { delta / dist } else { Vec3::Y };
 		let penetration = total_r - dist;
-		let contact_point = pose_sphere.position + normal * penetration.mul_add(-0.5, sphere_radius);
+		let contact_point = pose_sphere.position + normal * (sphere_radius - 0.5 * penetration);
 		Some(CollisionInfo {
 			has_collision: true,
 			normal,
@@ -325,7 +317,7 @@ impl NarrowPhase {
 			try_normalize_vec3(axis_a.cross(axis_b)).unwrap_or(Vec3::Y)
 		};
 		let penetration = total_r - dist;
-		let contact_point = pb + normal * penetration.mul_add(-0.5, r_b);
+		let contact_point = pb + normal * (r_b - 0.5 * penetration);
 		Some(CollisionInfo {
 			has_collision: true,
 			normal,
@@ -366,8 +358,8 @@ impl NarrowPhase {
 			let mut lo = 0.0_f32;
 			let mut hi = 1.0_f32;
 			const PHI: f32 = 0.618_034;
-			let mut m1 = PHI.mul_add(-(hi - lo), hi);
-			let mut m2 = PHI.mul_add(hi - lo, lo);
+			let mut m1 = hi - PHI * (hi - lo);
+			let mut m2 = lo + PHI * (hi - lo);
 			let mut f1 = eval(m1).0;
 			let mut f2 = eval(m2).0;
 			for _ in 0..16 {
@@ -375,13 +367,13 @@ impl NarrowPhase {
 					hi = m2;
 					m2 = m1;
 					f2 = f1;
-					m1 = PHI.mul_add(-(hi - lo), hi);
+					m1 = hi - PHI * (hi - lo);
 					f1 = eval(m1).0;
 				} else {
 					lo = m1;
 					m1 = m2;
 					f1 = f2;
-					m2 = PHI.mul_add(hi - lo, lo);
+					m2 = lo + PHI * (hi - lo);
 					f2 = eval(m2).0;
 				}
 			}
