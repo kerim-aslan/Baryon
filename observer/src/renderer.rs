@@ -748,6 +748,179 @@ pub fn render_frame_to_fb(
 mod tests {
 	use super::*;
 	use crate::scenes::{SceneKind, load_scene};
+	use std::fs;
+	use std::path::Path;
+
+	fn crc32(data: &[u8]) -> u32 {
+		let mut crc = 0xFFFF_FFFF_u32;
+		for &b in data {
+			crc ^= u32::from(b);
+			for _ in 0..8 {
+				let mask = (crc & 1).wrapping_neg();
+				crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+			}
+		}
+		!crc
+	}
+
+	fn adler32(data: &[u8]) -> u32 {
+		const MOD: u32 = 65_521;
+		let mut s1 = 1_u32;
+		let mut s2 = 0_u32;
+		for &b in data {
+			s1 = (s1 + u32::from(b)) % MOD;
+			s2 = (s2 + s1) % MOD;
+		}
+		(s2 << 16) | s1
+	}
+
+	fn push_png_chunk(out: &mut Vec<u8>, tag: [u8; 4], payload: &[u8]) {
+		out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+		let crc_start = out.len();
+		out.extend_from_slice(&tag);
+		out.extend_from_slice(payload);
+		let crc = crc32(&out[crc_start..]);
+		out.extend_from_slice(&crc.to_be_bytes());
+	}
+
+	fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+		let stride = (width as usize) * 4;
+		let raw_len = (stride + 1) * (height as usize);
+		let mut raw = Vec::with_capacity(raw_len);
+		for y in 0..(height as usize) {
+			raw.push(0); // filter type 0 (None)
+			let row_start = y * stride;
+			raw.extend_from_slice(&rgba[row_start..row_start + stride]);
+		}
+
+		// Zlib stream using uncompressed stored DEFLATE blocks (RFC 1950 / 1951).
+		let mut zlib = Vec::with_capacity(raw.len() + 64);
+		zlib.push(0x78);
+		zlib.push(0x01);
+		let mut offset = 0_usize;
+		while offset < raw.len() {
+			let chunk_len = (raw.len() - offset).min(65_535);
+			let is_final = u8::from(offset + chunk_len == raw.len());
+			zlib.push(is_final);
+			let len_u16 = chunk_len as u16;
+			zlib.extend_from_slice(&len_u16.to_le_bytes());
+			zlib.extend_from_slice(&(!len_u16).to_le_bytes());
+			zlib.extend_from_slice(&raw[offset..offset + chunk_len]);
+			offset += chunk_len;
+		}
+		zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+		let mut png = Vec::with_capacity(zlib.len() + 64);
+		png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+		let mut ihdr = Vec::with_capacity(13);
+		ihdr.extend_from_slice(&width.to_be_bytes());
+		ihdr.extend_from_slice(&height.to_be_bytes());
+		ihdr.push(8); // bit depth
+		ihdr.push(6); // color type RGBA
+		ihdr.push(0); // compression
+		ihdr.push(0); // filter
+		ihdr.push(0); // interlace
+		push_png_chunk(&mut png, *b"IHDR", &ihdr);
+		push_png_chunk(&mut png, *b"IDAT", &zlib);
+		push_png_chunk(&mut png, *b"IEND", &[]);
+		png
+	}
+
+	#[test]
+	#[ignore = "Generates README showcase PNGs into docs/assets/ on demand"]
+	fn render_showcase_screenshots() {
+		let assets_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/assets");
+		fs::create_dir_all(&assets_dir).expect("create docs/assets");
+
+		let shots: [(&str, SceneKind, usize, OrbitCamera, DebugRenderOptions); 4] = [
+			(
+				"newtons_cradle.png",
+				SceneKind::NewtonsCradle,
+				48,
+				OrbitCamera {
+					target: Vec3::new(0.0, 3.8, 0.0),
+					distance: 13.0,
+					yaw: 0.25,
+					pitch: 0.20,
+					fov_y: 45.0_f32.to_radians(),
+				},
+				DebugRenderOptions {
+					show_joints: true,
+					show_contacts: true,
+					show_velocities: true,
+					..Default::default()
+				},
+			),
+			(
+				"wrecking_ball_pyramid.png",
+				SceneKind::WreckingBallPyramid,
+				95,
+				OrbitCamera {
+					target: Vec3::new(1.5, 4.2, 0.0),
+					distance: 18.0,
+					yaw: 0.48,
+					pitch: 0.26,
+					fov_y: 45.0_f32.to_radians(),
+				},
+				DebugRenderOptions {
+					color_mode: ColorMode::SpeedHeatmap,
+					show_joints: true,
+					show_contacts: false,
+					show_velocities: false,
+					..Default::default()
+				},
+			),
+			(
+				"spiral_domino_cascade.png",
+				SceneKind::SpiralDominoCascade,
+				210,
+				OrbitCamera {
+					target: Vec3::new(0.0, 1.0, 0.0),
+					distance: 23.0,
+					yaw: 0.65,
+					pitch: 0.58,
+					fov_y: 45.0_f32.to_radians(),
+				},
+				DebugRenderOptions {
+					color_mode: ColorMode::SpeedHeatmap,
+					show_contacts: false,
+					show_velocities: false,
+					..Default::default()
+				},
+			),
+			(
+				"dense_box_pile_1000.png",
+				SceneKind::DenseBoxPile1000,
+				120,
+				OrbitCamera {
+					target: Vec3::new(0.0, 3.8, 0.0),
+					distance: 22.0,
+					yaw: 0.72,
+					pitch: 0.42,
+					fov_y: 45.0_f32.to_radians(),
+				},
+				DebugRenderOptions {
+					color_mode: ColorMode::SleepActivity,
+					show_contacts: false,
+					show_velocities: false,
+					..Default::default()
+				},
+			),
+		];
+
+		let mut fb = SoftFramebuffer::new(960, 540);
+		for (filename, kind, steps, cam, opts) in shots {
+			let mut world = PhysicsWorld::new();
+			load_scene(&mut world, kind);
+			for _ in 0..steps {
+				world.step(1.0 / 60.0);
+			}
+			let frame = RenderFrameData::from_world(&world, steps as u64, false, Vec::new());
+			render_frame_to_fb(&mut fb, &cam, &frame, opts, [15, 19, 28], [24, 30, 44]);
+			let png = encode_rgba_png(fb.width, fb.height, &fb.pixels);
+			fs::write(assets_dir.join(filename), png).expect("write showcase png");
+		}
+	}
 
 	#[test]
 	fn all_scenes_step_and_render_headlessly() {

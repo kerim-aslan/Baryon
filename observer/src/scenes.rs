@@ -25,10 +25,13 @@ pub enum SceneKind {
 	HeadOnCollision1000,
 	Ccd850Mps,
 	SqueezeAndDepenetration,
+	NewtonsCradle,
+	WreckingBallPyramid,
+	SpiralDominoCascade,
 }
 
 impl SceneKind {
-	pub const ALL: [Self; 16] = [
+	pub const ALL: [Self; 19] = [
 		Self::BoxStacking,
 		Self::TunnelingCcd,
 		Self::Ccd850Mps,
@@ -45,6 +48,9 @@ impl SceneKind {
 		Self::DenseBoxPile1000,
 		Self::HeadOnCollision1000,
 		Self::SqueezeAndDepenetration,
+		Self::NewtonsCradle,
+		Self::WreckingBallPyramid,
+		Self::SpiralDominoCascade,
 	];
 
 	#[must_use]
@@ -66,6 +72,9 @@ impl SceneKind {
 			Self::DenseBoxPile1000 => "Dense Box Pile (1000 Boxes)",
 			Self::HeadOnCollision1000 => "Head-On Collision (500 vs 500)",
 			Self::SqueezeAndDepenetration => "Squeeze & Depenetration Stress",
+			Self::NewtonsCradle => "Newton's Cradle (Elastic Transfer)",
+			Self::WreckingBallPyramid => "Wrecking Ball vs Pyramid",
+			Self::SpiralDominoCascade => "Spiral Domino Cascade (60x)",
 		}
 	}
 
@@ -105,6 +114,15 @@ impl SceneKind {
 			}
 			Self::SqueezeAndDepenetration => {
 				"4 squeeze rigs side-by-side: 10-box chain compression, 5-box overlap, tight static vise, and 45-deg V-funnel."
+			}
+			Self::NewtonsCradle => {
+				"6-sphere Newton's Cradle with V-suspended distance joints and elastic momentum transfer."
+			}
+			Self::WreckingBallPyramid => {
+				"80 kg wrecking ball on a BallSocket chain smashing through a multi-tier box pyramid."
+			}
+			Self::SpiralDominoCascade => {
+				"60 dominos arranged along a curved path demonstrating sequential contact & topple propagation."
 			}
 		}
 	}
@@ -726,6 +744,159 @@ pub fn load_scene(world: &mut PhysicsWorld, kind: SceneKind) {
 						half_extents: Vec3::splat(0.45),
 					},
 					friction: 0.5,
+					..Default::default()
+				});
+			}
+		}
+		SceneKind::NewtonsCradle => {
+			add_ground(world, 16.0);
+			let r = 0.52_f32;
+			let spacing = r * 2.02;
+			let rope_len = 5.0_f32;
+			let pivot_y = 6.8_f32;
+			let count = 6_usize;
+			let start_x = -0.5 * ((count - 1) as f32) * spacing;
+
+			for i in 0..count {
+				let x = (i as f32).mul_add(spacing, start_x);
+				let anchor_front = world
+					.create_body(BodyDesc {
+						pose: Pose::from_position(Vec3::new(x, pivot_y, 1.4)),
+						shape: Shape::Sphere { radius: 0.12 },
+						body_type: BodyType::Static,
+						..Default::default()
+					})
+					.unwrap();
+				let anchor_back = world
+					.create_body(BodyDesc {
+						pose: Pose::from_position(Vec3::new(x, pivot_y, -1.4)),
+						shape: Shape::Sphere { radius: 0.12 },
+						body_type: BodyType::Static,
+						..Default::default()
+					})
+					.unwrap();
+
+				let bob_pos = if i == 0 {
+					let theta = 0.72_f32;
+					Vec3::new(
+						rope_len.mul_add(-theta.sin(), x),
+						rope_len.mul_add(-theta.cos(), pivot_y),
+						0.0,
+					)
+				} else {
+					Vec3::new(x, pivot_y - rope_len, 0.0)
+				};
+
+				let bob = world
+					.create_body(BodyDesc {
+						pose: Pose::from_position(bob_pos),
+						shape: Shape::Sphere { radius: r },
+						mass: 2.0,
+						restitution: 0.995,
+						friction: 0.0,
+						linear_damping: 0.0,
+						angular_damping: 0.0,
+						..Default::default()
+					})
+					.unwrap();
+
+				let dist = (bob_pos - Vec3::new(x, pivot_y, 1.4)).length();
+				let _ = world.create_joint(JointDesc::distance(anchor_front, bob, dist));
+				let _ = world.create_joint(JointDesc::distance(anchor_back, bob, dist));
+			}
+		}
+		SceneKind::WreckingBallPyramid => {
+			add_ground(world, 25.0);
+			// 7-tier pyramid (28 boxes x 2 deep = 56 boxes)
+			for z_layer in [-0.6_f32, 0.6_f32] {
+				for row in 0..7 {
+					let cols = 7 - row;
+					let y = (row as f32).mul_add(1.02, 0.55);
+					for col in 0..cols {
+						let x = 0.5f32.mul_add(-((cols - 1) as f32), col as f32).mul_add(1.04, 3.0);
+						let _ = world.create_body(BodyDesc {
+							pose: Pose::from_position(Vec3::new(x, y, z_layer)),
+							shape: Shape::Box {
+								half_extents: Vec3::splat(0.48),
+							},
+							mass: 1.5,
+							friction: 0.65,
+							..Default::default()
+						});
+					}
+				}
+			}
+
+			// Wrecking ball chain suspended above and swung into the pyramid
+			let crane = world
+				.create_body(BodyDesc {
+					pose: Pose::from_position(Vec3::new(-1.5, 8.6, 0.0)),
+					shape: Shape::Box {
+						half_extents: Vec3::splat(0.35),
+					},
+					body_type: BodyType::Static,
+					..Default::default()
+				})
+				.unwrap();
+			let mut prev = crane;
+			for i in 0..5 {
+				let is_ball = i == 4;
+				let pos = Vec3::new(
+					(i as f32 + 1.0).mul_add(-0.95, -1.5),
+					(i as f32 + 1.0).mul_add(-0.95, 8.6),
+					0.0,
+				);
+				let body = world
+					.create_body(BodyDesc {
+						pose: Pose::from_position(pos),
+						shape: if is_ball {
+							Shape::Sphere { radius: 1.05 }
+						} else {
+							Shape::Box {
+								half_extents: Vec3::new(0.16, 0.45, 0.16),
+							}
+						},
+						mass: if is_ball { 80.0 } else { 2.0 },
+						linear_velocity: if is_ball { Vec3::new(7.5, 0.0, 0.0) } else { Vec3::ZERO },
+						use_ccd: is_ball,
+						..Default::default()
+					})
+					.unwrap();
+				let mut jd = JointDesc::ball_socket(prev, body);
+				jd.local_anchor_a = Vec3::new(0.0, -0.5, 0.0);
+				jd.local_anchor_b = Vec3::new(0.0, 0.5, 0.0);
+				let _ = world.create_joint(jd);
+				prev = body;
+			}
+		}
+		SceneKind::SpiralDominoCascade => {
+			add_ground(world, 28.0);
+			let count = 60_usize;
+			for i in 0..count {
+				let t = (i as f32) * 0.22;
+				let radius = t.mul_add(0.55, 2.2);
+				let x = radius * t.cos();
+				let z = radius * t.sin();
+				let tangent = Vec3::new(
+					0.55f32.mul_add(t.cos(), -(radius * t.sin())),
+					0.0,
+					0.55f32.mul_add(t.sin(), radius * t.cos()),
+				)
+				.normalize_or_zero();
+				let yaw = tangent.x.atan2(tangent.z);
+				let mut rot = Quat::from_rotation_y(yaw);
+				if i == 0 {
+					// Tip the first domino forward along the spiral tangent
+					rot = rot * Quat::from_rotation_x(0.42);
+				}
+				let _ = world.create_body(BodyDesc {
+					pose: Pose::new(Vec3::new(x, 0.92, z), rot),
+					shape: Shape::Box {
+						half_extents: Vec3::new(0.42, 0.90, 0.11),
+					},
+					mass: 1.0,
+					friction: 0.45,
+					restitution: 0.15,
 					..Default::default()
 				});
 			}

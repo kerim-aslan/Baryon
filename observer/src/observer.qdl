@@ -134,7 +134,10 @@ root qstd::vbox {
           "Multi-Island Parallel Stress",
           "Dense Box Pile (1000 Boxes)",
           "Head-On Collision (500 vs 500)",
-          "Squeeze & Depenetration Stress"
+          "Squeeze & Depenetration Stress",
+          "Newton's Cradle (Elastic Transfer)",
+          "Wrecking Ball vs Pyramid",
+          "Spiral Domino Cascade (60x)"
         ]
         selected: 0
         on_changed: "SelectScene"
