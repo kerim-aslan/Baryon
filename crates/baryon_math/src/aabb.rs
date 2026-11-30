@@ -1,0 +1,262 @@
+// Copyright (C) 2025-2026 Kerim Aslan
+// SPDX-License-Identifier: GPL-3.0-only
+
+use crate::{Pose, Ray, Vec3};
+
+/// Axis-aligned bounding box in 3D space.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Aabb {
+	/// Minimum corner coordinates.
+	pub min: Vec3,
+	/// Maximum corner coordinates.
+	pub max: Vec3,
+}
+
+impl Aabb {
+	/// Inverted empty sentinel AABB ready for incremental merging.
+	pub const EMPTY: Self = Self {
+		min: Vec3::splat(1e10),
+		max: Vec3::splat(-1e10),
+	};
+
+	/// Zero-sized AABB at the origin.
+	pub const ZERO: Self = Self {
+		min: Vec3::ZERO,
+		max: Vec3::ZERO,
+	};
+
+	/// Creates a new `Aabb` from `min` and `max` corners.
+	#[inline]
+	#[must_use]
+	pub const fn new(min: Vec3, max: Vec3) -> Self {
+		Self { min, max }
+	}
+
+	/// Creates an `Aabb` centered at `center` with `half_extents`.
+	#[inline]
+	#[must_use]
+	pub fn from_center_half_extents(center: Vec3, half_extents: Vec3) -> Self {
+		Self {
+			min: center - half_extents,
+			max: center + half_extents,
+		}
+	}
+
+	/// Computes the bounding box enclosing `points` (or `ZERO` if empty).
+	#[inline]
+	#[must_use]
+	pub fn from_points(points: &[Vec3]) -> Self {
+		let Some((&first, rest)) = points.split_first() else {
+			return Self::ZERO;
+		};
+		let mut min = first;
+		let mut max = first;
+		for &p in rest {
+			min = min.min(p);
+			max = max.max(p);
+		}
+		Self { min, max }
+	}
+
+	/// Returns `true` if `self` overlaps or touches `other`.
+	#[inline]
+	#[must_use]
+	pub fn intersects(&self, other: &Self) -> bool {
+		self.max.x >= other.min.x
+			&& self.min.x <= other.max.x
+			&& self.max.y >= other.min.y
+			&& self.min.y <= other.max.y
+			&& self.max.z >= other.min.z
+			&& self.min.z <= other.max.z
+	}
+
+	/// Returns `true` if `self` completely encloses `other`.
+	#[inline]
+	#[must_use]
+	pub fn contains(&self, other: &Self) -> bool {
+		self.min.x <= other.min.x
+			&& self.max.x >= other.max.x
+			&& self.min.y <= other.min.y
+			&& self.max.y >= other.max.y
+			&& self.min.z <= other.min.z
+			&& self.max.z >= other.max.z
+	}
+
+	/// Returns `true` if point `p` lies inside or on the boundary of `self`.
+	#[inline]
+	#[must_use]
+	pub fn contains_point(&self, p: Vec3) -> bool {
+		p.x >= self.min.x
+			&& p.x <= self.max.x
+			&& p.y >= self.min.y
+			&& p.y <= self.max.y
+			&& p.z >= self.min.z
+			&& p.z <= self.max.z
+	}
+
+	/// Expands `self` in-place to enclose `other`.
+	#[inline]
+	pub fn merge(&mut self, other: &Self) {
+		self.min = self.min.min(other.min);
+		self.max = self.max.max(other.max);
+	}
+
+	/// Returns a new `Aabb` enclosing both `self` and `other`.
+	#[inline]
+	#[must_use]
+	pub fn merged(&self, other: &Self) -> Self {
+		Self {
+			min: self.min.min(other.min),
+			max: self.max.max(other.max),
+		}
+	}
+
+	/// Expands `self` in-place to enclose point `p`.
+	#[inline]
+	pub fn expand_point(&mut self, p: Vec3) {
+		self.min = self.min.min(p);
+		self.max = self.max.max(p);
+	}
+
+	/// Returns a new `Aabb` grown symmetrically by `margin` on every side.
+	#[inline]
+	#[must_use]
+	pub fn expanded(&self, margin: Vec3) -> Self {
+		Self {
+			min: self.min - margin,
+			max: self.max + margin,
+		}
+	}
+
+	/// Computes the surface area of the box (used by SAH/BVH cost heuristics).
+	#[inline]
+	#[must_use]
+	pub fn surface_area(&self) -> f32 {
+		let d = self.max - self.min;
+		2.0 * d.x.mul_add(d.y, d.y.mul_add(d.z, d.x * d.z))
+	}
+
+	/// Computes the volume of the box.
+	#[inline]
+	#[must_use]
+	pub fn volume(&self) -> f32 {
+		let d = self.max - self.min;
+		d.x * d.y * d.z
+	}
+
+	/// Returns the geometric center of the box.
+	#[inline]
+	#[must_use]
+	pub fn center(&self) -> Vec3 {
+		(self.min + self.max) * 0.5
+	}
+
+	/// Returns the full side extents `max - min`.
+	#[inline]
+	#[must_use]
+	pub fn size(&self) -> Vec3 {
+		self.max - self.min
+	}
+
+	/// Returns the half-extents `(max - min) * 0.5`.
+	#[inline]
+	#[must_use]
+	pub fn half_extents(&self) -> Vec3 {
+		(self.max - self.min) * 0.5
+	}
+
+	/// Computes a tight world-space `Aabb` enclosing this local `Aabb` transformed by `pose`.
+	#[must_use]
+	pub fn transform_by_pose(&self, pose: &Pose) -> Self {
+		let center = self.center();
+		let extents = self.half_extents();
+		let x_axis = pose.orientation * Vec3::X;
+		let y_axis = pose.orientation * Vec3::Y;
+		let z_axis = pose.orientation * Vec3::Z;
+		let rot_ext = Vec3::new(
+			x_axis
+				.x
+				.abs()
+				.mul_add(extents.x, y_axis.x.abs().mul_add(extents.y, z_axis.x.abs() * extents.z)),
+			x_axis
+				.y
+				.abs()
+				.mul_add(extents.x, y_axis.y.abs().mul_add(extents.y, z_axis.y.abs() * extents.z)),
+			x_axis
+				.z
+				.abs()
+				.mul_add(extents.x, y_axis.z.abs().mul_add(extents.y, z_axis.z.abs() * extents.z)),
+		);
+		let world_center = pose.transform_point(center);
+		Self::new(world_center - rot_ext, world_center + rot_ext)
+	}
+
+	/// Branchless fast slab ray intersection for non-parallel rays (`parallel_mask == 0`).
+	#[inline]
+	#[must_use]
+	pub fn test_ray_inv_fast(&self, origin: Vec3, inv_dir: Vec3, max_dist: f32) -> Option<f32> {
+		let t1 = (self.min - origin) * inv_dir;
+		let t2 = (self.max - origin) * inv_dir;
+		let tmin_v = t1.min(t2);
+		let tmax_v = t1.max(t2);
+		let tmin = tmin_v.x.max(tmin_v.y).max(tmin_v.z).max(0.0);
+		let tmax = tmax_v.x.min(tmax_v.y).min(tmax_v.z).min(max_dist);
+		(tmin <= tmax).then_some(tmin)
+	}
+
+	/// IEEE-safe slab ray intersection using precomputed `inv_dir` and `parallel_mask`.
+	#[inline]
+	#[must_use]
+	pub fn test_ray_inv(&self, origin: Vec3, inv_dir: Vec3, parallel_mask: u8, max_dist: f32) -> Option<f32> {
+		if parallel_mask == 0 {
+			return self.test_ray_inv_fast(origin, inv_dir, max_dist);
+		}
+		let mut tmin = 0.0_f32;
+		let mut tmax = max_dist;
+		for axis in 0..3 {
+			let orig = origin[axis];
+			let bmin = self.min[axis];
+			let bmax = self.max[axis];
+			if (parallel_mask & (1 << axis)) != 0 {
+				if orig < bmin || orig > bmax {
+					return None;
+				}
+			} else {
+				let inv = inv_dir[axis];
+				let mut t1 = (bmin - orig) * inv;
+				let mut t2 = (bmax - orig) * inv;
+				if t1 > t2 {
+					core::mem::swap(&mut t1, &mut t2);
+				}
+				tmin = tmin.max(t1);
+				tmax = tmax.min(t2);
+				if tmin > tmax {
+					return None;
+				}
+			}
+		}
+		if tmax < 0.0 || tmin > max_dist {
+			None
+		} else {
+			Some(tmin)
+		}
+	}
+
+	/// IEEE-safe slab ray intersection test returning entry distance if hit within `ray.max_distance`.
+	#[must_use]
+	pub fn test_ray(&self, ray: &Ray) -> Option<f32> {
+		let mut parallel_mask = 0u8;
+		let mut inv_dir = Vec3::ZERO;
+		for axis in 0..3 {
+			let d = ray.direction[axis];
+			if d.abs() < 1e-12 {
+				parallel_mask |= 1 << axis;
+			} else {
+				inv_dir[axis] = 1.0 / d;
+			}
+		}
+		self.test_ray_inv(ray.origin, inv_dir, parallel_mask, ray.max_distance)
+	}
+}

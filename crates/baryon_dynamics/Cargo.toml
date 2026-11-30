@@ -1,0 +1,30 @@
+[package]
+name = "baryon_dynamics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["parallel"]
+parallel = ["dep:rayon"]
+serde = [
+	"dep:serde",
+	"baryon_math/serde",
+	"baryon_core/serde",
+	"baryon_collision/serde",
+	"slotmap/serde",
+]
+
+[dependencies]
+baryon_math.workspace = true
+baryon_core.workspace = true
+baryon_collision.workspace = true
+slotmap.workspace = true
+rayon = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true

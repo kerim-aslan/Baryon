@@ -1,0 +1,26 @@
+[package]
+name = "observer"
+description = "Interactive 3D visual debugger and telemetry observer for the Baryon physics engine."
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[workspace]
+
+[dependencies]
+baryon = { path = "..", features = ["serde"] }
+nimbus = { git = "https://github.com/Jixoid/Nimbus" }
+nimbus_rhi_vk = { git = "https://github.com/Jixoid/Nimbus" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+perf = { level = "warn", priority = -1 }
+redundant_clone = "deny"
+cloned_instead_of_copied = "warn"
+needless_pass_by_value = "warn"
+large_types_passed_by_value = "warn"
+trivially_copy_pass_by_ref = "warn"
+suboptimal_flops = "warn"
+must_use_candidate = "warn"

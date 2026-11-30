@@ -1,0 +1,19 @@
+# Rust / Cargo
+/target
+**/*.rs.bk
+*.pdb
+
+# IDE / OS
+/.vscode
+/.idea
+.DS_Store
+Thumbs.db
+
+# Local assets / scratch outputs
+/Asset
+/docs
+*.csv
+*.zip
+*.exe
+*.dll
+*.lib

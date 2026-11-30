@@ -1,0 +1,646 @@
+// Copyright (C) 2025-2026 Kerim Aslan
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Baryon Observer: decoupled visual debugger and telemetry tool built on `baryon` and `nimbus`.
+
+#![forbid(unsafe_code)]
+
+mod render_worker;
+mod renderer;
+mod scenes;
+mod sim;
+mod viewport;
+
+use baryon::SimulationSettings;
+use nimbus::core::{Application, MethodTable, ObjectID, UiTree, WidgetRegistry, Window};
+use nimbus::math::Color;
+use nimbus::theme::{ElevationTokens, Monet, RadiusTokens, StrokeTokens, Theme};
+use nimbus::ui::{Button, MultiProgressBar, ProgressSegment, SpinBox, Switch, Text, Toast};
+use render_worker::{ReadyFramebuffer, RenderSignal, spawn_render_thread};
+use renderer::{ColorMode, RenderFrameData, SoftFramebuffer};
+use scenes::SceneKind;
+use sim::{CommandSender, PhysicsCommand, UiNotice, spawn_physics_thread};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, TryLockError, mpsc};
+use viewport::{GpuViewportTexture, ObserverViewportWidget, ViewportShared};
+
+struct UiLocalState {
+	is_dark: bool,
+	palette_idx: i32,
+}
+
+impl Default for UiLocalState {
+	fn default() -> Self {
+		Self {
+			is_dark: true,
+			palette_idx: 0,
+		}
+	}
+}
+
+fn make_monet(palette: i32, is_dark: bool) -> Monet {
+	match palette {
+		1 => Monet::new(
+			Color::from_oklch(0.68, 0.14, 65.0),
+			Color::from_oklch(0.56, 0.05, 65.0),
+			Color::from_oklch(0.54, 0.07, 300.0),
+			is_dark,
+		),
+		2 => Monet::new(
+			Color::from_oklch(0.64, 0.13, 148.0),
+			Color::from_oklch(0.56, 0.05, 135.0),
+			Color::from_oklch(0.62, 0.10, 95.0),
+			is_dark,
+		),
+		3 => Monet::new(
+			Color::from_oklch(0.66, 0.15, 355.0),
+			Color::from_oklch(0.58, 0.06, 330.0),
+			Color::from_oklch(0.62, 0.11, 35.0),
+			is_dark,
+		),
+		_ => Monet::new(
+			Color::from_oklch(0.66, 0.14, 240.0),
+			Color::from_oklch(0.58, 0.06, 215.0),
+			Color::from_oklch(0.62, 0.11, 175.0),
+			is_dark,
+		),
+	}
+}
+
+#[derive(Clone, Copy)]
+struct UiNodes {
+	viewport: Option<ObjectID>,
+	status_badge: Option<ObjectID>,
+	btn_play_pause: Option<ObjectID>,
+	scene_desc: Option<ObjectID>,
+	speed_label: Option<ObjectID>,
+	sw_sleeping: Option<ObjectID>,
+	sw_speculative: Option<ObjectID>,
+	sw_gyro: Option<ObjectID>,
+	spin_vel_iters: Option<ObjectID>,
+	spin_threads: Option<ObjectID>,
+	profiler_bar: Option<ObjectID>,
+	prof_counts: Option<ObjectID>,
+	prof_manifolds: Option<ObjectID>,
+	prof_total: Option<ObjectID>,
+	prof_integrator: Option<ObjectID>,
+	prof_collision: Option<ObjectID>,
+	prof_solver: Option<ObjectID>,
+	event_lines: [Option<ObjectID>; 10],
+}
+
+fn sync_settings_widgets(tree: &mut UiTree, nodes: UiNodes, s: &SimulationSettings, desc: &str) {
+	if let Some(id) = nodes.sw_sleeping
+		&& let Some(sw) = tree.get_widget_mut::<Switch>(id)
+	{
+		sw.checked = s.sleeping_enabled();
+	}
+	if let Some(id) = nodes.sw_speculative
+		&& let Some(sw) = tree.get_widget_mut::<Switch>(id)
+	{
+		sw.checked = s.speculative_contacts_enabled();
+	}
+	if let Some(id) = nodes.sw_gyro
+		&& let Some(sw) = tree.get_widget_mut::<Switch>(id)
+	{
+		sw.checked = s.gyroscopic_torque_enabled();
+	}
+	if let Some(id) = nodes.spin_vel_iters
+		&& let Some(sp) = tree.get_widget_mut::<SpinBox>(id)
+	{
+		sp.value = s.velocity_iterations as i64;
+	}
+	if let Some(id) = nodes.spin_threads
+		&& let Some(sp) = tree.get_widget_mut::<SpinBox>(id)
+	{
+		sp.value = s.thread_count as i64;
+	}
+	if let Some(id) = nodes.scene_desc
+		&& let Some(txt) = tree.get_widget_mut::<Text>(id)
+	{
+		txt.text = desc.to_owned();
+	}
+}
+
+fn update_ui_readouts(tree: &mut UiTree, nodes: UiNodes, frame: &RenderFrameData) {
+	let p = &frame.profile;
+	if let Some(id) = nodes.status_badge
+		&& let Some(txt) = tree.get_widget_mut::<Text>(id)
+	{
+		let mode = if frame.paused { "PAUSED" } else { "LIVE  " };
+		txt.text = format!("{} | Step: {:05} | {:05.2} ms", mode, frame.step_counter, p.total_ms);
+	}
+	if let Some(id) = nodes.prof_counts
+		&& let Some(txt) = tree.get_widget_mut::<Text>(id)
+	{
+		txt.text = format!(
+			"Bodies: {:4} | Joints: {:2} | Isl: {:2}",
+			frame.body_count, frame.joint_count, p.island_count
+		);
+	}
+	if let Some(id) = nodes.prof_manifolds
+		&& let Some(txt) = tree.get_widget_mut::<Text>(id)
+	{
+		txt.text = format!(
+			"Man: {:4} (Pts: {:4}) | BP: {:4}",
+			p.manifold_count, p.contact_count, p.broadphase_pair_count
+		);
+	}
+	if let Some(id) = nodes.prof_total
+		&& let Some(txt) = tree.get_widget_mut::<Text>(id)
+	{
+		txt.text = format!("Total: {:.3} ms", p.total_ms);
+	}
+	if let Some(id) = nodes.prof_integrator
+		&& let Some(txt) = tree.get_widget_mut::<Text>(id)
+	{
+		txt.text = format!("Integ: {:.3} ms | CCD: {:.3} ms", p.integrator_ms, p.ccd_ms);
+	}
+	if let Some(id) = nodes.prof_collision
+		&& let Some(txt) = tree.get_widget_mut::<Text>(id)
+	{
+		txt.text = format!("Broad: {:.3} ms | Narr: {:.3} ms", p.broadphase_ms, p.narrowphase_ms);
+	}
+	if let Some(id) = nodes.prof_solver
+		&& let Some(txt) = tree.get_widget_mut::<Text>(id)
+	{
+		txt.text = format!("Isl:   {:.3} ms | Solv: {:.3} ms", p.island_ms, p.solver_ms);
+	}
+	if let Some(id) = nodes.profiler_bar
+		&& let Some(bar) = tree.get_widget_mut::<MultiProgressBar>(id)
+	{
+		let total = (p.total_ms as f32).max(0.05);
+		bar.max = Some(total);
+		bar.segments = vec![
+			ProgressSegment::new(
+				(p.integrator_ms + p.ccd_ms) as f32,
+				Some(Color::new(0.32, 0.78, 0.96, 1.0)),
+			),
+			ProgressSegment::new(p.broadphase_ms as f32, Some(Color::new(0.42, 0.85, 0.55, 1.0))),
+			ProgressSegment::new(p.narrowphase_ms as f32, Some(Color::new(0.95, 0.72, 0.30, 1.0))),
+			ProgressSegment::new(
+				(p.island_ms + p.solver_ms) as f32,
+				Some(Color::new(0.95, 0.42, 0.46, 1.0)),
+			),
+		];
+	}
+	for (slot, id_opt) in nodes.event_lines.iter().enumerate() {
+		if let Some(id) = *id_opt
+			&& let Some(txt) = tree.get_widget_mut::<Text>(id)
+		{
+			let line = frame
+				.event_lines
+				.iter()
+				.rev()
+				.nth(slot)
+				.map(|s| {
+					if s.len() > 32 {
+						format!("{}..", &s[..30])
+					} else {
+						s.clone()
+					}
+				})
+				.unwrap_or_else(|| " ".to_owned());
+			txt.text = line;
+		}
+	}
+}
+
+fn main() {
+	nimbus::except::start();
+
+	let (raw_cmd_tx, cmd_rx) = mpsc::channel::<PhysicsCommand>();
+	let cmd_tx = CommandSender::new(raw_cmd_tx);
+	let (ui_tx, ui_rx) = mpsc::channel::<UiNotice>();
+
+	let initial_frame = Arc::new(RenderFrameData {
+		bodies: Vec::new(),
+		joints: Vec::new(),
+		contacts: Vec::new(),
+		profile: Default::default(),
+		body_count: 0,
+		joint_count: 0,
+		step_counter: 0,
+		paused: false,
+		event_lines: Vec::new(),
+	});
+	let latest_frame = Arc::new(Mutex::new(initial_frame));
+	let sim_gen = Arc::new(AtomicU64::new(0));
+	let render_signal = Arc::new(RenderSignal::new());
+	let ready_fb = Arc::new(Mutex::new(ReadyFramebuffer::new(840, 640)));
+	let ready_fb_gen = Arc::new(AtomicU64::new(0));
+
+	let ui_state = Rc::new(RefCell::new(UiLocalState::default()));
+	let viewport_shared = Arc::new(Mutex::new(ViewportShared::default()));
+	let vp_for_widget = Arc::clone(&viewport_shared);
+	let signal_for_widget = Arc::clone(&render_signal);
+
+	{
+		let mut registry = WidgetRegistry::global().write().unwrap();
+		nimbus::ui::register_widgets(&mut registry);
+		registry.register("observer::viewport", move || {
+			Box::new(ObserverViewportWidget::new(
+				Arc::clone(&vp_for_widget),
+				Arc::clone(&signal_for_widget),
+			))
+		});
+	}
+
+	let theme = Theme {
+		elevation: ElevationTokens::default(),
+		radius: RadiusTokens::default(),
+		stroke: StrokeTokens::default(),
+		monet: Monet::from_system().unwrap_or_else(|| make_monet(0, true)),
+	};
+
+	let mut app = Application::new(theme);
+	let app_theme = app.theme;
+	let app_tasks = app.task_queue();
+
+	let main_handle = app.create_window(Window::new("Baryon Observer", 1480, 880));
+	let main_window = app.window_mut(main_handle).unwrap();
+	let tasks = main_window.task_queue();
+
+	let wake_ui: Arc<dyn Fn() + Send + Sync> = {
+		let tq = tasks.clone();
+		Arc::new(move || {
+			tq.push_tree(|_| {});
+		})
+	};
+
+	let physics_handle = spawn_physics_thread(
+		cmd_rx,
+		ui_tx,
+		Arc::clone(&latest_frame),
+		Arc::clone(&sim_gen),
+		Arc::clone(&render_signal),
+		Arc::clone(&wake_ui),
+	);
+	let render_handle = spawn_render_thread(
+		Arc::clone(&render_signal),
+		Arc::clone(&latest_frame),
+		Arc::clone(&viewport_shared),
+		Arc::clone(&ready_fb),
+		Arc::clone(&ready_fb_gen),
+		wake_ui,
+	);
+
+	let nodes_cell = Rc::new(Cell::new(UiNodes {
+		viewport: None,
+		status_badge: None,
+		btn_play_pause: None,
+		scene_desc: None,
+		speed_label: None,
+		sw_sleeping: None,
+		sw_speculative: None,
+		sw_gyro: None,
+		spin_vel_iters: None,
+		spin_threads: None,
+		profiler_bar: None,
+		prof_counts: None,
+		prof_manifolds: None,
+		prof_total: None,
+		prof_integrator: None,
+		prof_collision: None,
+		prof_solver: None,
+		event_lines: [None; 10],
+	}));
+
+	let mut events = MethodTable::new();
+
+	{
+		let tx = cmd_tx.clone();
+		events.register("TogglePause", move || tx.send(PhysicsCommand::TogglePause));
+	}
+	{
+		let tx = cmd_tx.clone();
+		events.register("SingleStep", move || tx.send(PhysicsCommand::SingleStep));
+	}
+	{
+		let tx = cmd_tx.clone();
+		events.register("ResetScene", move || tx.send(PhysicsCommand::ResetScene));
+	}
+	{
+		let tx = cmd_tx.clone();
+		events.register("SaveSnapshot", move || tx.send(PhysicsCommand::SaveSnapshot));
+	}
+	{
+		let tx = cmd_tx.clone();
+		events.register("LoadSnapshot", move || tx.send(PhysicsCommand::LoadSnapshot));
+	}
+	{
+		let tx = cmd_tx.clone();
+		events.register("DropBox", move || tx.send(PhysicsCommand::DropBox));
+	}
+	{
+		let tx = cmd_tx.clone();
+		events.register("DropSphere", move || tx.send(PhysicsCommand::DropSphere));
+	}
+	{
+		let vp_cam = Arc::clone(&viewport_shared);
+		let sig = Arc::clone(&render_signal);
+		events.register("ResetCamera", move || {
+			if let Ok(mut vp) = vp_cam.lock() {
+				vp.camera.reset();
+			}
+			sig.notify();
+		});
+	}
+	{
+		let tx = cmd_tx.clone();
+		events.register("SelectScene", move |idx: usize, _label: String| {
+			if let Some(&scene) = SceneKind::ALL.get(idx) {
+				tx.send(PhysicsCommand::SelectScene(scene));
+			}
+		});
+	}
+	{
+		let tx = cmd_tx.clone();
+		let tq = tasks;
+		let nc = Rc::clone(&nodes_cell);
+		events.register("SetSimSpeed", move |val: f32| {
+			let clamped = val.clamp(0.1, 2.0);
+			tx.send(PhysicsCommand::SetSimSpeed(clamped));
+			let lbl_id = nc.get().speed_label;
+			tq.push_tree(move |tree| {
+				if let Some(id) = lbl_id
+					&& let Some(txt) = tree.get_widget_mut::<Text>(id)
+				{
+					txt.text = format!("Speed: {:.2}x", clamped);
+				}
+			});
+		});
+	}
+	{
+		let tx = cmd_tx.clone();
+		events.register("ToggleSleeping", move |checked: bool| {
+			tx.send(PhysicsCommand::SetSleeping(checked));
+		});
+	}
+	{
+		let tx = cmd_tx.clone();
+		events.register("ToggleSpeculative", move |checked: bool| {
+			tx.send(PhysicsCommand::SetSpeculative(checked));
+		});
+	}
+	{
+		let tx = cmd_tx.clone();
+		events.register("ToggleGyro", move |checked: bool| {
+			tx.send(PhysicsCommand::SetGyro(checked));
+		});
+	}
+	{
+		let tx = cmd_tx.clone();
+		events.register("SetVelIters", move |val: i64| {
+			tx.send(PhysicsCommand::SetVelIters(val.clamp(4, 40) as usize));
+		});
+	}
+	{
+		let tx = cmd_tx.clone();
+		events.register("SetThreads", move |val: i64| {
+			tx.send(PhysicsCommand::SetThreads(val.clamp(1, 8) as usize));
+		});
+	}
+	{
+		let vp = Arc::clone(&viewport_shared);
+		let sig = Arc::clone(&render_signal);
+		events.register("SetColorMode", move |idx: i32, _label: String| {
+			if let Ok(mut shared) = vp.lock() {
+				shared.opts.color_mode = match idx {
+					1 => ColorMode::SleepActivity,
+					2 => ColorMode::SpeedHeatmap,
+					_ => ColorMode::Default,
+				};
+			}
+			sig.notify();
+		});
+	}
+	{
+		let vp = Arc::clone(&viewport_shared);
+		let sig = Arc::clone(&render_signal);
+		events.register("ToggleGrid", move |v: bool| {
+			if let Ok(mut shared) = vp.lock() {
+				shared.opts.show_grid = v;
+			}
+			sig.notify();
+		});
+	}
+	{
+		let vp = Arc::clone(&viewport_shared);
+		let sig = Arc::clone(&render_signal);
+		events.register("ToggleAxes", move |v: bool| {
+			if let Ok(mut shared) = vp.lock() {
+				shared.opts.show_axes = v;
+			}
+			sig.notify();
+		});
+	}
+	{
+		let vp = Arc::clone(&viewport_shared);
+		let sig = Arc::clone(&render_signal);
+		events.register("ToggleShapes", move |v: bool| {
+			if let Ok(mut shared) = vp.lock() {
+				shared.opts.show_shapes = v;
+			}
+			sig.notify();
+		});
+	}
+	{
+		let vp = Arc::clone(&viewport_shared);
+		let sig = Arc::clone(&render_signal);
+		events.register("ToggleAabbs", move |v: bool| {
+			if let Ok(mut shared) = vp.lock() {
+				shared.opts.show_aabbs = v;
+			}
+			sig.notify();
+		});
+	}
+	{
+		let vp = Arc::clone(&viewport_shared);
+		let sig = Arc::clone(&render_signal);
+		events.register("ToggleContacts", move |v: bool| {
+			if let Ok(mut shared) = vp.lock() {
+				shared.opts.show_contacts = v;
+			}
+			sig.notify();
+		});
+	}
+	{
+		let vp = Arc::clone(&viewport_shared);
+		let sig = Arc::clone(&render_signal);
+		events.register("ToggleVelocities", move |v: bool| {
+			if let Ok(mut shared) = vp.lock() {
+				shared.opts.show_velocities = v;
+			}
+			sig.notify();
+		});
+	}
+	{
+		let vp = Arc::clone(&viewport_shared);
+		let sig = Arc::clone(&render_signal);
+		events.register("ToggleJoints", move |v: bool| {
+			if let Ok(mut shared) = vp.lock() {
+				shared.opts.show_joints = v;
+			}
+			sig.notify();
+		});
+	}
+	{
+		let st = Rc::clone(&ui_state);
+		let atq = app_tasks.clone();
+		events.register("ChangePalette", move |idx: i32, _label: String| {
+			let dark = {
+				let mut s = st.borrow_mut();
+				s.palette_idx = idx;
+				s.is_dark
+			};
+			atq.push_theme(move |theme| {
+				theme.monet = make_monet(idx, dark);
+			});
+		});
+	}
+	{
+		let st = Rc::clone(&ui_state);
+		let vp = Arc::clone(&viewport_shared);
+		let sig = Arc::clone(&render_signal);
+		events.register("ChangeThemeMode", move |idx: i32, _label: String| {
+			let dark = idx == 0;
+			let pal = {
+				let mut s = st.borrow_mut();
+				s.is_dark = dark;
+				s.palette_idx
+			};
+			if let Ok(mut shared) = vp.lock() {
+				shared.is_dark = dark;
+			}
+			sig.notify();
+			app_tasks.push_theme(move |theme| {
+				theme.monet = make_monet(pal, dark);
+			});
+		});
+	}
+
+	let scene = nimbus::qdl::load_into_tree(
+		include_str!("observer.qdl"),
+		main_window.tree_mut(),
+		&app_theme,
+		&events,
+	)
+	.expect("Failed to load observer.qdl");
+
+	let nodes = UiNodes {
+		viewport: scene.named_nodes.get("physics_viewport").copied(),
+		status_badge: scene.named_nodes.get("status_badge").copied(),
+		btn_play_pause: scene.named_nodes.get("btn_play_pause").copied(),
+		scene_desc: scene.named_nodes.get("scene_desc").copied(),
+		speed_label: scene.named_nodes.get("speed_label").copied(),
+		sw_sleeping: scene.named_nodes.get("sw_sleeping").copied(),
+		sw_speculative: scene.named_nodes.get("sw_speculative").copied(),
+		sw_gyro: scene.named_nodes.get("sw_gyro").copied(),
+		spin_vel_iters: scene.named_nodes.get("spin_vel_iters").copied(),
+		spin_threads: scene.named_nodes.get("spin_threads").copied(),
+		profiler_bar: scene.named_nodes.get("profiler_bar").copied(),
+		prof_counts: scene.named_nodes.get("prof_counts").copied(),
+		prof_manifolds: scene.named_nodes.get("prof_manifolds").copied(),
+		prof_total: scene.named_nodes.get("prof_total").copied(),
+		prof_integrator: scene.named_nodes.get("prof_integrator").copied(),
+		prof_collision: scene.named_nodes.get("prof_collision").copied(),
+		prof_solver: scene.named_nodes.get("prof_solver").copied(),
+		event_lines: [
+			scene.named_nodes.get("ev_0").copied(),
+			scene.named_nodes.get("ev_1").copied(),
+			scene.named_nodes.get("ev_2").copied(),
+			scene.named_nodes.get("ev_3").copied(),
+			scene.named_nodes.get("ev_4").copied(),
+			scene.named_nodes.get("ev_5").copied(),
+			scene.named_nodes.get("ev_6").copied(),
+			scene.named_nodes.get("ev_7").copied(),
+			scene.named_nodes.get("ev_8").copied(),
+			scene.named_nodes.get("ev_9").copied(),
+		],
+	};
+	nodes_cell.set(nodes);
+
+	let mut staging_fb = SoftFramebuffer::new(840, 640);
+	let mut last_uploaded_fb_gen = 0_u64;
+	let mut last_ui_sim_gen = 0_u64;
+
+	app.set_on_pre_render(move |device, _cmd_manager, window| {
+		while let Ok(notice) = ui_rx.try_recv() {
+			match notice {
+				UiNotice::SyncSettings { settings, scene } => {
+					sync_settings_widgets(window.tree_mut(), nodes, &settings, scene.description());
+				}
+				UiNotice::PauseChanged(paused) => {
+					if let Some(id) = nodes.btn_play_pause
+						&& let Some(btn) = window.tree_mut().get_widget_mut::<Button>(id)
+					{
+						btn.label = if paused { "Play" } else { "Pause" }.to_owned();
+					}
+				}
+				UiNotice::Toast { title, message, kind } => {
+					Toast::builder()
+						.title(title)
+						.message(message)
+						.kind(kind)
+						.show(window.tree_mut());
+				}
+			}
+		}
+
+		// Upload a new 3D framebuffer only when the background render worker finished one.
+		let cur_fb_gen = ready_fb_gen.load(Ordering::Acquire);
+		if cur_fb_gen != last_uploaded_fb_gen {
+			match ready_fb.try_lock() {
+				Ok(mut ready) => {
+					std::mem::swap(&mut staging_fb, &mut ready.fb);
+					last_uploaded_fb_gen = ready.generation;
+					drop(ready);
+
+					if let Some(vp_id) = nodes.viewport
+						&& let Some(vp) = window.tree_mut().get_widget_mut::<ObserverViewportWidget>(vp_id)
+					{
+						let tex = vp.gpu_tex.get_or_insert_with(|| {
+							GpuViewportTexture::new(device, staging_fb.width, staging_fb.height)
+						});
+						tex.ensure_size(device, staging_fb.width, staging_fb.height);
+						tex.upload(&staging_fb.pixels);
+						vp.texture_id = Some(tex.texture_id);
+					}
+				}
+				Err(TryLockError::WouldBlock) => {
+					window.tree.needs_redraw = true;
+				}
+				Err(TryLockError::Poisoned(_)) => {}
+			}
+		}
+
+		// Update profiler & event readouts only when Baryon actually published a newer step.
+		let cur_sim_gen = sim_gen.load(Ordering::Acquire);
+		if cur_sim_gen != last_ui_sim_gen {
+			match latest_frame.try_lock() {
+				Ok(guard) => {
+					let frame = Arc::clone(&guard);
+					drop(guard);
+					last_ui_sim_gen = cur_sim_gen;
+					update_ui_readouts(window.tree_mut(), nodes, &frame);
+				}
+				Err(TryLockError::WouldBlock) => {
+					window.tree.needs_redraw = true;
+				}
+				Err(TryLockError::Poisoned(_)) => {}
+			}
+		}
+	});
+
+	if let Err(e) = app.run() {
+		eprintln!("Baryon Observer exited with error: {e}");
+	}
+
+	cmd_tx.send(PhysicsCommand::Shutdown);
+	render_signal.shutdown();
+	let _ = render_handle.join();
+	let _ = physics_handle.join();
+}

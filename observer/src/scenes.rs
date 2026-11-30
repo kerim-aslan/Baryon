@@ -1,0 +1,734 @@
+// Copyright (C) 2025-2026 Kerim Aslan
+// SPDX-License-Identifier: GPL-3.0-only
+
+use baryon::collision::{CompoundChild, StaticMeshData};
+use baryon::math::{Pose, Quat, Vec3};
+use baryon::{BodyDesc, BodyType, JointDesc, LockAxis, PhysicsWorld, Shape};
+use std::f32::consts::FRAC_PI_4;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SceneKind {
+	BoxStacking,
+	TunnelingCcd,
+	RestitutionBounce,
+	HeavyChainPcg,
+	JointBreakage,
+	RevoluteAndPrismatic,
+	SpringAndConeTwist,
+	CompoundAndPrimitives,
+	DzhanibekovGyro,
+	StaticMeshFloor,
+	TriggerSensors,
+	MultiIslandStress,
+	DenseBoxPile1000,
+	HeadOnCollision1000,
+	Ccd850Mps,
+	SqueezeAndDepenetration,
+}
+
+impl SceneKind {
+	pub const ALL: [Self; 16] = [
+		Self::BoxStacking,
+		Self::TunnelingCcd,
+		Self::Ccd850Mps,
+		Self::RestitutionBounce,
+		Self::HeavyChainPcg,
+		Self::JointBreakage,
+		Self::RevoluteAndPrismatic,
+		Self::SpringAndConeTwist,
+		Self::CompoundAndPrimitives,
+		Self::DzhanibekovGyro,
+		Self::StaticMeshFloor,
+		Self::TriggerSensors,
+		Self::MultiIslandStress,
+		Self::DenseBoxPile1000,
+		Self::HeadOnCollision1000,
+		Self::SqueezeAndDepenetration,
+	];
+
+	#[must_use]
+	pub const fn name(self) -> &'static str {
+		match self {
+			Self::BoxStacking => "Box Stacking Tower (n=10)",
+			Self::TunnelingCcd => "High-Speed CCD Tunneling",
+			Self::Ccd850Mps => "850 m/s Supersonic CCD",
+			Self::RestitutionBounce => "Restitution Bounce Showcase",
+			Self::HeavyChainPcg => "Heavy Chain (BallSocket PCG)",
+			Self::JointBreakage => "Joint Breakage (Cantilever)",
+			Self::RevoluteAndPrismatic => "Revolute Hinge & Prismatic Slider",
+			Self::SpringAndConeTwist => "Spring Suspension & ConeTwist",
+			Self::CompoundAndPrimitives => "Compound & Mixed Primitives",
+			Self::DzhanibekovGyro => "Dzhanibekov Effect (RK4 Gyro)",
+			Self::StaticMeshFloor => "StaticMesh Floor & Primitives",
+			Self::TriggerSensors => "Trigger Sensors & Events",
+			Self::MultiIslandStress => "Multi-Island Parallel Stress",
+			Self::DenseBoxPile1000 => "Dense Box Pile (1000 Boxes)",
+			Self::HeadOnCollision1000 => "Head-On Collision (500 vs 500)",
+			Self::SqueezeAndDepenetration => "Squeeze & Depenetration Stress",
+		}
+	}
+
+	#[must_use]
+	pub const fn description(self) -> &'static str {
+		match self {
+			Self::BoxStacking => {
+				"10-box aligned tower testing SAT clipping, warm-starting and split-impulse stability."
+			}
+			Self::TunnelingCcd => "Sphere and box against thin walls verifying conservative-advancement CCD.",
+			Self::Ccd850Mps => {
+				"850 m/s (~14.2m/frame!) sphere & box vs 4cm thin walls. Tip: use Step or Speed=0.10 to watch impact."
+			}
+			Self::RestitutionBounce => "Spheres dropped from 6m with restitution 0.0, 0.5, 0.8 and 1.0.",
+			Self::HeavyChainPcg => {
+				"6-link BallSocket chain with a heavy 50kg wrecking ball solved via Block-Jacobi PCG."
+			}
+			Self::JointBreakage => "Cantilever Fixed joint that snaps under heavy load and drops freely.",
+			Self::RevoluteAndPrismatic => "Motorized Revolute hinge and limited Prismatic slider side by side.",
+			Self::SpringAndConeTwist => "Soft damped Spring mass and ConeTwist pendulum with swing/twist limits.",
+			Self::CompoundAndPrimitives => {
+				"Compound dumbbell, capsule, cylinder, cone, and convex hull falling onto a floor."
+			}
+			Self::DzhanibekovGyro => {
+				"Zero-G T-handle spinning around its intermediate inertia axis (RK4 gyroscopic torque)."
+			}
+			Self::StaticMeshFloor => "Triangulated SAH BVH StaticMesh terrain with rolling spheres and boxes.",
+			Self::TriggerSensors => {
+				"Falling bodies passing through a trigger sensor volume, logging enter/exit events."
+			}
+			Self::MultiIslandStress => "Multiple independent box stacks showcasing multi-island solving and sleep.",
+			Self::DenseBoxPile1000 => {
+				"10x10x10 dense box pile testing grounded bottom-up sleep, NGS stability, and zero center jitter."
+			}
+			Self::HeadOnCollision1000 => {
+				"500 vs 500 boxes launched head-on at +-25 m/s from a distance to stress active collisions before settling."
+			}
+			Self::SqueezeAndDepenetration => {
+				"4 squeeze rigs side-by-side: 10-box chain compression, 5-box overlap, tight static vise, and 45-deg V-funnel."
+			}
+		}
+	}
+}
+
+fn add_ground(world: &mut PhysicsWorld, half_w: f32) {
+	let _ = world.create_body(BodyDesc {
+		pose: Pose::from_position(Vec3::new(0.0, -0.5, 0.0)),
+		shape: Shape::Box {
+			half_extents: Vec3::new(half_w, 0.5, half_w),
+		},
+		body_type: BodyType::Static,
+		friction: 0.6,
+		restitution: 0.0,
+		..Default::default()
+	});
+}
+
+pub fn load_scene(world: &mut PhysicsWorld, kind: SceneKind) {
+	world.clear();
+	let mut settings = *world.settings();
+	settings.set_gyroscopic_torque(false);
+	settings.set_sleeping(true);
+	world.set_settings(settings);
+	world.set_acceleration_field(Vec3::new(0.0, -9.81, 0.0));
+
+	match kind {
+		SceneKind::BoxStacking => {
+			add_ground(world, 15.0);
+			for i in 0..10 {
+				let _ = world.create_body(BodyDesc {
+					pose: Pose::from_position(Vec3::new(0.0, 0.5 + i as f32, 0.0)),
+					shape: Shape::Box {
+						half_extents: Vec3::splat(0.5),
+					},
+					friction: 0.6,
+					restitution: 0.0,
+					..Default::default()
+				});
+			}
+		}
+		SceneKind::TunnelingCcd => {
+			world.set_acceleration_field(Vec3::ZERO);
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(4.0, 1.5, -1.5)),
+				shape: Shape::Box {
+					half_extents: Vec3::new(0.03, 2.0, 1.2),
+				},
+				body_type: BodyType::Static,
+				..Default::default()
+			});
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(-4.0, 1.5, -1.5)),
+				shape: Shape::Sphere { radius: 0.2 },
+				use_ccd: true,
+				friction: 0.2,
+				restitution: 0.6,
+				linear_velocity: Vec3::new(80.0, 0.0, 0.0),
+				..Default::default()
+			});
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::new(Vec3::new(4.0, 1.5, 1.8), Quat::from_axis_angle(Vec3::Y, FRAC_PI_4)),
+				shape: Shape::Box {
+					half_extents: Vec3::new(0.03, 2.0, 1.5),
+				},
+				body_type: BodyType::Static,
+				..Default::default()
+			});
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(-4.0, 1.5, 1.8)),
+				shape: Shape::Box {
+					half_extents: Vec3::splat(0.25),
+				},
+				use_ccd: true,
+				linear_velocity: Vec3::new(50.0, 0.0, 0.0),
+				..Default::default()
+			});
+		}
+		SceneKind::Ccd850Mps => {
+			world.set_acceleration_field(Vec3::ZERO);
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(4.0, 1.5, -2.0)),
+				shape: Shape::Box {
+					half_extents: Vec3::new(0.02, 2.5, 2.0),
+				},
+				body_type: BodyType::Static,
+				..Default::default()
+			});
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(-12.0, 1.5, -2.0)),
+				shape: Shape::Box {
+					half_extents: Vec3::new(0.2, 2.5, 2.5),
+				},
+				body_type: BodyType::Static,
+				..Default::default()
+			});
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(-8.0, 1.5, -2.0)),
+				shape: Shape::Sphere { radius: 0.2 },
+				use_ccd: true,
+				friction: 0.2,
+				restitution: 0.8,
+				linear_velocity: Vec3::new(850.0, 0.0, 0.0),
+				..Default::default()
+			});
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::new(Vec3::new(4.0, 1.5, 2.5), Quat::from_axis_angle(Vec3::Y, FRAC_PI_4)),
+				shape: Shape::Box {
+					half_extents: Vec3::new(0.02, 2.5, 3.0),
+				},
+				body_type: BodyType::Static,
+				..Default::default()
+			});
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(-8.0, 1.5, 2.5)),
+				shape: Shape::Box {
+					half_extents: Vec3::splat(0.25),
+				},
+				use_ccd: true,
+				friction: 0.2,
+				restitution: 0.5,
+				linear_velocity: Vec3::new(850.0, 0.0, 0.0),
+				..Default::default()
+			});
+		}
+		SceneKind::RestitutionBounce => {
+			add_ground(world, 15.0);
+			for (idx, e) in [0.0_f32, 0.5, 0.8, 1.0].into_iter().enumerate() {
+				let x = (idx as f32 - 1.5) * 2.2;
+				let _ = world.create_body(BodyDesc {
+					pose: Pose::from_position(Vec3::new(x, 6.0, 0.0)),
+					shape: Shape::Sphere { radius: 0.45 },
+					friction: 0.0,
+					restitution: e,
+					linear_damping: 0.0,
+					angular_damping: 0.0,
+					..Default::default()
+				});
+			}
+		}
+		SceneKind::HeavyChainPcg => {
+			add_ground(world, 15.0);
+			let Ok(anchor) = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(0.0, 9.0, 0.0)),
+				shape: Shape::Box {
+					half_extents: Vec3::splat(0.25),
+				},
+				body_type: BodyType::Static,
+				..Default::default()
+			}) else {
+				return;
+			};
+			let mut prev = anchor;
+			let mut prev_pos = Vec3::new(0.0, 9.0, 0.0);
+			for i in 1..=6 {
+				let is_last = i == 6;
+				let shape = if is_last {
+					Shape::Sphere { radius: 0.65 }
+				} else {
+					Shape::Box {
+						half_extents: Vec3::new(0.45, 0.15, 0.15),
+					}
+				};
+				let x_pos = if is_last { i as f32 + 0.15 } else { i as f32 };
+				let link_pos = Vec3::new(x_pos, 9.0, 0.0);
+				if let Ok(link) = world.create_body(BodyDesc {
+					pose: Pose::from_position(link_pos),
+					shape,
+					mass: if is_last { 50.0 } else { 1.0 },
+					..Default::default()
+				}) {
+					let pivot = Vec3::new(i as f32 - 0.5, 9.0, 0.0);
+					let _ = world.create_joint(
+						JointDesc::ball_socket(prev, link)
+							.with_anchors(pivot - prev_pos, pivot - link_pos)
+							.with_collide_connected(false),
+					);
+					prev = link;
+					prev_pos = link_pos;
+				}
+			}
+		}
+		SceneKind::JointBreakage => {
+			add_ground(world, 15.0);
+			let Ok(anchor) = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(0.0, 6.0, 0.0)),
+				shape: Shape::Box {
+					half_extents: Vec3::splat(0.3),
+				},
+				body_type: BodyType::Static,
+				..Default::default()
+			}) else {
+				return;
+			};
+			if let Ok(beam) = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(1.5, 6.0, 0.0)),
+				shape: Shape::Box {
+					half_extents: Vec3::new(1.0, 0.2, 0.2),
+				},
+				mass: 15.0,
+				..Default::default()
+			}) {
+				let _ = world.create_joint(
+					JointDesc::fixed(anchor, beam)
+						.with_anchors(Vec3::new(0.75, 0.0, 0.0), Vec3::new(-0.75, 0.0, 0.0))
+						.with_collide_connected(false)
+						.with_break_force(300.0, 1e10),
+				);
+			}
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(2.2, 8.5, 0.0)),
+				shape: Shape::Sphere { radius: 0.45 },
+				mass: 20.0,
+				..Default::default()
+			});
+		}
+		SceneKind::RevoluteAndPrismatic => {
+			add_ground(world, 15.0);
+			if let (Ok(base), Ok(arm)) = (
+				world.create_body(BodyDesc {
+					pose: Pose::from_position(Vec3::new(-3.0, 4.0, 0.0)),
+					shape: Shape::Box {
+						half_extents: Vec3::splat(0.25),
+					},
+					body_type: BodyType::Static,
+					..Default::default()
+				}),
+				world.create_body(BodyDesc {
+					pose: Pose::from_position(Vec3::new(-1.5, 4.0, 0.0)),
+					shape: Shape::Box {
+						half_extents: Vec3::new(1.0, 0.15, 0.15),
+					},
+					..Default::default()
+				}),
+			) {
+				let _ = world.create_joint(
+					JointDesc::revolute(base, arm, Vec3::Z, Vec3::Z)
+						.with_anchors(Vec3::ZERO, Vec3::new(-1.5, 0.0, 0.0))
+						.with_collide_connected(false)
+						.with_motor(3.0, 40.0),
+				);
+			}
+
+			if let (Ok(rail), Ok(slider)) = (
+				world.create_body(BodyDesc {
+					pose: Pose::from_position(Vec3::new(3.0, 4.0, 0.0)),
+					shape: Shape::Box {
+						half_extents: Vec3::new(2.0, 0.15, 0.15),
+					},
+					body_type: BodyType::Static,
+					..Default::default()
+				}),
+				world.create_body(BodyDesc {
+					pose: Pose::from_position(Vec3::new(3.0, 5.2, 0.0)),
+					shape: Shape::Box {
+						half_extents: Vec3::splat(0.4),
+					},
+					..Default::default()
+				}),
+			) {
+				let _ = world.create_joint(
+					JointDesc::prismatic(rail, slider, Vec3::X)
+						.with_anchors(Vec3::new(0.0, 1.2, 0.0), Vec3::ZERO)
+						.with_collide_connected(false)
+						.with_limits(-1.5, 1.5)
+						.with_motor(2.0, 30.0),
+				);
+			}
+		}
+		SceneKind::SpringAndConeTwist => {
+			add_ground(world, 15.0);
+			if let (Ok(top), Ok(bob)) = (
+				world.create_body(BodyDesc {
+					pose: Pose::from_position(Vec3::new(-2.5, 7.0, 0.0)),
+					shape: Shape::Box {
+						half_extents: Vec3::splat(0.25),
+					},
+					body_type: BodyType::Static,
+					..Default::default()
+				}),
+				world.create_body(BodyDesc {
+					pose: Pose::from_position(Vec3::new(-2.5, 4.0, 0.0)),
+					shape: Shape::Sphere { radius: 0.45 },
+					mass: 2.0,
+					..Default::default()
+				}),
+			) {
+				let _ = world.create_joint(JointDesc::spring(top, bob, 2.0, 80.0, 3.0));
+			}
+
+			if let (Ok(top2), Ok(pend)) = (
+				world.create_body(BodyDesc {
+					pose: Pose::from_position(Vec3::new(2.5, 7.0, 0.0)),
+					shape: Shape::Box {
+						half_extents: Vec3::splat(0.25),
+					},
+					body_type: BodyType::Static,
+					..Default::default()
+				}),
+				world.create_body(BodyDesc {
+					pose: Pose::from_position(Vec3::new(2.5, 5.0, 0.0)),
+					shape: Shape::Capsule {
+						radius: 0.25,
+						height: 1.4,
+					},
+					linear_velocity: Vec3::new(4.0, 0.0, 2.0),
+					..Default::default()
+				}),
+			) {
+				let _ = world.create_joint(
+					JointDesc::cone_twist(top2, pend, Vec3::NEG_Y, Vec3::NEG_Y)
+						.with_anchors(Vec3::ZERO, Vec3::new(0.0, 2.0, 0.0))
+						.with_swing_limit(0.6)
+						.with_twist_limits(-0.4, 0.4)
+						.with_collide_connected(false),
+				);
+			}
+		}
+		SceneKind::CompoundAndPrimitives => {
+			add_ground(world, 15.0);
+			let dumbbell = Shape::compound(vec![
+				CompoundChild::new(
+					Shape::Sphere { radius: 0.4 },
+					Pose::from_position(Vec3::new(-0.8, 0.0, 0.0)),
+				),
+				CompoundChild::new(
+					Shape::Box {
+						half_extents: Vec3::new(0.8, 0.12, 0.12),
+					},
+					Pose::IDENTITY,
+				),
+				CompoundChild::new(
+					Shape::Sphere { radius: 0.4 },
+					Pose::from_position(Vec3::new(0.8, 0.0, 0.0)),
+				),
+			]);
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(-3.0, 4.0, 0.0)),
+				shape: dumbbell,
+				..Default::default()
+			});
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(-1.0, 4.5, 0.0)),
+				shape: Shape::Capsule {
+					radius: 0.35,
+					height: 1.0,
+				},
+				..Default::default()
+			});
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(1.0, 4.5, 0.0)),
+				shape: Shape::Cylinder {
+					radius: 0.45,
+					half_height: 0.5,
+				},
+				..Default::default()
+			});
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(3.0, 4.5, 0.0)),
+				shape: Shape::Cone {
+					radius: 0.5,
+					height: 1.2,
+				},
+				..Default::default()
+			});
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(5.0, 4.5, 0.0)),
+				shape: Shape::convex_hull(vec![
+					Vec3::new(0.55, 0.0, 0.0),
+					Vec3::new(-0.55, 0.0, 0.0),
+					Vec3::new(0.0, 0.65, 0.0),
+					Vec3::new(0.0, -0.65, 0.0),
+					Vec3::new(0.0, 0.0, 0.55),
+					Vec3::new(0.0, 0.0, -0.55),
+				]),
+				..Default::default()
+			});
+		}
+		SceneKind::DzhanibekovGyro => {
+			world.set_acceleration_field(Vec3::ZERO);
+			let mut s = *world.settings();
+			s.set_gyroscopic_torque(true);
+			s.set_sleeping(false);
+			world.set_settings(s);
+
+			let t_shape = Shape::compound(vec![
+				CompoundChild::new(
+					Shape::Box {
+						half_extents: Vec3::new(1.2, 0.15, 0.15),
+					},
+					Pose::IDENTITY,
+				),
+				CompoundChild::new(
+					Shape::Box {
+						half_extents: Vec3::new(0.15, 0.7, 0.15),
+					},
+					Pose::from_position(Vec3::new(0.0, 0.7, 0.0)),
+				),
+			]);
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(0.0, 3.0, 0.0)),
+				shape: t_shape,
+				linear_damping: 0.0,
+				angular_damping: 0.0,
+				use_gyroscopic_torque: true,
+				angular_velocity: Vec3::new(0.2, 12.0, 0.1),
+				..Default::default()
+			});
+		}
+		SceneKind::StaticMeshFloor => {
+			let verts = vec![
+				Vec3::new(-10.0, 0.0, -10.0),
+				Vec3::new(10.0, 0.0, -10.0),
+				Vec3::new(10.0, 0.0, 10.0),
+				Vec3::new(-10.0, 0.0, 10.0),
+				Vec3::new(0.0, 1.2, 0.0),
+			];
+			let indices = vec![0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4];
+			if let Ok(mesh) = StaticMeshData::new(&verts, &indices) {
+				let _ = world.create_body(BodyDesc {
+					pose: Pose::IDENTITY,
+					shape: Shape::StaticMesh(Arc::new(mesh)),
+					body_type: BodyType::Static,
+					..Default::default()
+				});
+			}
+			for i in 0..6 {
+				let x = (i as f32 - 2.5) * 1.4;
+				let _ = world.create_body(BodyDesc {
+					pose: Pose::from_position(Vec3::new(x, 4.5, 0.3)),
+					shape: Shape::Sphere { radius: 0.4 },
+					..Default::default()
+				});
+			}
+		}
+		SceneKind::TriggerSensors => {
+			add_ground(world, 15.0);
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(0.0, 2.0, 0.0)),
+				shape: Shape::Box {
+					half_extents: Vec3::new(2.0, 1.0, 2.0),
+				},
+				body_type: BodyType::Static,
+				is_trigger: true,
+				..Default::default()
+			});
+			for i in 0..3 {
+				let _ = world.create_body(BodyDesc {
+					pose: Pose::from_position(Vec3::new((i as f32 - 1.0) * 1.0, 5.0 + i as f32, 0.0)),
+					shape: Shape::Sphere { radius: 0.4 },
+					locked_axes: LockAxis::NONE,
+					..Default::default()
+				});
+			}
+		}
+		SceneKind::MultiIslandStress => {
+			add_ground(world, 25.0);
+			for ix in -2..=2 {
+				for iz in -1..=1 {
+					let cx = ix as f32 * 3.5;
+					let cz = iz as f32 * 3.5;
+					for h in 0..5 {
+						let _ = world.create_body(BodyDesc {
+							pose: Pose::from_position(Vec3::new(cx, 0.5 + h as f32, cz)),
+							shape: Shape::Box {
+								half_extents: Vec3::splat(0.45),
+							},
+							friction: 0.6,
+							restitution: 0.0,
+							..Default::default()
+						});
+					}
+				}
+			}
+		}
+		SceneKind::DenseBoxPile1000 => {
+			add_ground(world, 35.0);
+			let spacing = 1.02_f32;
+			for y in 0..10 {
+				for z in 0..10 {
+					for x in 0..10 {
+						let px = (x as f32 - 4.5) * spacing;
+						let pz = (z as f32 - 4.5) * spacing;
+						let py = (y as f32).mul_add(1.005, 0.505);
+						let _ = world.create_body(BodyDesc {
+							pose: Pose::from_position(Vec3::new(px, py, pz)),
+							shape: Shape::Box {
+								half_extents: Vec3::splat(0.5),
+							},
+							friction: 0.6,
+							restitution: 0.0,
+							..Default::default()
+						});
+					}
+				}
+			}
+		}
+		SceneKind::HeadOnCollision1000 => {
+			let mut settings = *world.settings();
+			settings.thread_count = 4;
+			world.set_settings(settings);
+			add_ground(world, 60.0);
+			let spacing = 1.05_f32;
+			let half_gap = 8.0_f32;
+			for y in 0..10 {
+				for z in 0..10 {
+					for x in 0..10 {
+						let is_left = x < 5;
+						let px = if is_left {
+							((4 - x) as f32).mul_add(-spacing, -half_gap)
+						} else {
+							((x - 5) as f32).mul_add(spacing, half_gap)
+						};
+						let pz = (z as f32 - 4.5) * spacing;
+						let py = (y as f32).mul_add(spacing, 0.55);
+						let vx = if is_left { 25.0 } else { -25.0 };
+						let _ = world.create_body(BodyDesc {
+							pose: Pose::from_position(Vec3::new(px, py, pz)),
+							shape: Shape::Box {
+								half_extents: Vec3::splat(0.5),
+							},
+							friction: 0.6,
+							restitution: 0.2,
+							linear_velocity: Vec3::new(vx, 0.0, 0.0),
+							..Default::default()
+						});
+					}
+				}
+			}
+		}
+		SceneKind::SqueezeAndDepenetration => {
+			add_ground(world, 35.0);
+
+			let z_chain = -7.0_f32;
+			for i in 0..10 {
+				let x = (i as f32 - 4.5) * 1.01;
+				let _ = world.create_body(BodyDesc {
+					pose: Pose::from_position(Vec3::new(x, 0.5, z_chain)),
+					shape: Shape::Box {
+						half_extents: Vec3::splat(0.5),
+					},
+					friction: 0.6,
+					..Default::default()
+				});
+			}
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(0.0, 0.5, z_chain)),
+				shape: Shape::Box {
+					half_extents: Vec3::splat(0.5),
+				},
+				friction: 0.6,
+				..Default::default()
+			});
+
+			let z_overlap = -2.0_f32;
+			let offsets = [
+				Vec3::new(0.0, 0.5, z_overlap),
+				Vec3::new(0.15, 0.55, z_overlap + 0.05),
+				Vec3::new(-0.12, 0.52, z_overlap - 0.08),
+				Vec3::new(0.05, 0.60, z_overlap - 0.15),
+				Vec3::new(-0.08, 0.58, z_overlap + 0.14),
+			];
+			for pos in offsets {
+				let _ = world.create_body(BodyDesc {
+					pose: Pose::from_position(pos),
+					shape: Shape::Box {
+						half_extents: Vec3::splat(0.5),
+					},
+					friction: 0.5,
+					..Default::default()
+				});
+			}
+
+			let z_vise = 3.0_f32;
+			for x in [-1.45_f32, 1.45_f32] {
+				let _ = world.create_body(BodyDesc {
+					pose: Pose::from_position(Vec3::new(x, 1.5, z_vise)),
+					shape: Shape::Box {
+						half_extents: Vec3::new(0.5, 1.5, 1.5),
+					},
+					body_type: BodyType::Static,
+					friction: 0.4,
+					..Default::default()
+				});
+			}
+			for (x, y) in [(-0.45_f32, 0.5_f32), (0.45_f32, 0.52_f32)] {
+				let _ = world.create_body(BodyDesc {
+					pose: Pose::from_position(Vec3::new(x, y, z_vise)),
+					shape: Shape::Box {
+						half_extents: Vec3::splat(0.5),
+					},
+					friction: 0.4,
+					..Default::default()
+				});
+			}
+
+			let z_funnel = 9.0_f32;
+			for (x, angle) in [(-2.2_f32, -FRAC_PI_4), (2.2_f32, FRAC_PI_4)] {
+				let _ = world.create_body(BodyDesc {
+					pose: Pose::new(Vec3::new(x, 2.5, z_funnel), Quat::from_axis_angle(Vec3::Z, angle)),
+					shape: Shape::Box {
+						half_extents: Vec3::new(3.0, 0.25, 2.2),
+					},
+					body_type: BodyType::Static,
+					friction: 0.5,
+					..Default::default()
+				});
+			}
+			for i in 0..18 {
+				let row = i / 3;
+				let col = i % 3;
+				let _ = world.create_body(BodyDesc {
+					pose: Pose::from_position(Vec3::new(
+						(col as f32 - 1.0) * 1.05,
+						(row as f32).mul_add(1.08, 3.0),
+						((i % 2) as f32 - 0.5).mul_add(0.25, z_funnel),
+					)),
+					shape: Shape::Box {
+						half_extents: Vec3::splat(0.45),
+					},
+					friction: 0.5,
+					..Default::default()
+				});
+			}
+		}
+	}
+}

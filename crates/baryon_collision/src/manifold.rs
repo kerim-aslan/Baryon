@@ -1,0 +1,311 @@
+// Copyright (C) 2025-2026 Kerim Aslan
+// SPDX-License-Identifier: GPL-3.0-only
+
+use baryon_core::BodyHandle;
+use baryon_math::{Vec3, try_normalize_vec3};
+
+/// Single contact point within a [`ContactManifold`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ContactPoint {
+	/// World-space contact position.
+	pub world_position: Vec3,
+	/// Contact point in body A's local space.
+	pub local_point_a: Vec3,
+	/// Contact point in body B's local space.
+	pub local_point_b: Vec3,
+	/// Penetration depth (`> 0` indicates overlap, `< 0` indicates speculative gap).
+	pub penetration: f32,
+	/// Accumulated normal impulse from the velocity solver.
+	pub normal_impulse: f32,
+	/// Accumulated first tangent friction impulse.
+	pub tangent_impulse1: f32,
+	/// Accumulated second tangent friction impulse.
+	pub tangent_impulse2: f32,
+	/// Accumulated split impulse (unused by post-integration NGS; preserved for solver metadata).
+	pub split_impulse: f32,
+	/// Precomputed restitution / speculative velocity bias.
+	pub velocity_bias: f32,
+	/// Persistent geometric feature identifier (face/edge/vertex pair) for warm-starting.
+	pub feature_id: u64,
+}
+
+/// Persistent contact manifold between two bodies (up to 4 reduced contact points).
+///
+/// Convention: `normal` points from `body_b` toward `body_a` (`B -> A`).
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ContactManifold {
+	/// First body in the pair.
+	pub body_a: BodyHandle,
+	/// Second body in the pair.
+	pub body_b: BodyHandle,
+	/// Unit contact normal pointing from `body_b` toward `body_a` (`B -> A`).
+	pub normal: Vec3,
+	/// First orthonormal tangent vector perpendicular to `normal`.
+	pub tangent1: Vec3,
+	/// Second orthonormal tangent vector perpendicular to `normal` and `tangent1`.
+	pub tangent2: Vec3,
+	/// Maximum penetration depth across manifold contacts.
+	pub penetration: f32,
+	/// `true` if either body is a trigger/sensor (no physical solver response).
+	pub is_trigger_pair: bool,
+	/// Fixed-capacity array of up to 4 active contact points.
+	pub contacts: [ContactPoint; 4],
+	/// Number of valid points in `contacts`.
+	pub contact_count: usize,
+	/// Optional per-manifold friction override supplied by `ContactModify`.
+	#[cfg_attr(feature = "serde", serde(default))]
+	pub friction_override: Option<f32>,
+	/// Optional per-manifold restitution override supplied by `ContactModify`.
+	#[cfg_attr(feature = "serde", serde(default))]
+	pub restitution_override: Option<f32>,
+	/// Optional per-manifold rolling friction override supplied by `ContactModify`.
+	#[cfg_attr(feature = "serde", serde(default))]
+	pub rolling_friction_override: Option<f32>,
+	/// Relative surface conveyor velocity supplied by `ContactModify`.
+	#[cfg_attr(feature = "serde", serde(default))]
+	pub tangent_velocity: Vec3,
+}
+
+impl ContactManifold {
+	/// Creates an empty manifold for `(body_a, body_b)`.
+	#[must_use]
+	pub fn new(body_a: BodyHandle, body_b: BodyHandle) -> Self {
+		Self {
+			body_a,
+			body_b,
+			normal: Vec3::ZERO,
+			tangent1: Vec3::ZERO,
+			tangent2: Vec3::ZERO,
+			penetration: 0.0,
+			is_trigger_pair: false,
+			contacts: [ContactPoint::default(); 4],
+			contact_count: 0,
+			friction_override: None,
+			restitution_override: None,
+			rolling_friction_override: None,
+			tangent_velocity: Vec3::ZERO,
+		}
+	}
+
+	/// Computes an orthonormal tangent basis `(tangent1, tangent2)` from `self.normal`.
+	pub fn compute_tangents(&mut self) {
+		if self.normal.length_squared() < 1e-10 {
+			return;
+		}
+		let raw_t1 = if self.normal.x.abs() >= 0.57735 {
+			Vec3::new(self.normal.y, -self.normal.x, 0.0)
+		} else {
+			Vec3::new(0.0, self.normal.z, -self.normal.y)
+		};
+		if let Some(t1) = try_normalize_vec3(raw_t1) {
+			self.tangent1 = t1;
+			self.tangent2 = self.normal.cross(t1);
+		}
+	}
+
+	/// Computes an area-proportional metric for a 4-point contact quad.
+	#[inline]
+	#[must_use]
+	pub fn quad_area4_sq(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3) -> f32 {
+		let a0 = (p0 - p1).cross(p2 - p3).length_squared();
+		let a1 = (p0 - p2).cross(p1 - p3).length_squared();
+		let a2 = (p0 - p3).cross(p1 - p2).length_squared();
+		a0.max(a1).max(a2)
+	}
+
+	/// Inserts `cp` into the manifold, deduplicating nearby points and applying
+	/// 5->4 area-maximization reduction while preserving the deepest contact.
+	pub fn add_contact(&mut self, cp: ContactPoint) {
+		for existing in &mut self.contacts[..self.contact_count] {
+			if (existing.local_point_a - cp.local_point_a).length_squared() < 1e-6 {
+				if cp.penetration > existing.penetration {
+					let n_imp = existing.normal_impulse;
+					let t1_imp = existing.tangent_impulse1;
+					let t2_imp = existing.tangent_impulse2;
+					*existing = cp;
+					existing.normal_impulse = n_imp;
+					existing.tangent_impulse1 = t1_imp;
+					existing.tangent_impulse2 = t2_imp;
+				}
+				return;
+			}
+		}
+
+		if self.contact_count < 4 {
+			self.contacts[self.contact_count] = cp;
+			self.contact_count += 1;
+			return;
+		}
+
+		let cand = [
+			self.contacts[0],
+			self.contacts[1],
+			self.contacts[2],
+			self.contacts[3],
+			cp,
+		];
+		let mut deepest = 0usize;
+		for (i, item) in cand.iter().enumerate().skip(1) {
+			if item.penetration > cand[deepest].penetration {
+				deepest = i;
+			}
+		}
+
+		let mut best_area_sq = -1.0_f32;
+		let mut best_drop = 4usize;
+		for drop in 0..5 {
+			if drop == deepest {
+				continue;
+			}
+			let mut pts = [Vec3::ZERO; 4];
+			let mut k = 0usize;
+			for (i, item) in cand.iter().enumerate() {
+				if i != drop {
+					pts[k] = item.world_position;
+					k += 1;
+				}
+			}
+			let area_sq = Self::quad_area4_sq(pts[0], pts[1], pts[2], pts[3]);
+			if area_sq > best_area_sq {
+				best_area_sq = area_sq;
+				best_drop = drop;
+			}
+		}
+
+		if best_drop < 4 {
+			self.contacts[best_drop] = cp;
+		}
+	}
+
+	/// Reduces an arbitrary slice of candidate contact points down to at most 4 well-spaced points.
+	pub fn reduce_contacts(&mut self, candidates: &[ContactPoint]) {
+		self.contact_count = 0;
+		if candidates.is_empty() {
+			return;
+		}
+		if candidates.len() <= 4 {
+			for &cp in candidates {
+				self.add_contact(cp);
+			}
+			return;
+		}
+
+		let mut i0 = 0usize;
+		for (i, cp) in candidates.iter().enumerate().skip(1) {
+			if cp.penetration > candidates[i0].penetration {
+				i0 = i;
+			}
+		}
+		self.add_contact(candidates[i0]);
+
+		let mut i1 = i0;
+		let mut max_dist_sq = -1.0_f32;
+		for (i, cp) in candidates.iter().enumerate() {
+			if i == i0 {
+				continue;
+			}
+			let d_sq = (cp.world_position - candidates[i0].world_position).length_squared();
+			if d_sq > max_dist_sq {
+				max_dist_sq = d_sq;
+				i1 = i;
+			}
+		}
+		if i1 != i0 {
+			self.add_contact(candidates[i1]);
+		}
+
+		let mut i2 = i0;
+		let mut max_tri_sq = -1.0_f32;
+		let edge01 = candidates[i1].world_position - candidates[i0].world_position;
+		for (i, cp) in candidates.iter().enumerate() {
+			if i == i0 || i == i1 {
+				continue;
+			}
+			let tri_sq = edge01
+				.cross(cp.world_position - candidates[i0].world_position)
+				.length_squared();
+			if tri_sq > max_tri_sq {
+				max_tri_sq = tri_sq;
+				i2 = i;
+			}
+		}
+		if i2 != i0 && i2 != i1 {
+			self.add_contact(candidates[i2]);
+		}
+
+		let mut i3 = i0;
+		let mut max_quad_sq = -1.0_f32;
+		for (i, cp) in candidates.iter().enumerate() {
+			if i == i0 || i == i1 || i == i2 {
+				continue;
+			}
+			let q_sq = Self::quad_area4_sq(
+				candidates[i0].world_position,
+				candidates[i1].world_position,
+				candidates[i2].world_position,
+				cp.world_position,
+			);
+			if q_sq > max_quad_sq {
+				max_quad_sq = q_sq;
+				i3 = i;
+			}
+		}
+		if i3 != i0 && i3 != i1 && i3 != i2 {
+			self.add_contact(candidates[i3]);
+		}
+	}
+
+	/// Inherits warm-starting impulses from `old` by matching persistent `feature_id`s
+	/// or nearby local-space contact positions when normals remain aligned.
+	pub fn inherit_impulses(&mut self, old: &Self, match_radius_sq: f32) {
+		if self.normal.dot(old.normal) < 0.90 {
+			return;
+		}
+		let mut used_old = [false; 4];
+		let feature_drift_sq = match_radius_sq * 4.0;
+		for new_cp in &mut self.contacts[..self.contact_count] {
+			let mut best_match: Option<usize> = None;
+
+			if new_cp.feature_id != 0 {
+				for (o_idx, old_cp) in old.contacts[..old.contact_count].iter().enumerate() {
+					if used_old[o_idx] || old_cp.feature_id != new_cp.feature_id {
+						continue;
+					}
+					let dist_sq_a = (old_cp.local_point_a - new_cp.local_point_a).length_squared();
+					let dist_sq_b = (old_cp.local_point_b - new_cp.local_point_b).length_squared();
+					if dist_sq_a.min(dist_sq_b) <= feature_drift_sq {
+						best_match = Some(o_idx);
+						break;
+					}
+				}
+			}
+
+			if best_match.is_none() {
+				let mut closest_dist_sq = match_radius_sq;
+				for (o_idx, old_cp) in old.contacts[..old.contact_count].iter().enumerate() {
+					if used_old[o_idx] {
+						continue;
+					}
+					let dist_sq_a = (old_cp.local_point_a - new_cp.local_point_a).length_squared();
+					let dist_sq_b = (old_cp.local_point_b - new_cp.local_point_b).length_squared();
+					let dist_sq = dist_sq_a.min(dist_sq_b);
+					if dist_sq < closest_dist_sq {
+						closest_dist_sq = dist_sq;
+						best_match = Some(o_idx);
+					}
+				}
+			}
+
+			if let Some(bm) = best_match {
+				used_old[bm] = true;
+				let old_t =
+					old.tangent1 * old.contacts[bm].tangent_impulse1 + old.tangent2 * old.contacts[bm].tangent_impulse2;
+				new_cp.normal_impulse = old.contacts[bm].normal_impulse;
+				new_cp.tangent_impulse1 = old_t.dot(self.tangent1);
+				new_cp.tangent_impulse2 = old_t.dot(self.tangent2);
+			}
+		}
+	}
+}

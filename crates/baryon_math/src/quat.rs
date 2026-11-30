@@ -1,0 +1,453 @@
+// Copyright (C) 2025-2026 Kerim Aslan
+// SPDX-License-Identifier: GPL-3.0-only
+
+use crate::{DVec3, Mat3, Vec3};
+use core::ops::{Mul, Neg};
+
+/// Unit quaternion representing a 3D rotation in `f32`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Quat {
+	/// X imaginary component.
+	pub x: f32,
+	/// Y imaginary component.
+	pub y: f32,
+	/// Z imaginary component.
+	pub z: f32,
+	/// W scalar component.
+	pub w: f32,
+}
+
+impl Default for Quat {
+	#[inline]
+	fn default() -> Self {
+		Self::IDENTITY
+	}
+}
+
+impl Quat {
+	/// Identity quaternion `(0.0, 0.0, 0.0, 1.0)`.
+	pub const IDENTITY: Self = Self {
+		x: 0.0,
+		y: 0.0,
+		z: 0.0,
+		w: 1.0,
+	};
+
+	/// Creates a quaternion from raw `(x, y, z, w)` components.
+	#[inline]
+	#[must_use]
+	pub const fn from_xyzw(x: f32, y: f32, z: f32, w: f32) -> Self {
+		Self { x, y, z, w }
+	}
+
+	/// Returns `[x, y, z, w]` components as an array.
+	#[inline]
+	#[must_use]
+	pub const fn to_array(self) -> [f32; 4] {
+		[self.x, self.y, self.z, self.w]
+	}
+
+	/// Returns the shortest unsigned rotation angle in radians between `self` and `other`.
+	#[inline]
+	#[must_use]
+	pub fn angle_between(self, other: Self) -> f32 {
+		2.0 * self.normalize().dot(other.normalize()).abs().clamp(0.0, 1.0).acos()
+	}
+
+	/// Creates a rotation quaternion from a unit `axis` and `angle` in radians.
+	#[inline]
+	#[must_use]
+	pub fn from_axis_angle(axis: Vec3, angle: f32) -> Self {
+		let (s, c) = (0.5 * angle).sin_cos();
+		Self::from_xyzw(axis.x * s, axis.y * s, axis.z * s, c)
+	}
+
+	/// Creates a rotation quaternion around the X axis by `angle` radians.
+	#[inline]
+	#[must_use]
+	pub fn from_rotation_x(angle: f32) -> Self {
+		let (s, c) = (0.5 * angle).sin_cos();
+		Self::from_xyzw(s, 0.0, 0.0, c)
+	}
+
+	/// Creates a rotation quaternion around the Y axis by `angle` radians.
+	#[inline]
+	#[must_use]
+	pub fn from_rotation_y(angle: f32) -> Self {
+		let (s, c) = (0.5 * angle).sin_cos();
+		Self::from_xyzw(0.0, s, 0.0, c)
+	}
+
+	/// Creates a rotation quaternion around the Z axis by `angle` radians.
+	#[inline]
+	#[must_use]
+	pub fn from_rotation_z(angle: f32) -> Self {
+		let (s, c) = (0.5 * angle).sin_cos();
+		Self::from_xyzw(0.0, 0.0, s, c)
+	}
+
+	/// Creates a minimal rotation quaternion mapping unit vector `from` to unit vector `to`.
+	#[inline]
+	#[must_use]
+	pub fn from_rotation_arc(from: Vec3, to: Vec3) -> Self {
+		let one_minus_eps = 2.0f32.mul_add(-f32::EPSILON, 1.0);
+		let dot = from.dot(to);
+		if dot > one_minus_eps {
+			Self::IDENTITY
+		} else if dot < -one_minus_eps {
+			let (ortho, _) = from.any_orthonormal_pair();
+			Self::from_xyzw(ortho.x, ortho.y, ortho.z, 0.0)
+		} else {
+			let c = from.cross(to);
+			Self::from_xyzw(c.x, c.y, c.z, 1.0 + dot).normalize()
+		}
+	}
+
+	/// Extracts a rotation quaternion from an orthonormal 3x3 rotation matrix.
+	#[must_use]
+	pub fn from_mat3(m: &Mat3) -> Self {
+		let (m00, m01, m02) = (m.x_axis.x, m.y_axis.x, m.z_axis.x);
+		let (m10, m11, m12) = (m.x_axis.y, m.y_axis.y, m.z_axis.y);
+		let (m20, m21, m22) = (m.x_axis.z, m.y_axis.z, m.z_axis.z);
+
+		let trace = m00 + m11 + m22;
+		if trace > 0.0 {
+			let s = (trace + 1.0).sqrt() * 2.0;
+			let inv_s = s.recip();
+			Self::from_xyzw((m21 - m12) * inv_s, (m02 - m20) * inv_s, (m10 - m01) * inv_s, 0.25 * s).normalize()
+		} else if m00 > m11 && m00 > m22 {
+			let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
+			let inv_s = s.recip();
+			Self::from_xyzw(0.25 * s, (m01 + m10) * inv_s, (m02 + m20) * inv_s, (m21 - m12) * inv_s).normalize()
+		} else if m11 > m22 {
+			let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
+			let inv_s = s.recip();
+			Self::from_xyzw((m01 + m10) * inv_s, 0.25 * s, (m12 + m21) * inv_s, (m02 - m20) * inv_s).normalize()
+		} else {
+			let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
+			let inv_s = s.recip();
+			Self::from_xyzw((m02 + m20) * inv_s, (m12 + m21) * inv_s, 0.25 * s, (m10 - m01) * inv_s).normalize()
+		}
+	}
+
+	/// Casts components to `f64` returning a [`DQuat`].
+	#[inline]
+	#[must_use]
+	pub const fn as_dquat(self) -> DQuat {
+		DQuat::from_xyzw(self.x as f64, self.y as f64, self.z as f64, self.w as f64)
+	}
+
+	/// Returns the conjugate `(-x, -y, -z, w)` (inverse for unit quaternions).
+	#[inline]
+	#[must_use]
+	pub const fn conjugate(self) -> Self {
+		Self::from_xyzw(-self.x, -self.y, -self.z, self.w)
+	}
+
+	/// Returns the multiplicative inverse of `self` (assuming unit length, equals conjugate).
+	#[inline]
+	#[must_use]
+	pub fn inverse(self) -> Self {
+		let len_sq = self.length_squared();
+		if len_sq > 1e-12 && len_sq.is_finite() {
+			let inv = len_sq.recip();
+			Self::from_xyzw(-self.x * inv, -self.y * inv, -self.z * inv, self.w * inv)
+		} else {
+			Self::IDENTITY
+		}
+	}
+
+	/// Computes the 4D dot product of `self` and `other`.
+	#[inline]
+	#[must_use]
+	pub fn dot(self, other: Self) -> f32 {
+		self.x.mul_add(
+			other.x,
+			self.y.mul_add(other.y, self.z.mul_add(other.z, self.w * other.w)),
+		)
+	}
+
+	/// Returns the squared norm of `self`.
+	#[inline]
+	#[must_use]
+	pub fn length_squared(self) -> f32 {
+		self.dot(self)
+	}
+
+	/// Returns the norm of `self`.
+	#[inline]
+	#[must_use]
+	pub fn length(self) -> f32 {
+		self.length_squared().sqrt()
+	}
+
+	/// Normalizes `self` to unit length, falling back to `IDENTITY` on degenerate input.
+	#[inline]
+	#[must_use]
+	pub fn normalize(self) -> Self {
+		self.try_normalize().unwrap_or(Self::IDENTITY)
+	}
+
+	/// Safely normalizes `self`, returning `None` if near-zero or non-finite.
+	#[inline]
+	#[must_use]
+	pub fn try_normalize(self) -> Option<Self> {
+		if !self.is_finite() {
+			return None;
+		}
+		let len_sq = self.length_squared();
+		if len_sq > 1e-12 && len_sq.is_finite() {
+			let inv = len_sq.sqrt().recip();
+			Some(Self::from_xyzw(self.x * inv, self.y * inv, self.z * inv, self.w * inv))
+		} else {
+			None
+		}
+	}
+
+	/// Returns `true` if `|length_squared - 1| <= 1e-4`.
+	#[inline]
+	#[must_use]
+	pub fn is_normalized(self) -> bool {
+		(self.length_squared() - 1.0).abs() <= 1e-4
+	}
+
+	/// Returns `true` if all components are finite.
+	#[inline]
+	#[must_use]
+	pub fn is_finite(self) -> bool {
+		self.x.is_finite() && self.y.is_finite() && self.z.is_finite() && self.w.is_finite()
+	}
+
+	/// Returns `true` if all components are within `max_abs_diff` of `other`.
+	#[inline]
+	#[must_use]
+	pub fn abs_diff_eq(self, other: Self, max_abs_diff: f32) -> bool {
+		(self.x - other.x).abs() <= max_abs_diff
+			&& (self.y - other.y).abs() <= max_abs_diff
+			&& (self.z - other.z).abs() <= max_abs_diff
+			&& (self.w - other.w).abs() <= max_abs_diff
+	}
+
+	/// Extracts `(axis, angle)` in radians from a unit quaternion.
+	#[inline]
+	#[must_use]
+	pub fn to_axis_angle(self) -> (Vec3, f32) {
+		let q = self.normalize();
+		let v = Vec3::new(q.x, q.y, q.z);
+		let len = v.length();
+		if len > 1e-6 {
+			let angle = 2.0 * len.atan2(q.w);
+			(v / len, angle)
+		} else {
+			(Vec3::X, 0.0)
+		}
+	}
+
+	/// Rotates a 3D vector `v` by this unit quaternion.
+	#[inline]
+	#[must_use]
+	pub fn mul_vec3(self, v: Vec3) -> Vec3 {
+		let qv = Vec3::new(self.x, self.y, self.z);
+		let t = qv.cross(v) * 2.0;
+		v + t * self.w + qv.cross(t)
+	}
+
+	/// Spherical linear interpolation between `self` and `other` taking the shortest arc.
+	#[inline]
+	#[must_use]
+	pub fn slerp(self, mut other: Self, t: f32) -> Self {
+		let mut dot = self.dot(other);
+		if dot < 0.0 {
+			other = -other;
+			dot = -dot;
+		}
+		if dot > 0.9995 {
+			return Self::from_xyzw(
+				(other.x - self.x).mul_add(t, self.x),
+				(other.y - self.y).mul_add(t, self.y),
+				(other.z - self.z).mul_add(t, self.z),
+				(other.w - self.w).mul_add(t, self.w),
+			)
+			.normalize();
+		}
+		let theta = dot.clamp(-1.0, 1.0).acos();
+		let sin_theta = theta.sin();
+		let s0 = ((1.0 - t) * theta).sin() / sin_theta;
+		let s1 = (t * theta).sin() / sin_theta;
+		Self::from_xyzw(
+			self.x.mul_add(s0, other.x * s1),
+			self.y.mul_add(s0, other.y * s1),
+			self.z.mul_add(s0, other.z * s1),
+			self.w.mul_add(s0, other.w * s1),
+		)
+	}
+}
+
+impl Mul for Quat {
+	type Output = Self;
+	#[inline]
+	fn mul(self, rhs: Self) -> Self {
+		Self::from_xyzw(
+			self.w
+				.mul_add(rhs.x, self.x.mul_add(rhs.w, self.y.mul_add(rhs.z, -(self.z * rhs.y)))),
+			self.w
+				.mul_add(rhs.y, self.y.mul_add(rhs.w, self.z.mul_add(rhs.x, -(self.x * rhs.z)))),
+			self.w
+				.mul_add(rhs.z, self.z.mul_add(rhs.w, self.x.mul_add(rhs.y, -(self.y * rhs.x)))),
+			self.w
+				.mul_add(rhs.w, -(self.x.mul_add(rhs.x, self.y.mul_add(rhs.y, self.z * rhs.z)))),
+		)
+	}
+}
+
+impl Mul<Vec3> for Quat {
+	type Output = Vec3;
+	#[inline]
+	fn mul(self, rhs: Vec3) -> Vec3 {
+		self.mul_vec3(rhs)
+	}
+}
+
+impl Neg for Quat {
+	type Output = Self;
+	#[inline]
+	fn neg(self) -> Self {
+		Self::from_xyzw(-self.x, -self.y, -self.z, -self.w)
+	}
+}
+
+/// Double-precision `f64` quaternion for minimal-drift SO(3) integration.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DQuat {
+	/// X imaginary component.
+	pub x: f64,
+	/// Y imaginary component.
+	pub y: f64,
+	/// Z imaginary component.
+	pub z: f64,
+	/// W scalar component.
+	pub w: f64,
+}
+
+impl Default for DQuat {
+	#[inline]
+	fn default() -> Self {
+		Self::IDENTITY
+	}
+}
+
+impl DQuat {
+	/// Identity quaternion `(0.0, 0.0, 0.0, 1.0)`.
+	pub const IDENTITY: Self = Self {
+		x: 0.0,
+		y: 0.0,
+		z: 0.0,
+		w: 1.0,
+	};
+
+	/// Creates a `DQuat` from raw `(x, y, z, w)` components.
+	#[inline]
+	#[must_use]
+	pub const fn from_xyzw(x: f64, y: f64, z: f64, w: f64) -> Self {
+		Self { x, y, z, w }
+	}
+
+	/// Converts to single-precision [`Quat`].
+	#[inline]
+	#[must_use]
+	pub const fn as_quat(self) -> Quat {
+		Quat::from_xyzw(self.x as f32, self.y as f32, self.z as f32, self.w as f32)
+	}
+
+	/// Returns the conjugate `(-x, -y, -z, w)`.
+	#[inline]
+	#[must_use]
+	pub const fn conjugate(self) -> Self {
+		Self::from_xyzw(-self.x, -self.y, -self.z, self.w)
+	}
+
+	/// Computes the 4D dot product of `self` and `other`.
+	#[inline]
+	#[must_use]
+	pub fn dot(self, other: Self) -> f64 {
+		self.x.mul_add(
+			other.x,
+			self.y.mul_add(other.y, self.z.mul_add(other.z, self.w * other.w)),
+		)
+	}
+
+	/// Returns the squared norm.
+	#[inline]
+	#[must_use]
+	pub fn length_squared(self) -> f64 {
+		self.dot(self)
+	}
+
+	/// Returns the norm.
+	#[inline]
+	#[must_use]
+	pub fn length(self) -> f64 {
+		self.length_squared().sqrt()
+	}
+
+	/// Normalizes `self` to unit length, falling back to `IDENTITY` on degenerate input.
+	#[inline]
+	#[must_use]
+	pub fn normalize(self) -> Self {
+		if !self.is_finite() {
+			return Self::IDENTITY;
+		}
+		let len_sq = self.length_squared();
+		if len_sq > 1e-24 && len_sq.is_finite() {
+			let inv = len_sq.sqrt().recip();
+			Self::from_xyzw(self.x * inv, self.y * inv, self.z * inv, self.w * inv)
+		} else {
+			Self::IDENTITY
+		}
+	}
+
+	/// Returns `true` if all components are finite.
+	#[inline]
+	#[must_use]
+	pub fn is_finite(self) -> bool {
+		self.x.is_finite() && self.y.is_finite() && self.z.is_finite() && self.w.is_finite()
+	}
+
+	/// Rotates a `DVec3` by this unit quaternion.
+	#[inline]
+	#[must_use]
+	pub fn mul_vec3(self, v: DVec3) -> DVec3 {
+		let qv = DVec3::new(self.x, self.y, self.z);
+		let t = qv.cross(v) * 2.0;
+		v + t * self.w + qv.cross(t)
+	}
+}
+
+impl Mul for DQuat {
+	type Output = Self;
+	#[inline]
+	fn mul(self, rhs: Self) -> Self {
+		Self::from_xyzw(
+			self.w
+				.mul_add(rhs.x, self.x.mul_add(rhs.w, self.y.mul_add(rhs.z, -(self.z * rhs.y)))),
+			self.w
+				.mul_add(rhs.y, self.y.mul_add(rhs.w, self.z.mul_add(rhs.x, -(self.x * rhs.z)))),
+			self.w
+				.mul_add(rhs.z, self.z.mul_add(rhs.w, self.x.mul_add(rhs.y, -(self.y * rhs.x)))),
+			self.w
+				.mul_add(rhs.w, -(self.x.mul_add(rhs.x, self.y.mul_add(rhs.y, self.z * rhs.z)))),
+		)
+	}
+}
+
+impl Mul<DVec3> for DQuat {
+	type Output = DVec3;
+	#[inline]
+	fn mul(self, rhs: DVec3) -> DVec3 {
+		self.mul_vec3(rhs)
+	}
+}

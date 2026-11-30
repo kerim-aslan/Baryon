@@ -1,0 +1,503 @@
+// Copyright (C) 2025-2026 Kerim Aslan
+// SPDX-License-Identifier: GPL-3.0-only
+
+mod body_mut;
+mod hooks;
+mod joint_mut;
+mod queries;
+#[cfg(feature = "serde")]
+mod snapshot_io;
+mod step;
+
+pub use body_mut::BodyMut;
+pub use hooks::{ContactFilter, ContactFilterContext, ContactModify, ContactModifyContext};
+pub use joint_mut::JointMut;
+
+use crate::body::{BodyDesc, BodyRecord, BodyView};
+use crate::collision_system::{BroadphaseWorkspace, ManifoldStore};
+use crate::events::{CollisionEvent, JointBreakEvent};
+use crate::island::IslandBuilder;
+use crate::joint::{Joint, JointDesc};
+use crate::solver::SolverWorkspace;
+use crate::storage::BodyStorage;
+use baryon_collision::{ContactManifold, DynamicBvh};
+use baryon_core::{BodyHandle, BodyPairKey, JointHandle, PhysicsError, SimulationSettings};
+use baryon_math::Vec3;
+use slotmap::{SecondaryMap, SlotMap};
+use std::sync::Arc;
+
+/// Profiling breakdown recorded on the last [`PhysicsWorld::step`] call.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct StepProfile {
+	/// Time spent in velocity and position integration (ms).
+	pub integrator_ms: f64,
+	/// Time spent in continuous collision detection (ms).
+	pub ccd_ms: f64,
+	/// Time spent in dynamic BVH broadphase and pair culling (ms).
+	pub broadphase_ms: f64,
+	/// Time spent in narrowphase contact generation and lifecycle updates (ms).
+	pub narrowphase_ms: f64,
+	/// Time spent constructing simulation islands (ms).
+	pub island_ms: f64,
+	/// Time spent solving velocity and NGS position constraints (ms).
+	pub solver_ms: f64,
+	/// Total wall-clock step duration (ms).
+	pub total_ms: f64,
+	/// Number of active simulation islands on the final substep.
+	pub island_count: usize,
+	/// Active persistent contact manifold count at step completion.
+	pub manifold_count: usize,
+	/// Total contact points across all manifolds at step completion.
+	pub contact_count: usize,
+	/// Candidate pair count emitted by broadphase on the final substep.
+	pub broadphase_pair_count: usize,
+}
+
+/// Top-level 3D rigid body physics simulation world backed by generational SoA storage.
+pub struct PhysicsWorld {
+	pub(crate) storage: BodyStorage,
+	pub(crate) joints: SlotMap<JointHandle, Joint>,
+	pub(crate) body_to_joints: SecondaryMap<BodyHandle, Vec<JointHandle>>,
+	pub(crate) bvh: DynamicBvh<BodyHandle>,
+	pub(crate) manifolds: ManifoldStore,
+	pub(crate) island_builder: IslandBuilder,
+	pub(crate) solver_workspace: SolverWorkspace,
+	pub(crate) broadphase_workspace: BroadphaseWorkspace,
+	pub(crate) settings: SimulationSettings,
+	pub(crate) acceleration_field: Vec3,
+	pub(crate) last_step_profile: StepProfile,
+	pub(crate) ordered_handles: Vec<BodyHandle>,
+	pub(crate) dynamic_handles: Vec<BodyHandle>,
+	pub(crate) non_static_handles: Vec<BodyHandle>,
+	pub(crate) joint_handles: Vec<JointHandle>,
+	pub(crate) ordered_handles_dirty: bool,
+	pub(crate) dynamic_handles_dirty: bool,
+	pub(crate) joint_handles_dirty: bool,
+	pub(crate) has_dirty_aabbs: bool,
+	pub(crate) accumulator: f32,
+	pub(crate) max_body_capacity: Option<usize>,
+	pub(crate) last_collision_events: Vec<CollisionEvent>,
+	pub(crate) last_joint_break_events: Vec<JointBreakEvent>,
+	pub(crate) contact_filter: Option<Arc<dyn ContactFilter>>,
+	pub(crate) contact_modify: Option<Arc<dyn ContactModify>>,
+}
+
+impl std::fmt::Debug for PhysicsWorld {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("PhysicsWorld")
+			.field("body_count", &self.storage.len())
+			.field("joint_count", &self.joints.len())
+			.field("manifold_count", &self.manifolds.len())
+			.field("accumulator", &self.accumulator)
+			.field("max_body_capacity", &self.max_body_capacity)
+			.field("has_contact_filter", &self.contact_filter.is_some())
+			.field("has_contact_modify", &self.contact_modify.is_some())
+			.finish()
+	}
+}
+
+impl Clone for PhysicsWorld {
+	fn clone(&self) -> Self {
+		Self {
+			storage: self.storage.clone(),
+			joints: self.joints.clone(),
+			body_to_joints: self.body_to_joints.clone(),
+			bvh: self.bvh.clone(),
+			manifolds: self.manifolds.clone(),
+			island_builder: self.island_builder.clone(),
+			solver_workspace: SolverWorkspace::default(),
+			broadphase_workspace: BroadphaseWorkspace::default(),
+			settings: self.settings,
+			acceleration_field: self.acceleration_field,
+			last_step_profile: self.last_step_profile,
+			ordered_handles: Vec::new(),
+			dynamic_handles: Vec::new(),
+			non_static_handles: Vec::new(),
+			joint_handles: Vec::new(),
+			ordered_handles_dirty: true,
+			dynamic_handles_dirty: true,
+			joint_handles_dirty: true,
+			has_dirty_aabbs: self.has_dirty_aabbs,
+			accumulator: self.accumulator,
+			max_body_capacity: self.max_body_capacity,
+			last_collision_events: self.last_collision_events.clone(),
+			last_joint_break_events: self.last_joint_break_events.clone(),
+			contact_filter: self.contact_filter.clone(),
+			contact_modify: self.contact_modify.clone(),
+		}
+	}
+}
+
+impl Default for PhysicsWorld {
+	fn default() -> Self {
+		Self::new()
+	}
+}
+
+impl PhysicsWorld {
+	/// Creates an empty [`PhysicsWorld`] with default [`SimulationSettings`].
+	#[must_use]
+	pub fn new() -> Self {
+		Self {
+			storage: BodyStorage::new(),
+			joints: SlotMap::with_key(),
+			body_to_joints: SecondaryMap::new(),
+			bvh: DynamicBvh::new(),
+			manifolds: ManifoldStore::new(),
+			island_builder: IslandBuilder::new(),
+			solver_workspace: SolverWorkspace::default(),
+			broadphase_workspace: BroadphaseWorkspace::default(),
+			settings: SimulationSettings::default(),
+			acceleration_field: Vec3::ZERO,
+			last_step_profile: StepProfile::default(),
+			ordered_handles: Vec::new(),
+			dynamic_handles: Vec::new(),
+			non_static_handles: Vec::new(),
+			joint_handles: Vec::new(),
+			ordered_handles_dirty: true,
+			dynamic_handles_dirty: true,
+			joint_handles_dirty: true,
+			has_dirty_aabbs: false,
+			accumulator: 0.0,
+			max_body_capacity: None,
+			last_collision_events: Vec::new(),
+			last_joint_break_events: Vec::new(),
+			contact_filter: None,
+			contact_modify: None,
+		}
+	}
+
+	/// Borrows the active [`SimulationSettings`].
+	#[inline]
+	#[must_use]
+	pub const fn settings(&self) -> &SimulationSettings {
+		&self.settings
+	}
+
+	/// Replaces the active [`SimulationSettings`], sanitizing invalid step bounds.
+	pub fn set_settings(&mut self, settings: SimulationSettings) {
+		self.settings = settings.sanitized();
+	}
+
+	/// Sets the uniform world acceleration field (gravity in m/s^2).
+	pub fn set_acceleration_field(&mut self, acceleration: Vec3) {
+		if acceleration.is_finite() {
+			self.acceleration_field = acceleration;
+		}
+	}
+
+	/// Returns the uniform world acceleration field (gravity in m/s^2).
+	#[inline]
+	#[must_use]
+	pub const fn acceleration_field(&self) -> Vec3 {
+		self.acceleration_field
+	}
+
+	/// Sets an optional upper cap on the number of active bodies in this world.
+	pub fn set_max_body_capacity(&mut self, cap: Option<usize>) {
+		self.max_body_capacity = cap;
+	}
+
+	/// Registers or clears a pre-narrowphase [`ContactFilter`] callback.
+	pub fn set_contact_filter(&mut self, filter: Option<Box<dyn ContactFilter>>) {
+		self.contact_filter = filter.map(Arc::from);
+	}
+
+	/// Registers or clears a post-narrowphase [`ContactModify`] callback.
+	pub fn set_contact_modify(&mut self, modify: Option<Box<dyn ContactModify>>) {
+		self.contact_modify = modify.map(Arc::from);
+	}
+
+	/// Returns the number of live bodies in this world.
+	#[inline]
+	#[must_use]
+	pub fn body_count(&self) -> usize {
+		self.storage.len()
+	}
+
+	/// Returns the number of live joints in this world.
+	#[inline]
+	#[must_use]
+	pub fn joint_count(&self) -> usize {
+		self.joints.len()
+	}
+
+	/// Returns `true` if `handle` refers to a currently live body.
+	#[inline]
+	#[must_use]
+	pub fn is_body_alive(&self, handle: BodyHandle) -> bool {
+		self.storage.contains(handle)
+	}
+
+	/// Returns the profiling metrics recorded during the latest [`Self::step`] call.
+	#[inline]
+	#[must_use]
+	pub const fn last_step_profile(&self) -> &StepProfile {
+		&self.last_step_profile
+	}
+
+	/// Returns collision and trigger lifecycle events emitted during the latest [`Self::step`] call.
+	#[inline]
+	#[must_use]
+	pub fn last_collision_events(&self) -> &[CollisionEvent] {
+		&self.last_collision_events
+	}
+
+	/// Returns joint break events emitted during the latest [`Self::step`] call.
+	#[inline]
+	#[must_use]
+	pub fn last_joint_break_events(&self) -> &[JointBreakEvent] {
+		&self.last_joint_break_events
+	}
+
+	/// Returns the cumulative number of BVH leaf updates performed by this world.
+	#[inline]
+	#[must_use]
+	pub fn bvh_update_leaf_calls(&self) -> u64 {
+		self.bvh.update_leaf_calls()
+	}
+
+	/// Removes all bodies, joints, manifolds, and BVH nodes while preserving settings.
+	pub fn clear(&mut self) {
+		self.storage.clear();
+		self.joints.clear();
+		self.body_to_joints.clear();
+		self.bvh.clear();
+		self.manifolds.clear();
+		self.solver_workspace.clear();
+		self.broadphase_workspace.clear();
+		self.ordered_handles.clear();
+		self.dynamic_handles.clear();
+		self.non_static_handles.clear();
+		self.joint_handles.clear();
+		self.ordered_handles_dirty = true;
+		self.dynamic_handles_dirty = true;
+		self.joint_handles_dirty = true;
+		self.has_dirty_aabbs = false;
+		self.accumulator = 0.0;
+		self.last_collision_events.clear();
+		self.last_joint_break_events.clear();
+		self.last_step_profile = StepProfile::default();
+	}
+
+	/// Spawns a new rigid body described by `desc` and returns its generational [`BodyHandle`].
+	///
+	/// # Errors
+	///
+	/// Returns [`PhysicsError::CapacityExceeded`] if `max_body_capacity` is reached,
+	/// [`PhysicsError::InvalidValue`] for invalid numeric fields,
+	/// [`PhysicsError::DegenerateGeometry`] for invalid geometry, or
+	/// [`PhysicsError::SingularInertiaTensor`] for non-invertible inertia.
+	pub fn create_body(&mut self, desc: BodyDesc) -> Result<BodyHandle, PhysicsError> {
+		if let Some(cap) = self.max_body_capacity
+			&& self.storage.len() >= cap
+		{
+			return Err(PhysicsError::CapacityExceeded);
+		}
+		let record = BodyRecord::from_desc(desc)?;
+		let world_aabb = record.collider.world_aabb(&record.pose);
+		let handle = self.storage.insert(record);
+		if let Some(dense) = self.storage.dense_index(handle) {
+			self.storage.colliders[dense].tree_node = Some(self.bvh.insert_leaf(handle, &world_aabb));
+		}
+		self.body_to_joints.insert(handle, Vec::new());
+		self.ordered_handles_dirty = true;
+		self.dynamic_handles_dirty = true;
+		Ok(handle)
+	}
+
+	/// Destroys a body, wakes overlapping/connected islands, and removes attached joints and manifolds.
+	///
+	/// # Errors
+	///
+	/// Returns [`PhysicsError::BodyNotFound`] if `handle` is invalid or already destroyed.
+	pub fn destroy_body(&mut self, handle: BodyHandle) -> Result<(), PhysicsError> {
+		let Some(dense) = self.storage.dense_index(handle) else {
+			return Err(PhysicsError::BodyNotFound);
+		};
+		let tree_node = self.storage.colliders[dense].tree_node;
+
+		let mut to_wake: Vec<BodyHandle> = Vec::new();
+		if let Some(node_idx) = tree_node
+			&& let Some(aabb) = self.bvh.node_aabb(node_idx)
+		{
+			let query = aabb.expanded(Vec3::splat(0.05));
+			self.bvh.query_aabb(&query, |other| {
+				if other != handle {
+					to_wake.push(other);
+				}
+			});
+		}
+
+		for m in &self.manifolds.meta {
+			if m.body_a == handle {
+				to_wake.push(m.body_b);
+			} else if m.body_b == handle {
+				to_wake.push(m.body_a);
+			}
+		}
+		self.manifolds.retain_body_not(handle);
+
+		if let Some(attached_joints) = self.body_to_joints.remove(handle) {
+			for jh in attached_joints {
+				if let Some(joint) = self.joints.remove(jh) {
+					let other = if joint.common.body_a == handle {
+						joint.common.body_b
+					} else {
+						joint.common.body_a
+					};
+					to_wake.push(other);
+					if let Some(list) = self.body_to_joints.get_mut(other) {
+						list.retain(|&x| x != jh);
+					}
+				}
+			}
+		}
+
+		if let Some(node_idx) = tree_node {
+			self.bvh.remove_leaf(node_idx);
+		}
+		let _ = self.storage.remove(handle);
+		self.ordered_handles_dirty = true;
+		self.dynamic_handles_dirty = true;
+		self.joint_handles_dirty = true;
+
+		body_mut::wake_dynamic_island_from_seeds(
+			&mut self.storage,
+			&self.manifolds,
+			&self.joints,
+			&self.body_to_joints,
+			to_wake,
+		);
+		Ok(())
+	}
+
+	/// Returns a zero-copy read-only view of the body identified by `handle`.
+	///
+	/// # Errors
+	///
+	/// Returns [`PhysicsError::BodyNotFound`] if `handle` is not alive.
+	pub fn body(&self, handle: BodyHandle) -> Result<BodyView<'_>, PhysicsError> {
+		self.storage.view(handle).ok_or(PhysicsError::BodyNotFound)
+	}
+
+	/// Returns a scoped mutable accessor [`BodyMut`] for modifying the body identified by `handle`.
+	///
+	/// # Errors
+	///
+	/// Returns [`PhysicsError::BodyNotFound`] if `handle` is not alive.
+	pub fn body_mut(&mut self, handle: BodyHandle) -> Result<BodyMut<'_>, PhysicsError> {
+		let dense = self.storage.dense_index(handle).ok_or(PhysicsError::BodyNotFound)?;
+		Ok(BodyMut {
+			handle,
+			dense,
+			storage: &mut self.storage,
+			bvh: &mut self.bvh,
+			manifolds: &self.manifolds,
+			joints: &self.joints,
+			body_to_joints: &self.body_to_joints,
+			dynamic_handles_dirty: &mut self.dynamic_handles_dirty,
+		})
+	}
+
+	/// Iterates over all live bodies without copying component buffers.
+	pub fn iter_bodies(&self) -> impl ExactSizeIterator<Item = BodyView<'_>> {
+		self.storage.iter()
+	}
+
+	/// Creates a joint described by `desc` between two live bodies.
+	///
+	/// # Errors
+	///
+	/// Returns [`PhysicsError::BodyNotFound`] if either body handle is not alive, or
+	/// [`PhysicsError::InvalidValue`] if the endpoints match or descriptor fields are non-finite.
+	pub fn create_joint(&mut self, desc: JointDesc) -> Result<JointHandle, PhysicsError> {
+		let da = self
+			.storage
+			.dense_index(desc.body_a)
+			.ok_or(PhysicsError::BodyNotFound)?;
+		let db = self
+			.storage
+			.dense_index(desc.body_b)
+			.ok_or(PhysicsError::BodyNotFound)?;
+		let pose_a = self.storage.poses[da];
+		let pose_b = self.storage.poses[db];
+		let joint = Joint::from_desc(desc, &pose_a, &pose_b)?;
+		let jh = self.joints.insert(joint);
+		if let Some(list) = self.body_to_joints.get_mut(desc.body_a) {
+			list.push(jh);
+		}
+		if let Some(list) = self.body_to_joints.get_mut(desc.body_b) {
+			list.push(jh);
+		}
+		self.joint_handles_dirty = true;
+		Ok(jh)
+	}
+
+	/// Removes a joint from the world and wakes its previously connected bodies.
+	///
+	/// # Errors
+	///
+	/// Returns [`PhysicsError::JointNotFound`] if `handle` is invalid or already destroyed.
+	pub fn destroy_joint(&mut self, handle: JointHandle) -> Result<(), PhysicsError> {
+		let Some(joint) = self.joints.remove(handle) else {
+			return Err(PhysicsError::JointNotFound);
+		};
+		if let Some(list) = self.body_to_joints.get_mut(joint.common.body_a) {
+			list.retain(|&x| x != handle);
+		}
+		if let Some(list) = self.body_to_joints.get_mut(joint.common.body_b) {
+			list.retain(|&x| x != handle);
+		}
+		if let Some(da) = self.storage.dense_index(joint.common.body_a) {
+			self.storage.states[da].wake();
+		}
+		if let Some(db) = self.storage.dense_index(joint.common.body_b) {
+			self.storage.states[db].wake();
+		}
+		self.joint_handles_dirty = true;
+		Ok(())
+	}
+
+	/// Borrows the joint identified by `handle` immutably.
+	///
+	/// # Errors
+	///
+	/// Returns [`PhysicsError::JointNotFound`] if `handle` is not alive.
+	pub fn joint(&self, handle: JointHandle) -> Result<&Joint, PhysicsError> {
+		self.joints.get(handle).ok_or(PhysicsError::JointNotFound)
+	}
+
+	/// Returns a scoped mutable accessor [`JointMut`] for modifying the joint identified by `handle`.
+	///
+	/// # Errors
+	///
+	/// Returns [`PhysicsError::JointNotFound`] if `handle` is not alive.
+	pub fn joint_mut(&mut self, handle: JointHandle) -> Result<JointMut<'_>, PhysicsError> {
+		let joint = self.joints.get_mut(handle).ok_or(PhysicsError::JointNotFound)?;
+		Ok(JointMut {
+			handle,
+			joint,
+			storage: &mut self.storage,
+		})
+	}
+
+	/// Iterates over all live `(JointHandle, &Joint)` pairs.
+	pub fn iter_joints(&self) -> impl Iterator<Item = (JointHandle, &Joint)> {
+		self.joints.iter()
+	}
+
+	/// Returns a zero-copy slice of all active persistent [`ContactManifold`] entries.
+	#[inline]
+	#[must_use]
+	pub fn manifolds(&self) -> &[ContactManifold] {
+		self.manifolds.as_slice()
+	}
+
+	/// Looks up an active [`ContactManifold`] for the unordered `pair` key in O(1).
+	#[inline]
+	#[must_use]
+	pub fn manifold(&self, pair: &BodyPairKey) -> Option<&ContactManifold> {
+		self.manifolds.get(pair)
+	}
+}

@@ -1,0 +1,27 @@
+// Copyright (C) 2025-2026 Kerim Aslan
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Collision shapes, dynamic/static bounding volume hierarchies, narrowphase
+//! contact generation, contact manifolds, and spatial queries for Baryon.
+
+#![forbid(unsafe_code)]
+
+/// Dynamic AVL-balanced AABB tree for broadphase and spatial queries.
+pub mod bvh;
+/// Persistent 4-point contact manifolds and warm-start impulse inheritance.
+pub mod manifold;
+/// Narrowphase collision detection, GJK/EPA, SAT/clipping, raycast, overlap, and sweep.
+pub mod narrowphase;
+/// Spatial query hit structures (`RaycastHit`, `SweepHit`).
+pub mod query;
+/// Collision shape definitions, inertia tensors, meshes, heightfields, and compounds.
+pub mod shape;
+
+pub use bvh::DynamicBvh;
+pub use manifold::{ContactManifold, ContactPoint};
+pub use narrowphase::{ClippedManifoldQuery, CollisionInfo, NarrowPhase, Simplex, make_surface_contact};
+pub use query::{RaycastHit, SweepHit};
+pub use shape::{
+	ACTIVE_EDGE_01, ACTIVE_EDGE_12, ACTIVE_EDGE_20, ACTIVE_EDGES_ALL, CompoundChild, HeightfieldData,
+	MAX_SUPPORTING_FACE_VERTS, Shape, StaticMeshData, SupportingFace, Triangle,
+};

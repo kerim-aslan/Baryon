@@ -1,0 +1,33 @@
+// Copyright (C) 2025-2026 Kerim Aslan
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Zero-dependency deterministic 3D math library for the Baryon physics engine.
+
+#![forbid(unsafe_code)]
+
+mod aabb;
+mod mat3;
+mod mat4;
+mod plane;
+mod pose;
+mod quat;
+mod ray;
+mod safe;
+mod vec2;
+mod vec3;
+mod vec4;
+
+pub use aabb::Aabb;
+pub use mat3::{DMat3, Mat3};
+pub use mat4::Mat4;
+pub use plane::Plane;
+pub use pose::Pose;
+pub use quat::{DQuat, Quat};
+pub use ray::Ray;
+pub use safe::{
+	integrate_quat_delta, orthonormal_basis, safe_div_vec3, solve_sym3, try_inverse_mat3, try_normalize_quat,
+	try_normalize_vec3,
+};
+pub use vec2::Vec2;
+pub use vec3::{DVec3, Vec3};
+pub use vec4::Vec4;

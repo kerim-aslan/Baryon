@@ -1,0 +1,27 @@
+// Copyright (C) 2025-2026 Kerim Aslan
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Rigid-body dynamics, constraint solving, CCD, islands, sleeping, and spatial queries for Baryon.
+
+mod body;
+mod collision_system;
+mod events;
+mod hierarchy;
+mod integrator;
+mod island;
+mod joint;
+#[cfg(feature = "serde")]
+mod snapshot;
+mod solver;
+mod storage;
+mod world;
+
+pub use body::{BodyDesc, BodyRecord, BodyView, ColliderState};
+pub use events::{CollisionEvent, JointBreakEvent};
+pub use joint::{Joint, JointCommon, JointDesc, JointKind, JointKindDesc};
+#[cfg(feature = "serde")]
+pub use snapshot::WorldSnapshot;
+pub use world::{
+	BodyMut, ContactFilter, ContactFilterContext, ContactModify, ContactModifyContext, JointMut, PhysicsWorld,
+	StepProfile,
+};

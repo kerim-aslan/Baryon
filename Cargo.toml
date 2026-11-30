@@ -1,29 +1,72 @@
+[package]
+name = "baryon"
+description = "Safe, deterministic 3D rigid-body physics engine in pure Rust."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
 [workspace]
 members = [
-    "baryon",
-    "baryon-core",
-    "baryon-collision",
-    "baryon-dynamics",
-    "baryon-debugger",
-    "baryon-ecs",
+    "crates/baryon_math",
+    "crates/baryon_core",
+    "crates/baryon_collision",
+    "crates/baryon_dynamics",
+    "xtask",
 ]
-exclude = ["e2e"]
+exclude = [
+    "observer",
+]
 resolver = "2"
 
 [workspace.package]
 version = "0.1.0"
-edition = "2021"
-license = "GPL-3.0-or-later"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+perf = { level = "warn", priority = -1 }
+redundant_clone = "deny"
+cloned_instead_of_copied = "warn"
+needless_pass_by_value = "warn"
+large_types_passed_by_value = "warn"
+trivially_copy_pass_by_ref = "warn"
+suboptimal_flops = "warn"
+missing_errors_doc = "warn"
+must_use_candidate = "warn"
 
 [workspace.dependencies]
-glam = { version = "0.29", features = ["serde"] }
-slotmap = { version = "1.0", features = ["serde"] }
-bitflags = { version = "2.11", features = ["serde"] }
-thiserror = "2.0"
+bitflags = "2.11"
+slotmap = "1.0"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
-rayon = "1.12"
-baryon-core = { path = "baryon-core" }
-baryon-collision = { path = "baryon-collision" }
-baryon-dynamics = { path = "baryon-dynamics" }
-baryon-ecs = { path = "baryon-ecs" }
+rayon = "1.10"
+baryon_math = { path = "crates/baryon_math" }
+baryon_core = { path = "crates/baryon_core" }
+baryon_collision = { path = "crates/baryon_collision" }
+baryon_dynamics = { path = "crates/baryon_dynamics" }
+
+[features]
+default = ["parallel"]
+parallel = ["baryon_dynamics/parallel"]
+serde = [
+    "baryon_math/serde",
+    "baryon_core/serde",
+    "baryon_collision/serde",
+    "baryon_dynamics/serde",
+]
+
+[dependencies]
+baryon_math.workspace = true
+baryon_core.workspace = true
+baryon_collision.workspace = true
+baryon_dynamics.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true
