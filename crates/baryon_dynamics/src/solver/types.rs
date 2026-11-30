@@ -250,7 +250,7 @@ impl Block2x2 {
 	pub(super) fn from_raw(k00: f32, k11: f32, k01: f32) -> Self {
 		const MAX_CONDITION: f32 = 1000.0;
 		let det = k00.mul_add(k11, -(k01 * k01));
-		if k00 > 1e-7 && k11 > 1e-7 && det > 1e-10 && (k00 * k00) < MAX_CONDITION * det {
+		if k00 > 1e-15 && k11 > 1e-15 && det > 1e-30 && (k00 * k00) < MAX_CONDITION * det {
 			let inv_det = det.recip();
 			Self {
 				valid: true,
@@ -328,8 +328,8 @@ impl Block2x2 {
 			)
 		} else {
 			(
-				if self.k00 > 1e-7 { rhs0 / self.k00 } else { 0.0 },
-				if self.k11 > 1e-7 { rhs1 / self.k11 } else { 0.0 },
+				if self.k00 > 1e-15 { rhs0 / self.k00 } else { 0.0 },
+				if self.k11 > 1e-15 { rhs1 / self.k11 } else { 0.0 },
 			)
 		}
 	}

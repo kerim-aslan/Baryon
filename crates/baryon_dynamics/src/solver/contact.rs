@@ -59,17 +59,17 @@ pub(super) fn prestep_contact(
 		let r_a_n = r_a.cross(m.normal);
 		let r_b_n = r_b.cross(m.normal);
 		let inv_n = eff_inv_mass_n + (ba.inv_inertia * r_a_n).dot(r_a_n) + (bb.inv_inertia * r_b_n).dot(r_b_n);
-		let normal_mass = if inv_n > 1e-7 { inv_n.recip() } else { 0.0 };
+		let normal_mass = if inv_n > 1e-15 { inv_n.recip() } else { 0.0 };
 
 		let r_a_t1 = r_a.cross(tangent1);
 		let r_b_t1 = r_b.cross(tangent1);
 		let inv_t1 = eff_inv_mass_t1 + (ba.inv_inertia * r_a_t1).dot(r_a_t1) + (bb.inv_inertia * r_b_t1).dot(r_b_t1);
-		let tangent_mass1 = if inv_t1 > 1e-7 { inv_t1.recip() } else { 0.0 };
+		let tangent_mass1 = if inv_t1 > 1e-15 { inv_t1.recip() } else { 0.0 };
 
 		let r_a_t2 = r_a.cross(tangent2);
 		let r_b_t2 = r_b.cross(tangent2);
 		let inv_t2 = eff_inv_mass_t2 + (ba.inv_inertia * r_a_t2).dot(r_a_t2) + (bb.inv_inertia * r_b_t2).dot(r_b_t2);
-		let tangent_mass2 = if inv_t2 > 1e-7 { inv_t2.recip() } else { 0.0 };
+		let tangent_mass2 = if inv_t2 > 1e-15 { inv_t2.recip() } else { 0.0 };
 
 		let v_a = ba.linear_velocity + ba.angular_velocity.cross(r_a);
 		let v_b = bb.linear_velocity + bb.angular_velocity.cross(r_b);
@@ -374,7 +374,7 @@ fn solve_contact_velocity_core(
 			let step_j = if rel_speed > PhysicsConstants::ROLLING_FRICTION_ANGULAR_VELOCITY_THRESHOLD {
 				let dir = rel_ang / rel_speed;
 				let inv_ang = (inv_i_a * dir).dot(dir) + (inv_i_b * dir).dot(dir);
-				if inv_ang > 1e-7 {
+				if inv_ang > 1e-15 {
 					-dir * (rel_speed / inv_ang)
 				} else {
 					Vec3::ZERO
@@ -629,7 +629,7 @@ fn solve_contact_position_ngs_core(
 		let ra_n = ra.cross(n);
 		let rb_n = rb.cross(n);
 		let inv_n = eff_inv_mass_n + (*inv_i_a * ra_n).dot(ra_n) + (*inv_i_b * rb_n).dot(rb_n);
-		if inv_n > 1e-7 {
+		if inv_n > 1e-15 {
 			let dp = c / inv_n;
 			let imp = n * dp;
 			apply_ngs_raw(pose_a, inv_i_a, inv_mass_a, mp_a, locked_a, dyn_a, imp, ra.cross(imp));

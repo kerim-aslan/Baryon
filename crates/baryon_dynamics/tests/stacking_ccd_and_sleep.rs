@@ -403,3 +403,52 @@ fn ccd_850mps_supersonic_never_tunnels() {
 		);
 	}
 }
+
+#[test]
+fn massive_equal_mass_box_stack_remains_stable() {
+	let mut world = PhysicsWorld::new();
+	world.set_acceleration_field(Vec3::new(0.0, -9.81, 0.0));
+	add_ground(&mut world);
+
+	let sphere = world
+		.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(4.0, 0.5, 0.0)),
+			shape: Shape::Sphere { radius: 0.5 },
+			mass: 10_000_000.0,
+			friction: 0.6,
+			..Default::default()
+		})
+		.unwrap();
+
+	let mut top = None;
+	for i in 0..10 {
+		let handle = world
+			.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(0.0, 0.5 + i as f32, 0.0)),
+				shape: Shape::Box {
+					half_extents: Vec3::splat(0.5),
+				},
+				mass: 10_000_000.0,
+				friction: 0.6,
+				..Default::default()
+			})
+			.unwrap();
+		top = Some(handle);
+	}
+
+	for _ in 0..120 {
+		world.step(1.0 / 60.0);
+	}
+
+	let sphere_y = world.body(sphere).unwrap().pose.position.y;
+	assert!(
+		(sphere_y - 0.5).abs() < 0.05,
+		"10M kg sphere fell through ground: y = {sphere_y}"
+	);
+
+	let top_y = world.body(top.unwrap()).unwrap().pose.position.y;
+	assert!(
+		(top_y - 9.5).abs() < 0.05,
+		"10M kg stack collapsed: top box y = {top_y}"
+	);
+}
