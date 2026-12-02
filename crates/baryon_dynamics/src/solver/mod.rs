@@ -10,10 +10,11 @@ mod pcg;
 mod types;
 
 use crate::collision_system::ManifoldStore;
-use crate::events::JointBreakEvent;
+use crate::events::{ContactImpulseEvent, JointBreakEvent};
 use crate::joint::Joint;
 use crate::storage::BodyStorage;
 use baryon_core::{BodyHandle, JointHandle};
+use baryon_math::Vec3;
 use island_ngs::solve_single_island_positions_ngs;
 use island_velocity::solve_single_island_velocities;
 #[cfg(feature = "parallel")]
@@ -200,10 +201,10 @@ impl SolverWorkspace {
 		delta_time: f32,
 		velocity_iterations: usize,
 		thread_count: usize,
-	) -> Vec<JointBreakEvent> {
+	) -> (Vec<JointBreakEvent>, Vec<ContactImpulseEvent>) {
 		self.prepare_island_works(storage, islands, manifolds, joints, joint_handles);
 		if self.active_work_count == 0 {
-			return Vec::new();
+			return (Vec::new(), Vec::new());
 		}
 
 		let active_works = &mut self.works[..self.active_work_count];
@@ -224,6 +225,7 @@ impl SolverWorkspace {
 		}
 
 		let mut all_break_events = Vec::new();
+		let mut all_impulse_events = Vec::new();
 		for work in active_works.iter_mut() {
 			for sb in &work.bodies {
 				if sb.is_dynamic
@@ -235,6 +237,9 @@ impl SolverWorkspace {
 			}
 			for pm in &work.cached_contacts {
 				let dst = manifolds.manifold_at_mut(pm.store_idx);
+				let mut total_normal_impulse = 0.0_f32;
+				let mut max_point_impulse = 0.0_f32;
+				let mut impact_point = Vec3::ZERO;
 				for (d, s) in dst.contacts[..dst.contact_count]
 					.iter_mut()
 					.zip(pm.points[..pm.contact_count].iter())
@@ -244,6 +249,21 @@ impl SolverWorkspace {
 					d.tangent_impulse2 = s.tangent_impulse2;
 					d.velocity_bias = s.velocity_bias;
 					d.split_impulse = 0.0;
+					total_normal_impulse += s.normal_impulse;
+					if s.normal_impulse > max_point_impulse {
+						max_point_impulse = s.normal_impulse;
+						impact_point = d.world_position;
+					}
+				}
+				if total_normal_impulse > 0.0 {
+					all_impulse_events.push(ContactImpulseEvent {
+						body_a: dst.body_a,
+						body_b: dst.body_b,
+						total_normal_impulse,
+						max_point_impulse,
+						impact_point,
+						normal: dst.normal,
+					});
 				}
 			}
 			for (jh, j) in &work.joints {
@@ -261,7 +281,7 @@ impl SolverWorkspace {
 				all_break_events.push(ev);
 			}
 		}
-		all_break_events
+		(all_break_events, all_impulse_events)
 	}
 
 	pub(crate) fn solve_positions_ngs(

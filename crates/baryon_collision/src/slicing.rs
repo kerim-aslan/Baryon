@@ -57,9 +57,20 @@ pub struct SliceShapesResult {
 
 /// Internal convex polyhedron represented as vertices and outward-facing CCW polygon faces.
 #[derive(Debug, Clone)]
-struct Polyhedron {
-	vertices: Vec<Vec3>,
-	faces: Vec<Vec<usize>>,
+pub(crate) struct Polyhedron {
+	pub(crate) vertices: Vec<Vec3>,
+	pub(crate) faces: Vec<Vec<usize>>,
+}
+
+/// Result of clipping a convex [`Polyhedron`] against a half-space (`signed_distance <= 0`).
+#[derive(Debug, Clone)]
+pub(crate) enum HalfspaceClipResult {
+	/// Entire polyhedron already lies inside the half-space.
+	Unchanged,
+	/// Entire polyhedron lies outside the half-space (or clipped result is degenerate).
+	Empty,
+	/// Polyhedron was clipped and capped cleanly along the plane.
+	Clipped(Polyhedron),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -193,7 +204,7 @@ fn build_box_piece(half_extents: Vec3, local_offset: Vec3, volume: f32) -> Slice
 	}
 }
 
-type CompoundSliceEntry = (CompoundChild, f32, Mat3, Vec<Vec3>, Vec<u32>);
+pub(crate) type CompoundSliceEntry = (CompoundChild, f32, Mat3, Vec<Vec3>, Vec<u32>);
 
 fn slice_compound(children: &[CompoundChild], plane: Plane, min_vol: f32, min_thick: f32) -> Option<SliceShapesResult> {
 	if children.is_empty() {
@@ -268,7 +279,7 @@ fn slice_compound(children: &[CompoundChild], plane: Plane, min_vol: f32, min_th
 	Some(SliceShapesResult { positive, negative })
 }
 
-fn assemble_compound_piece(entries: Vec<CompoundSliceEntry>, min_vol: f32) -> Option<SlicePiece> {
+pub(crate) fn assemble_compound_piece(entries: Vec<CompoundSliceEntry>, min_vol: f32) -> Option<SlicePiece> {
 	let total_vol: f32 = entries.iter().map(|e| e.1).sum();
 	if !total_vol.is_finite() || total_vol < min_vol {
 		return None;
@@ -450,7 +461,142 @@ fn slice_polyhedron(poly: &Polyhedron, plane: Plane, min_vol: f32, min_thick: f3
 	Some(SliceShapesResult { positive, negative })
 }
 
-fn finalize_poly_piece(poly: &Polyhedron, min_vol: f32) -> Option<SlicePiece> {
+pub(crate) fn clip_polyhedron_halfspace(poly: &Polyhedron, plane: Plane) -> HalfspaceClipResult {
+	if poly.vertices.len() < 4 || poly.faces.len() < 4 {
+		return HalfspaceClipResult::Empty;
+	}
+
+	const EPS: f32 = 1e-6;
+	let mut max_d = -f32::INFINITY;
+	let mut min_d = f32::INFINITY;
+	for &v in &poly.vertices {
+		let d = plane.signed_distance(v);
+		max_d = max_d.max(d);
+		min_d = min_d.min(d);
+	}
+	if max_d <= EPS {
+		return HalfspaceClipResult::Unchanged;
+	}
+	if min_d >= -EPS {
+		return HalfspaceClipResult::Empty;
+	}
+
+	let mut neg_poly = Polyhedron {
+		vertices: Vec::new(),
+		faces: Vec::new(),
+	};
+	let mut cap_points: Vec<Vec3> = Vec::new();
+
+	for face in &poly.faces {
+		let m = face.len();
+		if m < 3 {
+			continue;
+		}
+		let mut neg_face: Vec<Vec3> = Vec::with_capacity(m + 1);
+
+		for i in 0..m {
+			let a = poly.vertices[face[i]];
+			let b = poly.vertices[face[(i + 1) % m]];
+			let da = plane.signed_distance(a);
+			let db = plane.signed_distance(b);
+
+			if da <= EPS {
+				push_unique_seq(&mut neg_face, a);
+			}
+			if da.abs() <= EPS {
+				push_unique_point(&mut cap_points, a, 1e-5);
+			}
+
+			// Edge strictly crosses the plane.
+			if (da > EPS && db < -EPS) || (da < -EPS && db > EPS) {
+				let t = (da / (da - db)).clamp(0.0, 1.0);
+				let inter = a + (b - a) * t;
+				push_unique_seq(&mut neg_face, inter);
+				push_unique_point(&mut cap_points, inter, 1e-5);
+			}
+		}
+
+		if neg_face.len() >= 2 && (neg_face[0] - *neg_face.last().unwrap()).length_squared() <= 1e-10 {
+			neg_face.pop();
+		}
+
+		if neg_face.len() >= 3 {
+			add_face_to_poly(&mut neg_poly, &neg_face);
+		}
+	}
+
+	if cap_points.len() >= 3 {
+		let cap_ccw = order_convex_polygon_ccw(&cap_points, plane.normal);
+		if cap_ccw.len() >= 3 {
+			add_face_to_poly(&mut neg_poly, &cap_ccw);
+		}
+	}
+
+	if neg_poly.vertices.len() < 4 || neg_poly.faces.len() < 4 {
+		HalfspaceClipResult::Empty
+	} else {
+		HalfspaceClipResult::Clipped(neg_poly)
+	}
+}
+
+pub(crate) fn polyhedron_min_thickness(poly: &Polyhedron) -> f32 {
+	if poly.vertices.len() < 4 || poly.faces.is_empty() {
+		return 0.0;
+	}
+	let mut min_span = f32::INFINITY;
+	for face in &poly.faces {
+		if face.len() < 3 {
+			continue;
+		}
+		let v0 = poly.vertices[face[0]];
+		let v1 = poly.vertices[face[1]];
+		let v2 = poly.vertices[face[2]];
+		let Some(n) = try_normalize_vec3((v1 - v0).cross(v2 - v0)) else {
+			continue;
+		};
+		let mut min_proj = f32::INFINITY;
+		let mut max_proj = -f32::INFINITY;
+		for &v in &poly.vertices {
+			let p = v.dot(n);
+			min_proj = min_proj.min(p);
+			max_proj = max_proj.max(p);
+		}
+		min_span = min_span.min(max_proj - min_proj);
+	}
+	if min_span.is_finite() { min_span } else { 0.0 }
+}
+
+pub(crate) fn polyhedron_aabb(poly: &Polyhedron) -> (Vec3, Vec3) {
+	let mut min_v = Vec3::splat(f32::INFINITY);
+	let mut max_v = Vec3::splat(f32::NEG_INFINITY);
+	for &v in &poly.vertices {
+		min_v = min_v.min(v);
+		max_v = max_v.max(v);
+	}
+	(min_v, max_v)
+}
+
+pub(crate) fn polyhedron_face_planes(poly: &Polyhedron) -> Vec<(Vec3, f32)> {
+	let mut planes = Vec::with_capacity(poly.faces.len());
+	for face in &poly.faces {
+		if face.len() < 3 {
+			continue;
+		}
+		let v0 = poly.vertices[face[0]];
+		let v1 = poly.vertices[face[1]];
+		let v2 = poly.vertices[face[2]];
+		if let Some(n) = try_normalize_vec3((v1 - v0).cross(v2 - v0)) {
+			planes.push((n, -n.dot(v0)));
+		}
+	}
+	planes
+}
+
+pub(crate) fn polyhedron_contains_point(planes: &[(Vec3, f32)], p: Vec3) -> bool {
+	!planes.is_empty() && planes.iter().all(|&(n, d)| n.dot(p) + d <= 1e-5)
+}
+
+pub(crate) fn finalize_poly_piece(poly: &Polyhedron, min_vol: f32) -> Option<SlicePiece> {
 	let props = compute_polyhedron_mass_props(poly)?;
 	if !props.volume.is_finite() || props.volume < min_vol {
 		return None;
@@ -479,6 +625,45 @@ fn finalize_poly_piece(poly: &Polyhedron, min_vol: f32) -> Option<SlicePiece> {
 		mesh_vertices,
 		mesh_indices,
 	})
+}
+
+/// Exact volumetric volume and center of mass using signed-tetrahedron integration in `f64`.
+pub(crate) fn compute_polyhedron_volume_and_com(poly: &Polyhedron) -> Option<(f32, Vec3)> {
+	if poly.vertices.len() < 4 || poly.faces.len() < 4 {
+		return None;
+	}
+
+	let mut ref_pt = DVec3::ZERO;
+	for &v in &poly.vertices {
+		ref_pt += v.as_dvec3();
+	}
+	ref_pt /= poly.vertices.len() as f64;
+
+	let mut vol6 = 0.0_f64;
+	let mut com_num = DVec3::ZERO;
+
+	for face in &poly.faces {
+		if face.len() < 3 {
+			continue;
+		}
+		let v0 = poly.vertices[face[0]].as_dvec3() - ref_pt;
+		for k in 1..(face.len() - 1) {
+			let v1 = poly.vertices[face[k]].as_dvec3() - ref_pt;
+			let v2 = poly.vertices[face[k + 1]].as_dvec3() - ref_pt;
+
+			let det = v0.dot(v1.cross(v2));
+			vol6 += det;
+			com_num += (v0 + v1 + v2) * det;
+		}
+	}
+
+	let volume = vol6 / 6.0;
+	if !volume.is_finite() || volume <= 1e-12 {
+		return None;
+	}
+
+	let com = ref_pt + com_num / (4.0 * vol6);
+	Some((volume as f32, com.as_vec3()))
 }
 
 /// Exact volumetric mass properties using signed-tetrahedron integration (Mirtich / Tonon) in `f64`.
@@ -652,7 +837,7 @@ fn triangulate_polyhedron(poly: &Polyhedron) -> (Vec<Vec3>, Vec<u32>) {
 	(poly.vertices.clone(), indices)
 }
 
-fn shape_to_polyhedron(shape: &Shape) -> Option<Polyhedron> {
+pub(crate) fn shape_to_polyhedron(shape: &Shape) -> Option<Polyhedron> {
 	match shape {
 		Shape::Box { half_extents } => Some(box_polyhedron(*half_extents)),
 		Shape::ConvexHull { vertices } => build_convex_hull_polyhedron(vertices),

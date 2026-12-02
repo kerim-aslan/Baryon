@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 mod body_mut;
+mod buoyancy;
+mod force_fields;
+mod fracture;
 mod hooks;
 mod joint_mut;
 mod queries;
@@ -11,13 +14,18 @@ mod snapshot_io;
 mod step;
 
 pub use body_mut::BodyMut;
+pub use buoyancy::{BuoyancyFluid, BuoyancySample};
+pub use force_fields::{
+	ExplosionDesc, FieldRegion, ForceFalloff, GravityZoneDesc, RadialForceFieldDesc, WindFieldDesc,
+};
+pub use fracture::{FractureOptions, FracturePiece, FractureResult};
 pub use hooks::{ContactFilter, ContactFilterContext, ContactModify, ContactModifyContext};
 pub use joint_mut::JointMut;
 pub use slice::{SliceJointPolicy, SliceOptions, SliceResult};
 
 use crate::body::{BodyDesc, BodyRecord, BodyView};
 use crate::collision_system::{BroadphaseWorkspace, ManifoldStore};
-use crate::events::{CollisionEvent, JointBreakEvent};
+use crate::events::{CollisionEvent, ContactImpulseEvent, JointBreakEvent};
 use crate::island::IslandBuilder;
 use crate::joint::{Joint, JointDesc};
 use crate::solver::SolverWorkspace;
@@ -80,6 +88,7 @@ pub struct PhysicsWorld {
 	pub(crate) max_body_capacity: Option<usize>,
 	pub(crate) last_collision_events: Vec<CollisionEvent>,
 	pub(crate) last_joint_break_events: Vec<JointBreakEvent>,
+	pub(crate) last_contact_impulse_events: Vec<ContactImpulseEvent>,
 	pub(crate) contact_filter: Option<Arc<dyn ContactFilter>>,
 	pub(crate) contact_modify: Option<Arc<dyn ContactModify>>,
 }
@@ -124,6 +133,7 @@ impl Clone for PhysicsWorld {
 			max_body_capacity: self.max_body_capacity,
 			last_collision_events: self.last_collision_events.clone(),
 			last_joint_break_events: self.last_joint_break_events.clone(),
+			last_contact_impulse_events: self.last_contact_impulse_events.clone(),
 			contact_filter: self.contact_filter.clone(),
 			contact_modify: self.contact_modify.clone(),
 		}
@@ -164,6 +174,7 @@ impl PhysicsWorld {
 			max_body_capacity: None,
 			last_collision_events: Vec::new(),
 			last_joint_break_events: Vec::new(),
+			last_contact_impulse_events: Vec::new(),
 			contact_filter: None,
 			contact_modify: None,
 		}
@@ -262,6 +273,13 @@ impl PhysicsWorld {
 		&self.last_joint_break_events
 	}
 
+	/// Returns post-solver contact normal impulse events recorded during the latest [`Self::step`] call.
+	#[inline]
+	#[must_use]
+	pub fn last_contact_impulse_events(&self) -> &[ContactImpulseEvent] {
+		&self.last_contact_impulse_events
+	}
+
 	/// Returns the cumulative number of BVH leaf updates performed by this world.
 	#[inline]
 	#[must_use]
@@ -289,6 +307,7 @@ impl PhysicsWorld {
 		self.accumulator = 0.0;
 		self.last_collision_events.clear();
 		self.last_joint_break_events.clear();
+		self.last_contact_impulse_events.clear();
 		self.last_step_profile = StepProfile::default();
 	}
 

@@ -52,6 +52,7 @@ impl PhysicsWorld {
 		}
 		self.last_collision_events.clear();
 		self.last_joint_break_events.clear();
+		self.last_contact_impulse_events.clear();
 		self.accumulator += delta_time;
 
 		let settings = self.settings;
@@ -174,7 +175,7 @@ impl PhysicsWorld {
 
 				// 5. Velocity constraint solver.
 				let t_sol0 = Instant::now();
-				let break_events = self.solver_workspace.solve_velocities(
+				let (break_events, impulse_events) = self.solver_workspace.solve_velocities(
 					&mut self.storage,
 					&islands,
 					&mut self.manifolds,
@@ -185,6 +186,7 @@ impl PhysicsWorld {
 					settings.thread_count,
 				);
 				self.last_joint_break_events.extend(break_events);
+				self.last_contact_impulse_events.extend(impulse_events);
 				profile.solver_ms += elapsed_ms(t_sol0);
 
 				// 6. Position integration.

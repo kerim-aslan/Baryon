@@ -4,10 +4,11 @@
 use crate::render_worker::RenderSignal;
 use crate::renderer::{RenderFrameData, SlicedMeshMap};
 use crate::scenes::{SceneKind, load_scene};
-use baryon::math::{Plane, Pose, Vec3};
+use baryon::math::{Aabb, Plane, Pose, Quat, Vec3};
 use baryon::{
-	BodyDesc, BodyHandle, BodyType, CollisionEvent, PhysicsWorld, Shape, SimulationSettings, SliceOptions,
-	WorldSnapshot,
+	BodyDesc, BodyHandle, BodyType, BuoyancyFluid, CollisionEvent, ExplosionDesc, FieldRegion, ForceFalloff,
+	FractureOptions, GravityZoneDesc, PhysicsWorld, RadialForceFieldDesc, Shape, SimulationSettings, SliceOptions,
+	VoronoiPattern, WindFieldDesc, WorldSnapshot,
 };
 use nimbus::ui::ToastKind;
 use std::collections::VecDeque;
@@ -43,6 +44,9 @@ pub enum PhysicsCommand {
 	DropBox,
 	DropSphere,
 	SliceBodies,
+	FractureBodies,
+	FireBullet,
+	SetBulletSpeed(f32),
 	SetSimSpeed(f32),
 	SetSleeping(bool),
 	SetSpeculative(bool),
@@ -72,7 +76,123 @@ fn push_event_log(log: &mut VecDeque<String>, msg: String) {
 	log.push_back(msg);
 }
 
-fn step_physics_world(world: &mut PhysicsWorld, step_counter: &mut u64, event_log: &mut VecDeque<String>, dt: f32) {
+pub(crate) fn apply_scene_pre_step(
+	world: &mut PhysicsWorld,
+	current_scene: SceneKind,
+	step_counter: u64,
+	event_log: &mut VecDeque<String>,
+) {
+	match current_scene {
+		SceneKind::BuoyancyPool => {
+			let fluid = BuoyancyFluid {
+				surface: Plane {
+					normal: Vec3::Y,
+					distance: 0.0,
+				},
+				density: 1000.0,
+				linear_drag: 2.5,
+				angular_drag: 2.0,
+				bounds: Some(Aabb::new(Vec3::new(-10.0, -4.0, -10.0), Vec3::new(10.0, 2.0, 10.0))),
+				..Default::default()
+			};
+			let _ = world.apply_buoyancy(&fluid);
+		}
+		SceneKind::BuoyancyRiverCurrent => {
+			let river = BuoyancyFluid {
+				surface: Plane {
+					normal: Vec3::Y,
+					distance: 0.0,
+				},
+				density: 1000.0,
+				flow_velocity: Vec3::new(3.5, 0.0, 0.0),
+				linear_drag: 2.2,
+				angular_drag: 1.5,
+				bounds: Some(Aabb::new(Vec3::new(-14.0, -3.0, -6.0), Vec3::new(14.0, 2.0, 6.0))),
+				..Default::default()
+			};
+			let _ = world.apply_buoyancy(&river);
+		}
+		SceneKind::ForceFieldsShowcase => {
+			let _ = world.apply_gravity_zone(&GravityZoneDesc {
+				region: FieldRegion::Box {
+					center: Vec3::new(-12.0, 2.5, 0.0),
+					half_extents: Vec3::new(2.5, 2.5, 2.5),
+					orientation: Quat::IDENTITY,
+				},
+				acceleration: Vec3::ZERO,
+				override_world_gravity: true,
+				layer_mask: u32::MAX,
+			});
+			let _ = world.apply_wind_field(&WindFieldDesc {
+				region: FieldRegion::Box {
+					center: Vec3::new(0.0, 2.0, 0.0),
+					half_extents: Vec3::new(2.5, 2.0, 2.5),
+					orientation: Quat::IDENTITY,
+				},
+				velocity: Vec3::new(0.0, 2.0, 10.0),
+				drag_coefficient: 1.6,
+				turbulence: 2.0,
+				time: (step_counter as f32) * (1.0 / 60.0),
+				layer_mask: u32::MAX,
+			});
+			let _ = world.apply_radial_force_field(&RadialForceFieldDesc {
+				center: Vec3::new(12.0, 3.5, 0.0),
+				radius: 4.5,
+				strength: -22.0,
+				falloff: ForceFalloff::Constant,
+				acceleration_mode: true,
+				layer_mask: u32::MAX,
+			});
+			if step_counter % 180 == 60
+				&& let Ok(affected) = world.apply_explosion(&ExplosionDesc {
+					center: Vec3::new(11.8, 0.6, 0.0),
+					radius: 4.5,
+					impulse: 28.0,
+					upwards_lift: 1.2,
+					falloff: ForceFalloff::Linear,
+					layer_mask: u32::MAX,
+					occlusion_mask: u32::MAX,
+				})
+			{
+				push_event_log(
+					event_log,
+					format!("[#{}] EXPLOSION hit {} bodies", step_counter, affected.len()),
+				);
+			}
+		}
+		_ => {}
+	}
+}
+
+fn step_physics_world(
+	world: &mut PhysicsWorld,
+	current_scene: SceneKind,
+	sliced_meshes: &mut SlicedMeshMap,
+	step_counter: &mut u64,
+	pre_step_accum: &mut f32,
+	event_log: &mut VecDeque<String>,
+	dt: f32,
+) {
+	if matches!(
+		current_scene,
+		SceneKind::BuoyancyPool | SceneKind::BuoyancyRiverCurrent | SceneKind::ForceFieldsShowcase
+	) {
+		*pre_step_accum += dt;
+		let fixed_dt = world.settings().fixed_time_step;
+		let mut sub_left = world.settings().max_sub_steps;
+		while *pre_step_accum >= fixed_dt && sub_left > 0 {
+			sub_left -= 1;
+			*pre_step_accum -= fixed_dt;
+			apply_scene_pre_step(world, current_scene, *step_counter, event_log);
+			world.step(fixed_dt);
+			*step_counter += 1;
+		}
+		if sub_left == 0 {
+			*pre_step_accum = 0.0;
+		}
+		return;
+	}
+
 	world.step(dt);
 	*step_counter += 1;
 	let sc = *step_counter;
@@ -108,6 +228,82 @@ fn step_physics_world(world: &mut PhysicsWorld, step_counter: &mut u64, event_lo
 	for msg in breaks {
 		push_event_log(event_log, msg);
 	}
+
+	if matches!(
+		current_scene,
+		SceneKind::VoronoiFracture | SceneKind::GlassBulletFracture
+	) && world.body_count() < 120
+	{
+		let (impulse_threshold, base_cells, concentration) = if current_scene == SceneKind::GlassBulletFracture {
+			(10.0, 12_usize, 4.0)
+		} else {
+			(55.0, 8_usize, 2.5)
+		};
+		let mut shatter_targets: Vec<(BodyHandle, Vec3, Vec3, f32)> = Vec::new();
+		for ev in world.last_contact_impulse_events() {
+			if ev.total_normal_impulse < impulse_threshold {
+				continue;
+			}
+			for h in [ev.body_a, ev.body_b] {
+				if let Ok(v) = world.body(h)
+					&& v.body_type() == BodyType::Dynamic
+					&& !v.collider.is_trigger
+					&& matches!(v.collider.shape, Shape::Box { .. })
+					&& v.mass_props.mass >= 3.0
+					&& !shatter_targets.iter().any(|&(bh, _, _, _)| bh == h)
+				{
+					let push_dir = if h == ev.body_a { ev.normal } else { -ev.normal };
+					shatter_targets.push((h, ev.impact_point, push_dir, ev.total_normal_impulse));
+				}
+			}
+		}
+		for (h, impact_point, push_dir, imp) in shatter_targets {
+			let excess = (imp - impulse_threshold).max(0.0);
+			let cell_count = (base_cells + (excess * 0.35) as usize).clamp(base_cells, 28);
+			let pattern = VoronoiPattern::ImpactClustered {
+				impact_point,
+				cell_count,
+				concentration,
+				seed: sc,
+			};
+			let opts = FractureOptions {
+				outward_impulse: 0.0,
+				..FractureOptions::default()
+			};
+			if let Ok(Some(res)) = world.fracture_body(h, &pattern, opts) {
+				sliced_meshes.remove(&h);
+				let count = res.pieces.len();
+				for fp in res.pieces {
+					if let Ok(mut shard) = world.body_mut(fp.body) {
+						let dist = (shard.pose().position - impact_point).length();
+						let falloff = 1.0 / (dist * dist).mul_add(4.0, 1.0);
+						let _ = shard.apply_linear_impulse(push_dir * (excess * 0.15 * falloff));
+					}
+					sliced_meshes.insert(fp.body, Arc::new((fp.piece.mesh_vertices, fp.piece.mesh_indices)));
+				}
+				push_event_log(
+					event_log,
+					format!("[#{}] IMPACT SHATTER {:?} -> {} shards (imp={:.1})", sc, h, count, imp),
+				);
+			}
+		}
+	}
+}
+
+fn apply_initial_bullet_speed(world: &mut PhysicsWorld, scene: SceneKind, bullet_speed: f32) {
+	if scene != SceneKind::GlassBulletFracture {
+		return;
+	}
+	let bullets: Vec<BodyHandle> = world
+		.iter_bodies()
+		.filter(|v| v.body_type() == BodyType::Dynamic && matches!(v.collider.shape, Shape::Sphere { .. }))
+		.map(|v| v.handle)
+		.collect();
+	for h in bullets {
+		if let Ok(mut b) = world.body_mut(h) {
+			let _ = b.set_linear_velocity(Vec3::new(bullet_speed, 0.0, 0.0));
+		}
+	}
 }
 
 pub fn spawn_physics_thread(
@@ -127,11 +323,14 @@ pub fn spawn_physics_thread(
 
 			let mut paused = false;
 			let mut sim_speed = 1.0_f32;
+			let mut bullet_speed = 90.0_f32;
 			let mut saved_snapshot: Option<WorldSnapshot> = None;
 			let mut sliced_meshes = SlicedMeshMap::new();
 			let mut slice_counter = 0_u64;
+			let mut fracture_counter = 0_u64;
 			let mut event_log: VecDeque<String> = VecDeque::with_capacity(32);
 			let mut step_counter = 0_u64;
+			let mut pre_step_accum = 0.0_f32;
 			push_event_log(&mut event_log, format!("Loaded: {}", current_scene.name()));
 
 			let send_notice = |notice: UiNotice| {
@@ -208,15 +407,26 @@ pub fn spawn_physics_thread(
 							paused = true;
 							send_notice(UiNotice::PauseChanged(true));
 							let dt = world.settings().fixed_time_step;
-							step_physics_world(&mut world, &mut step_counter, &mut event_log, dt);
+							step_physics_world(
+								&mut world,
+								current_scene,
+								&mut sliced_meshes,
+								&mut step_counter,
+								&mut pre_step_accum,
+								&mut event_log,
+								dt,
+							);
 							state_mutated = true;
 						}
 						PhysicsCommand::ResetScene => {
 							load_scene(&mut world, current_scene);
+							apply_initial_bullet_speed(&mut world, current_scene, bullet_speed);
 							event_log.clear();
 							sliced_meshes.clear();
 							slice_counter = 0;
+							fracture_counter = 0;
 							step_counter = 0;
+							pre_step_accum = 0.0;
 							saved_snapshot = None;
 							push_event_log(&mut event_log, format!("Reset: {}", current_scene.name()));
 							last_tick = Instant::now();
@@ -234,10 +444,13 @@ pub fn spawn_physics_thread(
 						PhysicsCommand::SelectScene(scene) => {
 							current_scene = scene;
 							load_scene(&mut world, current_scene);
+							apply_initial_bullet_speed(&mut world, current_scene, bullet_speed);
 							event_log.clear();
 							sliced_meshes.clear();
 							slice_counter = 0;
+							fracture_counter = 0;
 							step_counter = 0;
+							pre_step_accum = 0.0;
 							saved_snapshot = None;
 							push_event_log(&mut event_log, format!("Loaded: {}", current_scene.name()));
 							last_tick = Instant::now();
@@ -363,6 +576,90 @@ pub fn spawn_physics_thread(
 								}
 							}
 						}
+						PhysicsCommand::FractureBodies => {
+							let dynamic_targets: Vec<(BodyHandle, f32)> = world
+								.iter_bodies()
+								.filter(|v| {
+									v.body_type() == BodyType::Dynamic
+										&& !v.collider.is_trigger
+										&& v.mass_props.mass >= 0.4
+								})
+								.map(|v| (v.handle, v.mass_props.mass))
+								.collect();
+							if !dynamic_targets.is_empty() && world.body_count() < 160 {
+								fracture_counter += 1;
+								let pattern = VoronoiPattern::Uniform {
+									cell_count: 8,
+									seed: 100 + fracture_counter,
+								};
+								let mut shattered = 0_usize;
+								let mut total_shards = 0_usize;
+								for (h, mass) in dynamic_targets {
+									let opts = FractureOptions {
+										outward_impulse: (mass * 0.6).min(4.0),
+										..FractureOptions::default()
+									};
+									if let Ok(Some(res)) = world.fracture_body(h, &pattern, opts) {
+										sliced_meshes.remove(&h);
+										total_shards += res.pieces.len();
+										for fp in res.pieces {
+											sliced_meshes.insert(
+												fp.body,
+												Arc::new((fp.piece.mesh_vertices, fp.piece.mesh_indices)),
+											);
+										}
+										shattered += 1;
+									}
+								}
+								if shattered > 0 {
+									push_event_log(
+										&mut event_log,
+										format!("Fractured {} bodies -> {} shards", shattered, total_shards),
+									);
+									send_notice(UiNotice::Toast {
+										title: "Fractured!".to_owned(),
+										message: format!(
+											"Shattered {} bodies into {} Voronoi shards.",
+											shattered, total_shards
+										),
+										kind: ToastKind::Success,
+									});
+									state_mutated = true;
+								}
+							}
+						}
+						PhysicsCommand::FireBullet => {
+							let _ = world.create_body(BodyDesc {
+								pose: Pose::from_position(Vec3::new(-6.0, 1.35, 0.0)),
+								shape: Shape::Sphere { radius: 0.08 },
+								mass: 0.5,
+								linear_velocity: Vec3::new(bullet_speed, 0.0, 0.0),
+								gravity_scale: 0.0,
+								use_ccd: true,
+								..Default::default()
+							});
+							push_event_log(&mut event_log, format!("Fired CCD Bullet at {:.0} m/s", bullet_speed));
+							state_mutated = true;
+						}
+						PhysicsCommand::SetBulletSpeed(v) => {
+							bullet_speed = v.clamp(5.0, 250.0);
+							if current_scene == SceneKind::GlassBulletFracture {
+								let bullets: Vec<BodyHandle> = world
+									.iter_bodies()
+									.filter(|b| {
+										b.body_type() == BodyType::Dynamic
+											&& matches!(b.collider.shape, Shape::Sphere { .. })
+											&& b.pose.position.x < -0.1
+									})
+									.map(|b| b.handle)
+									.collect();
+								for h in bullets {
+									if let Ok(mut b) = world.body_mut(h) {
+										let _ = b.set_linear_velocity(Vec3::new(bullet_speed, 0.0, 0.0));
+									}
+								}
+							}
+						}
 						PhysicsCommand::SetSimSpeed(v) => {
 							sim_speed = v.clamp(0.1, 2.0);
 						}
@@ -408,7 +705,15 @@ pub fn spawn_physics_thread(
 						last_tick = now;
 						let dt = real_dt * sim_speed;
 						if dt > 0.0 {
-							step_physics_world(&mut world, &mut step_counter, &mut event_log, dt);
+							step_physics_world(
+								&mut world,
+								current_scene,
+								&mut sliced_meshes,
+								&mut step_counter,
+								&mut pre_step_accum,
+								&mut event_log,
+								dt,
+							);
 							state_mutated = true;
 						}
 					}

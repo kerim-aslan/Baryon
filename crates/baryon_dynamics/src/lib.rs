@@ -17,11 +17,13 @@ mod storage;
 mod world;
 
 pub use body::{BodyDesc, BodyRecord, BodyView, ColliderState};
-pub use events::{CollisionEvent, JointBreakEvent};
+pub use events::{CollisionEvent, ContactImpulseEvent, JointBreakEvent};
 pub use joint::{Joint, JointCommon, JointDesc, JointKind, JointKindDesc};
 #[cfg(feature = "serde")]
 pub use snapshot::WorldSnapshot;
 pub use world::{
-	BodyMut, ContactFilter, ContactFilterContext, ContactModify, ContactModifyContext, JointMut, PhysicsWorld,
-	SliceJointPolicy, SliceOptions, SliceResult, StepProfile,
+	BodyMut, BuoyancyFluid, BuoyancySample, ContactFilter, ContactFilterContext, ContactModify, ContactModifyContext,
+	ExplosionDesc, FieldRegion, ForceFalloff, FractureOptions, FracturePiece, FractureResult, GravityZoneDesc,
+	JointMut, PhysicsWorld, RadialForceFieldDesc, SliceJointPolicy, SliceOptions, SliceResult, StepProfile,
+	WindFieldDesc,
 };

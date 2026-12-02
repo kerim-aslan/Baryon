@@ -1008,4 +1008,306 @@ mod tests {
 			assert_eq!(fb.pixels.len(), 160 * 120 * 4);
 		}
 	}
+
+	#[test]
+	fn glass_bullet_fracture_renders_shattered_shards_headlessly() {
+		use baryon::{BodyType, FractureOptions, Shape, VoronoiPattern};
+
+		let mut world = PhysicsWorld::new();
+		load_scene(&mut world, SceneKind::GlassBulletFracture);
+		let mut sliced_meshes = SlicedMeshMap::new();
+		let mut shattered = false;
+
+		for step in 1..=30_u64 {
+			world.step(1.0 / 60.0);
+			if !shattered {
+				let mut target = None;
+				for ev in world.last_contact_impulse_events() {
+					if ev.total_normal_impulse < 10.0 {
+						continue;
+					}
+					for h in [ev.body_a, ev.body_b] {
+						if let Ok(v) = world.body(h)
+							&& v.body_type() == BodyType::Dynamic
+							&& matches!(v.collider.shape, Shape::Box { .. })
+							&& v.mass_props.mass >= 3.0
+						{
+							target = Some((h, ev.impact_point));
+							break;
+						}
+					}
+					if target.is_some() {
+						break;
+					}
+				}
+				if let Some((h, impact_point)) = target {
+					let res = world
+						.fracture_body(
+							h,
+							&VoronoiPattern::ImpactClustered {
+								impact_point,
+								cell_count: 24,
+								concentration: 4.0,
+								seed: step,
+							},
+							FractureOptions {
+								outward_impulse: 8.0,
+								..FractureOptions::default()
+							},
+						)
+						.unwrap()
+						.expect("glass pane should fracture");
+					for fp in res.pieces {
+						sliced_meshes.insert(fp.body, Arc::new((fp.piece.mesh_vertices, fp.piece.mesh_indices)));
+					}
+					shattered = true;
+				}
+			}
+		}
+
+		assert!(shattered, "bullet must hit and shatter glass pane");
+		assert!(sliced_meshes.len() >= 14, "expected >= 14 rendered shard meshes");
+
+		let mut fb = SoftFramebuffer::new(320, 180);
+		let cam = OrbitCamera {
+			target: Vec3::new(0.0, 1.2, 0.0),
+			distance: 6.5,
+			yaw: 0.65,
+			pitch: 0.25,
+			fov_y: 45.0_f32.to_radians(),
+		};
+		let frame = RenderFrameData::from_world(&world, &sliced_meshes, 30, false, Vec::new());
+		render_frame_to_fb(
+			&mut fb,
+			&cam,
+			&frame,
+			DebugRenderOptions::default(),
+			[15, 19, 28],
+			[24, 30, 44],
+		);
+		let png = encode_rgba_png(fb.width, fb.height, &fb.pixels);
+		assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+		// Verify rendered frame has distinct shard pixels (not uniform background).
+		let first_px = [fb.pixels[0], fb.pixels[1], fb.pixels[2]];
+		let non_bg = fb
+			.pixels
+			.as_chunks::<4>()
+			.0
+			.iter()
+			.filter(|px| px[0].abs_diff(first_px[0]) > 20 || px[1].abs_diff(first_px[1]) > 20)
+			.count();
+		assert!(non_bg > 500, "shattered glass shards should be visible in render");
+	}
+
+	#[test]
+	fn slicing_showcase_renders_sliced_convex_hulls_headlessly() {
+		use baryon::math::Plane;
+		use baryon::{BodyType, SliceOptions};
+
+		let mut world = PhysicsWorld::new();
+		load_scene(&mut world, SceneKind::SlicingShowcase);
+		let mut sliced_meshes = SlicedMeshMap::new();
+
+		let targets: Vec<_> = world
+			.iter_bodies()
+			.filter(|v| v.body_type() == BodyType::Dynamic && !v.collider.is_trigger)
+			.map(|v| (v.handle, v.pose.position))
+			.collect();
+		for (h, pos) in targets {
+			let plane = Plane::try_from_point_normal(pos, Vec3::new(0.8, 0.55, 0.25)).unwrap();
+			if let Ok(Some(res)) = world.slice_body(
+				h,
+				plane,
+				SliceOptions {
+					separation_impulse: 1.2,
+					..SliceOptions::default()
+				},
+			) {
+				sliced_meshes.insert(
+					res.positive_body,
+					Arc::new((res.positive_piece.mesh_vertices, res.positive_piece.mesh_indices)),
+				);
+				sliced_meshes.insert(
+					res.negative_body,
+					Arc::new((res.negative_piece.mesh_vertices, res.negative_piece.mesh_indices)),
+				);
+			}
+		}
+		assert!(sliced_meshes.len() >= 10, "expected >= 10 sliced convex hull meshes");
+
+		for _ in 0..30 {
+			world.step(1.0 / 60.0);
+		}
+
+		let mut fb = SoftFramebuffer::new(320, 180);
+		let cam = OrbitCamera {
+			target: Vec3::new(0.0, 1.0, 0.0),
+			distance: 8.0,
+			yaw: 0.65,
+			pitch: 0.35,
+			fov_y: 45.0_f32.to_radians(),
+		};
+		let frame = RenderFrameData::from_world(&world, &sliced_meshes, 30, false, Vec::new());
+		render_frame_to_fb(
+			&mut fb,
+			&cam,
+			&frame,
+			DebugRenderOptions::default(),
+			[15, 19, 28],
+			[24, 30, 44],
+		);
+		let png = encode_rgba_png(fb.width, fb.height, &fb.pixels);
+		assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+		let first_px = [fb.pixels[0], fb.pixels[1], fb.pixels[2]];
+		let non_bg = fb
+			.pixels
+			.as_chunks::<4>()
+			.0
+			.iter()
+			.filter(|px| px[0].abs_diff(first_px[0]) > 20 || px[1].abs_diff(first_px[1]) > 20)
+			.count();
+		assert!(non_bg > 500, "sliced pieces should be visible in render");
+	}
+
+	#[test]
+	fn buoyancy_pool_renders_floating_and_sunk_bodies_headlessly() {
+		use crate::sim::apply_scene_pre_step;
+		use std::collections::VecDeque;
+
+		let mut world = PhysicsWorld::new();
+		load_scene(&mut world, SceneKind::BuoyancyPool);
+		let mut log = VecDeque::new();
+
+		for step in 0..180_u64 {
+			apply_scene_pre_step(&mut world, SceneKind::BuoyancyPool, step, &mut log);
+			world.step(1.0 / 60.0);
+		}
+
+		let mut has_floating = false;
+		let mut has_sunk = false;
+		for v in world.iter_bodies() {
+			if v.body_type() != baryon::BodyType::Dynamic {
+				continue;
+			}
+			if v.pose.position.y > -0.5 {
+				has_floating = true;
+			}
+			if v.pose.position.y < -3.0 {
+				has_sunk = true;
+			}
+		}
+		assert!(has_floating && has_sunk, "pool must show both floating and sunk bodies");
+
+		let mut fb = SoftFramebuffer::new(320, 180);
+		let cam = OrbitCamera {
+			target: Vec3::new(0.0, -1.0, 0.0),
+			distance: 14.0,
+			yaw: 0.7,
+			pitch: 0.35,
+			fov_y: 45.0_f32.to_radians(),
+		};
+		let frame = RenderFrameData::from_world(&world, &SlicedMeshMap::new(), 180, false, Vec::new());
+		render_frame_to_fb(
+			&mut fb,
+			&cam,
+			&frame,
+			DebugRenderOptions::default(),
+			[15, 19, 28],
+			[24, 30, 44],
+		);
+		let png = encode_rgba_png(fb.width, fb.height, &fb.pixels);
+		assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+		let first_px = [fb.pixels[0], fb.pixels[1], fb.pixels[2]];
+		let non_bg = fb
+			.pixels
+			.as_chunks::<4>()
+			.0
+			.iter()
+			.filter(|px| px[0].abs_diff(first_px[0]) > 20 || px[1].abs_diff(first_px[1]) > 20)
+			.count();
+		assert!(non_bg > 800, "buoyancy pool should be visible in render");
+	}
+
+	#[test]
+	fn buoyancy_river_current_renders_drifting_shards_headlessly() {
+		use crate::sim::apply_scene_pre_step;
+		use std::collections::VecDeque;
+
+		let mut world = PhysicsWorld::new();
+		load_scene(&mut world, SceneKind::BuoyancyRiverCurrent);
+		let mut log = VecDeque::new();
+
+		for step in 0..120_u64 {
+			apply_scene_pre_step(&mut world, SceneKind::BuoyancyRiverCurrent, step, &mut log);
+			world.step(1.0 / 60.0);
+		}
+
+		let drifted = world
+			.iter_bodies()
+			.any(|v| v.body_type() == baryon::BodyType::Dynamic && v.pose.position.x > -4.0);
+		assert!(drifted, "river current should carry floating bodies downstream");
+
+		let mut fb = SoftFramebuffer::new(320, 180);
+		let cam = OrbitCamera {
+			target: Vec3::new(0.0, -0.5, 0.0),
+			distance: 16.0,
+			yaw: 0.75,
+			pitch: 0.4,
+			fov_y: 45.0_f32.to_radians(),
+		};
+		let frame = RenderFrameData::from_world(&world, &SlicedMeshMap::new(), 120, false, Vec::new());
+		render_frame_to_fb(
+			&mut fb,
+			&cam,
+			&frame,
+			DebugRenderOptions::default(),
+			[15, 19, 28],
+			[24, 30, 44],
+		);
+		let png = encode_rgba_png(fb.width, fb.height, &fb.pixels);
+		assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+	}
+
+	#[test]
+	fn force_fields_showcase_renders_zero_g_wind_and_explosion_headlessly() {
+		use crate::sim::apply_scene_pre_step;
+		use std::collections::VecDeque;
+
+		let mut world = PhysicsWorld::new();
+		load_scene(&mut world, SceneKind::ForceFieldsShowcase);
+		let mut log = VecDeque::new();
+
+		for step in 0..90_u64 {
+			apply_scene_pre_step(&mut world, SceneKind::ForceFieldsShowcase, step, &mut log);
+			world.step(1.0 / 60.0);
+		}
+
+		assert!(
+			log.iter().any(|line| line.contains("EXPLOSION")),
+			"explosion should fire at step 60 and log event"
+		);
+
+		let mut fb = SoftFramebuffer::new(320, 180);
+		let cam = OrbitCamera {
+			target: Vec3::new(0.0, 2.0, 0.0),
+			distance: 18.0,
+			yaw: 0.5,
+			pitch: 0.3,
+			fov_y: 45.0_f32.to_radians(),
+		};
+		let frame = RenderFrameData::from_world(&world, &SlicedMeshMap::new(), 90, false, Vec::new());
+		render_frame_to_fb(
+			&mut fb,
+			&cam,
+			&frame,
+			DebugRenderOptions::default(),
+			[15, 19, 28],
+			[24, 30, 44],
+		);
+		let png = encode_rgba_png(fb.width, fb.height, &fb.pixels);
+		assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+	}
 }

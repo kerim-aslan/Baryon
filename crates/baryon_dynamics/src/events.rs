@@ -3,6 +3,7 @@
 
 use baryon_collision::ContactManifold;
 use baryon_core::{BodyHandle, JointHandle};
+use baryon_math::Vec3;
 
 /// Collision and sensor trigger lifecycle events emitted during a simulation step.
 #[derive(Debug, Clone, PartialEq)]
@@ -52,4 +53,22 @@ pub struct JointBreakEvent {
 	pub body_b: BodyHandle,
 	/// Measured linear reaction impulse magnitude at the moment of breakage.
 	pub break_impulse: f32,
+}
+
+/// Post-solver normal contact impulse summary emitted for active contact manifolds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ContactImpulseEvent {
+	/// First body in the contacting pair.
+	pub body_a: BodyHandle,
+	/// Second body in the contacting pair.
+	pub body_b: BodyHandle,
+	/// Sum of solved normal impulses across all active contact points in the manifold (N·s).
+	pub total_normal_impulse: f32,
+	/// Maximum solved normal impulse among the individual contact points in the manifold (N·s).
+	pub max_point_impulse: f32,
+	/// World-space position of the contact point with the largest normal impulse.
+	pub impact_point: Vec3,
+	/// Unit contact normal pointing from `body_b` toward `body_a` (`B -> A`).
+	pub normal: Vec3,
 }

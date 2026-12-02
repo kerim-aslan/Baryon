@@ -76,6 +76,7 @@ struct UiNodes {
 	btn_play_pause: Option<ObjectID>,
 	scene_desc: Option<ObjectID>,
 	speed_label: Option<ObjectID>,
+	bullet_speed_label: Option<ObjectID>,
 	sw_sleeping: Option<ObjectID>,
 	sw_speculative: Option<ObjectID>,
 	sw_gyro: Option<ObjectID>,
@@ -293,6 +294,7 @@ fn main() {
 		btn_play_pause: None,
 		scene_desc: None,
 		speed_label: None,
+		bullet_speed_label: None,
 		sw_sleeping: None,
 		sw_speculative: None,
 		sw_gyro: None,
@@ -343,6 +345,14 @@ fn main() {
 		events.register("SliceBodies", move || tx.send(PhysicsCommand::SliceBodies));
 	}
 	{
+		let tx = cmd_tx.clone();
+		events.register("FractureBodies", move || tx.send(PhysicsCommand::FractureBodies));
+	}
+	{
+		let tx = cmd_tx.clone();
+		events.register("FireBullet", move || tx.send(PhysicsCommand::FireBullet));
+	}
+	{
 		let vp_cam = Arc::clone(&viewport_shared);
 		let sig = Arc::clone(&render_signal);
 		events.register("ResetCamera", move || {
@@ -362,7 +372,7 @@ fn main() {
 	}
 	{
 		let tx = cmd_tx.clone();
-		let tq = tasks;
+		let tq = tasks.clone();
 		let nc = Rc::clone(&nodes_cell);
 		events.register("SetSimSpeed", move |val: f32| {
 			let clamped = val.clamp(0.1, 2.0);
@@ -373,6 +383,23 @@ fn main() {
 					&& let Some(txt) = tree.get_widget_mut::<Text>(id)
 				{
 					txt.text = format!("Speed: {:.2}x", clamped);
+				}
+			});
+		});
+	}
+	{
+		let tx = cmd_tx.clone();
+		let tq = tasks;
+		let nc = Rc::clone(&nodes_cell);
+		events.register("SetBulletSpeed", move |val: f32| {
+			let clamped = val.clamp(5.0, 250.0);
+			tx.send(PhysicsCommand::SetBulletSpeed(clamped));
+			let lbl_id = nc.get().bullet_speed_label;
+			tq.push_tree(move |tree| {
+				if let Some(id) = lbl_id
+					&& let Some(txt) = tree.get_widget_mut::<Text>(id)
+				{
+					txt.text = format!("Bullet: {:.0} m/s", clamped);
 				}
 			});
 		});
@@ -540,6 +567,7 @@ fn main() {
 		btn_play_pause: scene.named_nodes.get("btn_play_pause").copied(),
 		scene_desc: scene.named_nodes.get("scene_desc").copied(),
 		speed_label: scene.named_nodes.get("speed_label").copied(),
+		bullet_speed_label: scene.named_nodes.get("bullet_speed_label").copied(),
 		sw_sleeping: scene.named_nodes.get("sw_sleeping").copied(),
 		sw_speculative: scene.named_nodes.get("sw_speculative").copied(),
 		sw_gyro: scene.named_nodes.get("sw_gyro").copied(),

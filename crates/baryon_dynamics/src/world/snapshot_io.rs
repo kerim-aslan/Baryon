@@ -46,6 +46,7 @@ impl PhysicsWorld {
 		self.has_dirty_aabbs = true;
 		self.last_collision_events.clear();
 		self.last_joint_break_events.clear();
+		self.last_contact_impulse_events.clear();
 		self.last_step_profile = StepProfile::default();
 	}
 }

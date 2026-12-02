@@ -84,6 +84,18 @@ root qstd::vbox {
     }
 
     node qstd::button {
+      text: "Fracture!"
+      variant: "filled"
+      on_click: "FractureBodies"
+    }
+
+    node qstd::button {
+      text: "Fire Bullet"
+      variant: "elevated"
+      on_click: "FireBullet"
+    }
+
+    node qstd::button {
       text: "Reset Cam"
       variant: "outlined"
       on_click: "ResetCamera"
@@ -144,7 +156,12 @@ root qstd::vbox {
           "Newton's Cradle (Elastic Transfer)",
           "Wrecking Ball vs Pyramid",
           "Spiral Domino Cascade (60x)",
-          "Dynamic Slicing Showcase"
+          "Dynamic Slicing Showcase",
+          "Voronoi Impact Fracture",
+          "Bullet vs Glass Pane",
+          "Buoyancy Pool & Righting Torque",
+          "Buoyant River Current & Shards",
+          "Force Fields (Zero-G, Wind, Blast)"
         ]
         selected: 0
         on_changed: "SelectScene"
@@ -175,6 +192,20 @@ root qstd::vbox {
           max: 2.0
           anchor: "fill"
           on_changed: "SetSimSpeed"
+        }
+
+        node qstd::text "bullet_speed_label" {
+          style: "subtle_text"
+          text: "Bullet: 90 m/s"
+          color: "monet(OnSurface)"
+        }
+
+        node qstd::slider "bullet_speed" {
+          value: 90.0
+          min: 5.0
+          max: 250.0
+          anchor: "fill"
+          on_changed: "SetBulletSpeed"
         }
 
         node qstd::switch "sw_sleeping" {

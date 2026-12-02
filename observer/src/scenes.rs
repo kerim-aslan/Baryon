@@ -29,10 +29,15 @@ pub enum SceneKind {
 	WreckingBallPyramid,
 	SpiralDominoCascade,
 	SlicingShowcase,
+	VoronoiFracture,
+	GlassBulletFracture,
+	BuoyancyPool,
+	BuoyancyRiverCurrent,
+	ForceFieldsShowcase,
 }
 
 impl SceneKind {
-	pub const ALL: [Self; 20] = [
+	pub const ALL: [Self; 25] = [
 		Self::BoxStacking,
 		Self::TunnelingCcd,
 		Self::Ccd850Mps,
@@ -53,6 +58,11 @@ impl SceneKind {
 		Self::WreckingBallPyramid,
 		Self::SpiralDominoCascade,
 		Self::SlicingShowcase,
+		Self::VoronoiFracture,
+		Self::GlassBulletFracture,
+		Self::BuoyancyPool,
+		Self::BuoyancyRiverCurrent,
+		Self::ForceFieldsShowcase,
 	];
 
 	#[must_use]
@@ -78,6 +88,11 @@ impl SceneKind {
 			Self::WreckingBallPyramid => "Wrecking Ball vs Pyramid",
 			Self::SpiralDominoCascade => "Spiral Domino Cascade (60x)",
 			Self::SlicingShowcase => "Dynamic Slicing Showcase",
+			Self::VoronoiFracture => "Voronoi Impact Fracture",
+			Self::GlassBulletFracture => "Bullet vs Glass Pane",
+			Self::BuoyancyPool => "Buoyancy Pool & Righting Torque",
+			Self::BuoyancyRiverCurrent => "Buoyant River Current & Shards",
+			Self::ForceFieldsShowcase => "Force Fields (Zero-G, Wind, Blast)",
 		}
 	}
 
@@ -129,6 +144,21 @@ impl SceneKind {
 			}
 			Self::SlicingShowcase => {
 				"Click 'Slice!' repeatedly to cut boxes, cylinders, spheres, and resulting shards along rotating 3D planes."
+			}
+			Self::VoronoiFracture => {
+				"Heavy wrecking sphere shatters a breakable wall on impact, or click 'Fracture!' to Voronoi-shatter bodies."
+			}
+			Self::GlassBulletFracture => {
+				"High-speed CCD bullet hits a thin 6 cm glass pane and shatters it around the impact point."
+			}
+			Self::BuoyancyPool => {
+				"Exact polyhedral buoyancy: tilted plank levels via righting torque, wood floats at 50%, stone sinks."
+			}
+			Self::BuoyancyRiverCurrent => {
+				"Flowing river current carrying floating boxes, spheres, and convex hull shards around a pillar."
+			}
+			Self::ForceFieldsShowcase => {
+				"Zero-G zone (left), turbulent wind tunnel (center), radial attractor & periodic occluded blast (right)."
 			}
 		}
 	}
@@ -947,6 +977,303 @@ pub fn load_scene(world: &mut PhysicsWorld, kind: SceneKind) {
 				shape: Shape::Sphere { radius: 0.75 },
 				mass: 3.0,
 				friction: 0.45,
+				..Default::default()
+			});
+		}
+		SceneKind::VoronoiFracture => {
+			add_ground(world, 20.0);
+			// Central breakable wall.
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(0.0, 1.2, 0.0)),
+				shape: Shape::Box {
+					half_extents: Vec3::new(0.4, 1.2, 1.4),
+				},
+				mass: 12.0,
+				friction: 0.6,
+				..Default::default()
+			});
+			// Flanking pillars.
+			for z in [-2.2_f32, 2.2] {
+				let _ = world.create_body(BodyDesc {
+					pose: Pose::from_position(Vec3::new(0.0, 1.0, z)),
+					shape: Shape::Box {
+						half_extents: Vec3::new(0.45, 1.0, 0.45),
+					},
+					mass: 6.0,
+					friction: 0.6,
+					..Default::default()
+				});
+			}
+			// Heavy wrecking sphere launched at the wall.
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(-5.5, 1.4, 0.0)),
+				shape: Shape::Sphere { radius: 0.55 },
+				mass: 25.0,
+				linear_velocity: Vec3::new(22.0, 0.0, 0.0),
+				gravity_scale: 0.0,
+				use_ccd: true,
+				..Default::default()
+			});
+		}
+		SceneKind::GlassBulletFracture => {
+			add_ground(world, 20.0);
+			// Thin upright glass pane (6 cm thick).
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(0.0, 1.25, 0.0)),
+				shape: Shape::Box {
+					half_extents: Vec3::new(0.03, 1.25, 1.6),
+				},
+				mass: 15.0,
+				friction: 0.4,
+				restitution: 0.1,
+				..Default::default()
+			});
+			// High-speed CCD bullet aimed at the glass pane.
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(-6.0, 1.45, 0.25)),
+				shape: Shape::Sphere { radius: 0.08 },
+				mass: 0.5,
+				linear_velocity: Vec3::new(90.0, 0.0, 0.0),
+				gravity_scale: 0.0,
+				use_ccd: true,
+				..Default::default()
+			});
+		}
+		SceneKind::BuoyancyPool => {
+			// Basin floor at y = -4.5 so heavy bodies can sink and settle visibly.
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(0.0, -4.5, 0.0)),
+				shape: Shape::Box {
+					half_extents: Vec3::new(14.0, 0.5, 14.0),
+				},
+				body_type: BodyType::Static,
+				friction: 0.6,
+				..Default::default()
+			});
+			// Translucent trigger volume visualizing the water pool (y in [-4.0, 0.0]).
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(0.0, -2.0, 0.0)),
+				shape: Shape::Box {
+					half_extents: Vec3::new(10.0, 2.0, 10.0),
+				},
+				body_type: BodyType::Static,
+				is_trigger: true,
+				..Default::default()
+			});
+			// Tilted long wood plank (volume = 2.0 m^3, mass = 1000 kg -> 50% submerged, levels out).
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::new(Vec3::new(0.0, 0.4, 0.0), Quat::from_rotation_z(FRAC_PI_4 * 0.75)),
+				shape: Shape::Box {
+					half_extents: Vec3::new(2.0, 0.25, 0.5),
+				},
+				mass: 1000.0,
+				..Default::default()
+			});
+			// Light wood cube (volume = 1.0 m^3, mass = 350 kg -> floats high).
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(-3.5, 1.5, -1.5)),
+				shape: Shape::Box {
+					half_extents: Vec3::splat(0.5),
+				},
+				mass: 350.0,
+				..Default::default()
+			});
+			// Floating sphere (r = 0.6, V ≈ 0.905 m^3, mass = 450 kg).
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(3.5, 1.8, -1.2)),
+				shape: Shape::Sphere { radius: 0.6 },
+				mass: 450.0,
+				..Default::default()
+			});
+			// Heavy stone cube (volume = 1.0 m^3, mass = 2500 kg -> sinks to basin floor).
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(-2.8, 1.2, 2.5)),
+				shape: Shape::Box {
+					half_extents: Vec3::splat(0.5),
+				},
+				mass: 2500.0,
+				..Default::default()
+			});
+			// Compound buoy (two floats connected by a bar).
+			let buoy = Shape::compound(vec![
+				CompoundChild::new(
+					Shape::Sphere { radius: 0.45 },
+					Pose::from_position(Vec3::new(-0.9, 0.0, 0.0)),
+				),
+				CompoundChild::new(
+					Shape::Sphere { radius: 0.45 },
+					Pose::from_position(Vec3::new(0.9, 0.0, 0.0)),
+				),
+				CompoundChild::new(
+					Shape::Box {
+						half_extents: Vec3::new(0.9, 0.12, 0.12),
+					},
+					Pose::IDENTITY,
+				),
+			]);
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::new(Vec3::new(3.0, 1.0, 2.5), Quat::from_rotation_x(0.35)),
+				shape: buoy,
+				mass: 420.0,
+				..Default::default()
+			});
+		}
+		SceneKind::BuoyancyRiverCurrent => {
+			// Riverbed.
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(0.0, -3.5, 0.0)),
+				shape: Shape::Box {
+					half_extents: Vec3::new(18.0, 0.5, 8.0),
+				},
+				body_type: BodyType::Static,
+				friction: 0.5,
+				..Default::default()
+			});
+			// Water trigger volume (y in [-3.0, 0.0]).
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(0.0, -1.5, 0.0)),
+				shape: Shape::Box {
+					half_extents: Vec3::new(14.0, 1.5, 6.0),
+				},
+				body_type: BodyType::Static,
+				is_trigger: true,
+				..Default::default()
+			});
+			// Static bridge pillar in the middle of the river.
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(1.5, -1.0, 0.0)),
+				shape: Shape::Cylinder {
+					radius: 0.85,
+					half_height: 2.2,
+				},
+				body_type: BodyType::Static,
+				..Default::default()
+			});
+			// Floating logs, crates, and a convex-hull shard upstream (negative X).
+			for (i, z) in [-2.0_f32, -0.3, 1.8].iter().enumerate() {
+				let _ = world.create_body(BodyDesc {
+					pose: Pose::new(
+						Vec3::new((i as f32).mul_add(1.4, -9.0), 0.5, *z),
+						Quat::from_rotation_y(0.3 * i as f32),
+					),
+					shape: Shape::Box {
+						half_extents: Vec3::new(0.6, 0.35, 0.45),
+					},
+					mass: 320.0,
+					..Default::default()
+				});
+			}
+			let shard_hull = Shape::convex_hull(vec![
+				Vec3::new(-0.6, -0.4, -0.5),
+				Vec3::new(0.7, -0.4, -0.3),
+				Vec3::new(0.4, -0.4, 0.6),
+				Vec3::new(-0.5, -0.4, 0.5),
+				Vec3::new(0.0, 0.7, 0.0),
+			]);
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(-7.5, 0.6, 0.4)),
+				shape: shard_hull,
+				mass: 220.0,
+				..Default::default()
+			});
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(-10.5, 0.8, 0.1)),
+				shape: Shape::Sphere { radius: 0.55 },
+				mass: 300.0,
+				..Default::default()
+			});
+		}
+		SceneKind::ForceFieldsShowcase => {
+			add_ground(world, 24.0);
+			// Zone 1 (Left, x = -12): Zero-G trigger marker + floating boxes.
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(-12.0, 2.5, 0.0)),
+				shape: Shape::Box {
+					half_extents: Vec3::new(2.5, 2.5, 2.5),
+				},
+				body_type: BodyType::Static,
+				is_trigger: true,
+				..Default::default()
+			});
+			for i in 0..3 {
+				let _ = world.create_body(BodyDesc {
+					pose: Pose::new(
+						Vec3::new((i as f32).mul_add(0.8, -12.8), (i as f32).mul_add(0.9, 1.4), 0.0),
+						Quat::from_rotation_z(0.2 * i as f32),
+					),
+					shape: Shape::Box {
+						half_extents: Vec3::splat(0.35),
+					},
+					mass: 1.5,
+					angular_velocity: Vec3::new(0.3, 0.5, 0.2),
+					..Default::default()
+				});
+			}
+
+			// Zone 2 (Center, x = 0): Wind tunnel trigger marker + catcher wall + light boxes.
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(0.0, 2.0, 0.0)),
+				shape: Shape::Box {
+					half_extents: Vec3::new(2.5, 2.0, 2.5),
+				},
+				body_type: BodyType::Static,
+				is_trigger: true,
+				..Default::default()
+			});
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(0.0, 1.5, 2.8)),
+				shape: Shape::Box {
+					half_extents: Vec3::new(2.5, 1.5, 0.2),
+				},
+				body_type: BodyType::Static,
+				..Default::default()
+			});
+			for i in 0..4 {
+				let _ = world.create_body(BodyDesc {
+					pose: Pose::from_position(Vec3::new((i as f32 - 1.5) * 0.7, (i as f32).mul_add(0.6, 0.5), -1.5)),
+					shape: Shape::Box {
+						half_extents: Vec3::splat(0.28),
+					},
+					mass: 0.6,
+					..Default::default()
+				});
+			}
+
+			// Zone 3 (Right, x = +12): Static cover wall + target boxes + orbiting sphere for radial attractor & blast.
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(10.5, 1.0, 0.0)),
+				shape: Shape::Box {
+					half_extents: Vec3::new(0.25, 1.0, 1.6),
+				},
+				body_type: BodyType::Static,
+				..Default::default()
+			});
+			// Shielded box behind wall (x = 9.2) and exposed boxes in front (x = 13.2).
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(9.2, 0.45, 0.0)),
+				shape: Shape::Box {
+					half_extents: Vec3::splat(0.4),
+				},
+				mass: 2.0,
+				..Default::default()
+			});
+			for i in 0..3 {
+				let _ = world.create_body(BodyDesc {
+					pose: Pose::from_position(Vec3::new(13.2, (i as f32).mul_add(0.85, 0.45), 0.0)),
+					shape: Shape::Box {
+						half_extents: Vec3::splat(0.4),
+					},
+					mass: 2.0,
+					..Default::default()
+				});
+			}
+			// Orbiting sphere near radial attractor center (12.0, 3.5, 0.0).
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(12.0, 3.5, 2.2)),
+				shape: Shape::Sphere { radius: 0.35 },
+				mass: 1.0,
+				linear_velocity: Vec3::new(3.5, 0.0, 0.0),
+				gravity_scale: 0.0,
 				..Default::default()
 			});
 		}
