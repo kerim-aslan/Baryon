@@ -24,6 +24,7 @@ fn main() -> ExitCode {
 		"clippy-new" => run_clippy_new(),
 		"license" => run_license(),
 		"test" => run_test(),
+		"fmt" => run_fmt(),
 		"doc" => run_doc(),
 		"observer" => run_observer(),
 		"ci" => run_ci(),
@@ -108,6 +109,10 @@ fn discover_crates(root: &Path) -> io::Result<Vec<String>> {
 	}
 	names.sort();
 	Ok(names)
+}
+
+fn run_fmt() -> Result<(), ()> {
+	cargo_cmd(&["fmt", "--all", "--", "--check"], &[], None)
 }
 
 fn run_clippy() -> Result<(), ()> {
@@ -273,6 +278,7 @@ fn run_license() -> Result<(), ()> {
 
 fn run_ci() -> Result<(), ()> {
 	run_license()?;
+	run_fmt()?;
 	run_clippy()?;
 	run_test()?;
 	run_doc()?;

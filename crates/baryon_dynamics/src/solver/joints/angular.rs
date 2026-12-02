@@ -15,7 +15,10 @@ pub(super) fn warm_start_angular(kind: &mut JointKind, anchor_a: Vec3, anchor_b:
 	match kind {
 		JointKind::Revolute {
 			hinge_axis_local_a,
+			initial_rel_orientation,
 			enable_limit,
+			lower_angle_limit,
+			upper_angle_limit,
 			enable_motor,
 			acc_impulse_point,
 			acc_impulse_hinge,
@@ -31,7 +34,21 @@ pub(super) fn warm_start_angular(kind: &mut JointKind, anchor_a: Vec3, anchor_b:
 				0.0
 			};
 			*acc_limit_impulse = if *enable_limit {
-				*acc_limit_impulse * WARM_START_JOINT_FACTOR
+				let a_a = try_normalize_vec3(*hinge_axis_local_a).unwrap_or(Vec3::X);
+				let (u_la, v_la) = ortho_basis(a_a);
+				let u_lb = initial_rel_orientation.conjugate() * u_la;
+				let u_wa = ctx.pose_a.orientation * u_la;
+				let v_wa = ctx.pose_a.orientation * v_la;
+				let u_wb = ctx.pose_b.orientation * u_lb;
+				let angle = u_wb.dot(v_wa).atan2(u_wb.dot(u_wa));
+				if (*upper_angle_limit - *lower_angle_limit).abs() <= 1e-6
+					|| angle <= *lower_angle_limit
+					|| angle >= *upper_angle_limit
+				{
+					*acc_limit_impulse * WARM_START_JOINT_FACTOR
+				} else {
+					0.0
+				}
 			} else {
 				0.0
 			};
@@ -61,6 +78,8 @@ pub(super) fn warm_start_angular(kind: &mut JointKind, anchor_a: Vec3, anchor_b:
 		JointKind::Prismatic {
 			local_axis_a,
 			enable_limits,
+			lower_limit,
+			upper_limit,
 			enable_motor,
 			acc_impulse_linear,
 			acc_impulse_angular,
@@ -68,6 +87,7 @@ pub(super) fn warm_start_angular(kind: &mut JointKind, anchor_a: Vec3, anchor_b:
 			limit_impulse,
 			..
 		} => {
+			let u = try_normalize_vec3(ctx.pose_a.orientation * *local_axis_a).unwrap_or(Vec3::X);
 			*acc_impulse_linear *= WARM_START_JOINT_FACTOR;
 			*acc_impulse_angular *= WARM_START_JOINT_FACTOR;
 			*motor_impulse = if *enable_motor {
@@ -75,14 +95,17 @@ pub(super) fn warm_start_angular(kind: &mut JointKind, anchor_a: Vec3, anchor_b:
 			} else {
 				0.0
 			};
-			*limit_impulse = if *enable_limits {
+			let p_a = ctx.pose_a.position + r_a;
+			let p_b = ctx.pose_b.position + r_b;
+			let s = (p_b - p_a).dot(u);
+			*limit_impulse = if *enable_limits
+				&& ((*upper_limit - *lower_limit).abs() <= 1e-6 || s <= *lower_limit || s >= *upper_limit)
+			{
 				*limit_impulse * WARM_START_JOINT_FACTOR
 			} else {
 				0.0
 			};
-			let u = try_normalize_vec3(ctx.pose_a.orientation * *local_axis_a).unwrap_or(Vec3::X);
 			*acc_impulse_linear -= u * acc_impulse_linear.dot(u);
-			let p_b = ctx.pose_b.position + r_b;
 			let r_a_eff = p_b - ctx.pose_a.position;
 			let lin_b = *acc_impulse_linear + u * (*motor_impulse + *limit_impulse);
 			let ang_b = *acc_impulse_angular;
@@ -108,28 +131,56 @@ pub(super) fn warm_start_angular(kind: &mut JointKind, anchor_a: Vec3, anchor_b:
 		JointKind::ConeTwist {
 			twist_axis_local_a,
 			twist_axis_local_b,
+			initial_rel_orientation,
 			enable_swing_limit,
+			swing_limit_angle,
 			enable_twist_limit,
+			lower_twist_limit,
+			upper_twist_limit,
 			acc_impulse_linear,
 			acc_swing_impulse,
 			acc_twist_impulse,
-			..
 		} => {
+			let u_a = try_normalize_vec3(ctx.pose_a.orientation * *twist_axis_local_a).unwrap_or(Vec3::X);
+			let u_b = try_normalize_vec3(ctx.pose_b.orientation * *twist_axis_local_b).unwrap_or(Vec3::X);
 			*acc_impulse_linear *= WARM_START_JOINT_FACTOR;
-			*acc_swing_impulse = if *enable_swing_limit {
+			let swing_angle = u_a.dot(u_b).clamp(-1.0, 1.0).acos();
+			*acc_swing_impulse = if *enable_swing_limit && swing_angle > *swing_limit_angle {
 				*acc_swing_impulse * WARM_START_JOINT_FACTOR
 			} else {
 				0.0
 			};
-			*acc_twist_impulse = if *enable_twist_limit {
-				*acc_twist_impulse * WARM_START_JOINT_FACTOR
+			let u_avg = try_normalize_vec3(u_a + u_b);
+			*acc_twist_impulse = if *enable_twist_limit && let Some(u_avg_dir) = u_avg {
+				let a_a = try_normalize_vec3(*twist_axis_local_a).unwrap_or(Vec3::X);
+				let (p_a1, _) = ortho_basis(a_a);
+				let p_b1 = initial_rel_orientation.conjugate() * p_a1;
+				let pw_a = ctx.pose_a.orientation * p_a1;
+				let pw_b = ctx.pose_b.orientation * p_b1;
+				if let (Some(pa_proj), Some(pb_proj)) = (
+					try_normalize_vec3(pw_a - u_avg_dir * pw_a.dot(u_avg_dir)),
+					try_normalize_vec3(pw_b - u_avg_dir * pw_b.dot(u_avg_dir)),
+				) {
+					let twist_angle = pa_proj
+						.cross(pb_proj)
+						.dot(u_avg_dir)
+						.atan2(pa_proj.dot(pb_proj).clamp(-1.0, 1.0));
+					if (*upper_twist_limit - *lower_twist_limit).abs() <= 1e-6
+						|| twist_angle <= *lower_twist_limit
+						|| twist_angle >= *upper_twist_limit
+					{
+						*acc_twist_impulse * WARM_START_JOINT_FACTOR
+					} else {
+						0.0
+					}
+				} else {
+					0.0
+				}
 			} else {
 				0.0
 			};
 			let lin = *acc_impulse_linear;
 			let mut ang_b = Vec3::ZERO;
-			let u_a = try_normalize_vec3(ctx.pose_a.orientation * *twist_axis_local_a).unwrap_or(Vec3::X);
-			let u_b = try_normalize_vec3(ctx.pose_b.orientation * *twist_axis_local_b).unwrap_or(Vec3::X);
 			if *enable_swing_limit
 				&& acc_swing_impulse.abs() > 1e-6
 				&& let Some(swing_axis) = try_normalize_vec3(u_a.cross(u_b))
@@ -138,9 +189,9 @@ pub(super) fn warm_start_angular(kind: &mut JointKind, anchor_a: Vec3, anchor_b:
 			}
 			if *enable_twist_limit
 				&& acc_twist_impulse.abs() > 1e-6
-				&& let Some(u_avg) = try_normalize_vec3(u_a + u_b)
+				&& let Some(u_avg_dir) = u_avg
 			{
-				ang_b += u_avg * *acc_twist_impulse;
+				ang_b += u_avg_dir * *acc_twist_impulse;
 			}
 			apply_vel_raw(
 				ctx.va,
@@ -248,7 +299,7 @@ pub(super) fn solve_velocity_angular(
 			);
 
 			let inv_ang_axis = (i_sum * axis_world).dot(axis_world);
-			if *enable_motor && *max_motor_torque > 0.0 && inv_ang_axis > 1e-7 {
+			if *enable_motor && *max_motor_torque > 0.0 && inv_ang_axis > 1e-12 {
 				let cur_rel = (*ctx.wb - *ctx.wa).dot(axis_world);
 				let j_motor = (*motor_speed - cur_rel) / inv_ang_axis;
 				let max_imp = *max_motor_torque * dt;
@@ -258,7 +309,7 @@ pub(super) fn solve_velocity_angular(
 				apply_vel_raw(ctx.va, ctx.wa, ctx.inv_mass_a, ctx.inv_i_a, ctx.dyn_a, Vec3::ZERO, -imp);
 				apply_vel_raw(ctx.vb, ctx.wb, ctx.inv_mass_b, ctx.inv_i_b, ctx.dyn_b, Vec3::ZERO, imp);
 			}
-			if *enable_limit && inv_ang_axis > 1e-7 {
+			if *enable_limit && inv_ang_axis > 1e-12 {
 				let a_a = try_normalize_vec3(*hinge_axis_local_a).unwrap_or(Vec3::X);
 				let (u_la, v_la) = ortho_basis(a_a);
 				let u_lb = initial_rel_orientation.conjugate() * u_la;
@@ -267,17 +318,17 @@ pub(super) fn solve_velocity_angular(
 				let u_wb = ctx.pose_b.orientation * u_lb;
 				let angle = u_wb.dot(v_wa).atan2(u_wb.dot(u_wa));
 				let cur_rel = (*ctx.wb - *ctx.wa).dot(axis_world);
-				if angle <= *lower_angle_limit {
+				let is_locked = (*upper_angle_limit - *lower_angle_limit).abs() <= 1e-6;
+				if is_locked || angle <= *lower_angle_limit || angle >= *upper_angle_limit {
 					let j_lim = -cur_rel / inv_ang_axis;
 					let old_imp = *acc_limit_impulse;
-					*acc_limit_impulse = (old_imp + j_lim).max(0.0);
-					let imp = axis_world * (*acc_limit_impulse - old_imp);
-					apply_vel_raw(ctx.va, ctx.wa, ctx.inv_mass_a, ctx.inv_i_a, ctx.dyn_a, Vec3::ZERO, -imp);
-					apply_vel_raw(ctx.vb, ctx.wb, ctx.inv_mass_b, ctx.inv_i_b, ctx.dyn_b, Vec3::ZERO, imp);
-				} else if angle >= *upper_angle_limit {
-					let j_lim = -cur_rel / inv_ang_axis;
-					let old_imp = *acc_limit_impulse;
-					*acc_limit_impulse = (old_imp + j_lim).min(0.0);
+					*acc_limit_impulse = if is_locked {
+						old_imp + j_lim
+					} else if angle <= *lower_angle_limit {
+						(old_imp + j_lim).max(0.0)
+					} else {
+						(old_imp + j_lim).min(0.0)
+					};
 					let imp = axis_world * (*acc_limit_impulse - old_imp);
 					apply_vel_raw(ctx.va, ctx.wa, ctx.inv_mass_a, ctx.inv_i_a, ctx.dyn_a, Vec3::ZERO, -imp);
 					apply_vel_raw(ctx.vb, ctx.wb, ctx.inv_mass_b, ctx.inv_i_b, ctx.dyn_b, Vec3::ZERO, imp);
@@ -375,7 +426,7 @@ pub(super) fn solve_velocity_angular(
 				+ dir_inv_mass(ctx.inv_mass_b, u)
 				+ (ctx.inv_i_a * r_au).dot(r_au)
 				+ (ctx.inv_i_b * r_bu).dot(r_bu);
-			if *enable_motor && *max_motor_force > 0.0 && inv_mass_u > 1e-7 {
+			if *enable_motor && *max_motor_force > 0.0 && inv_mass_u > 1e-12 {
 				let va_p = *ctx.va + ctx.wa.cross(r_a_eff);
 				let vb_p = *ctx.vb + ctx.wb.cross(r_b);
 				let j = (*motor_speed - (vb_p - va_p).dot(u)) / inv_mass_u;
@@ -402,37 +453,21 @@ pub(super) fn solve_velocity_angular(
 					-r_a_eff.cross(imp),
 				);
 			}
-			if *enable_limits && inv_mass_u > 1e-7 {
+			if *enable_limits && inv_mass_u > 1e-12 {
 				let va_p = *ctx.va + ctx.wa.cross(r_a_eff);
 				let vb_p = *ctx.vb + ctx.wb.cross(r_b);
 				let rel_u = (vb_p - va_p).dot(u);
-				if s <= *lower_limit {
+				let is_locked = (*upper_limit - *lower_limit).abs() <= 1e-6;
+				if is_locked || s <= *lower_limit || s >= *upper_limit {
 					let j = -rel_u / inv_mass_u;
 					let old_imp = *limit_impulse;
-					*limit_impulse = (old_imp + j).max(0.0);
-					let imp = u * (*limit_impulse - old_imp);
-					apply_vel_raw(
-						ctx.vb,
-						ctx.wb,
-						ctx.inv_mass_b,
-						ctx.inv_i_b,
-						ctx.dyn_b,
-						imp,
-						r_b.cross(imp),
-					);
-					apply_vel_raw(
-						ctx.va,
-						ctx.wa,
-						ctx.inv_mass_a,
-						ctx.inv_i_a,
-						ctx.dyn_a,
-						-imp,
-						-r_a_eff.cross(imp),
-					);
-				} else if s >= *upper_limit {
-					let j = -rel_u / inv_mass_u;
-					let old_imp = *limit_impulse;
-					*limit_impulse = (old_imp + j).min(0.0);
+					*limit_impulse = if is_locked {
+						old_imp + j
+					} else if s <= *lower_limit {
+						(old_imp + j).max(0.0)
+					} else {
+						(old_imp + j).min(0.0)
+					};
 					let imp = u * (*limit_impulse - old_imp);
 					apply_vel_raw(
 						ctx.vb,
@@ -504,7 +539,7 @@ pub(super) fn solve_velocity_angular(
 						let cur_vel = (*ctx.wb - *ctx.wa).dot(swing_axis);
 						let inv_ang =
 							(ctx.inv_i_a * swing_axis).dot(swing_axis) + (ctx.inv_i_b * swing_axis).dot(swing_axis);
-						if inv_ang > 1e-7 {
+						if inv_ang > 1e-12 {
 							let j = -cur_vel / inv_ang;
 							let old_imp = *acc_swing_impulse;
 							*acc_swing_impulse = (old_imp + j).min(0.0);
@@ -550,34 +585,18 @@ pub(super) fn solve_velocity_angular(
 						.atan2(pa_proj.dot(pb_proj).clamp(-1.0, 1.0));
 					let cur_vel = (*ctx.wb - *ctx.wa).dot(u_avg);
 					let inv_ang = (ctx.inv_i_a * u_avg).dot(u_avg) + (ctx.inv_i_b * u_avg).dot(u_avg);
-					if inv_ang > 1e-7 {
-						if twist_angle <= *lower_twist_limit {
+					if inv_ang > 1e-12 {
+						let is_locked = (*upper_twist_limit - *lower_twist_limit).abs() <= 1e-6;
+						if is_locked || twist_angle <= *lower_twist_limit || twist_angle >= *upper_twist_limit {
 							let j = -cur_vel / inv_ang;
 							let old_imp = *acc_twist_impulse;
-							*acc_twist_impulse = (old_imp + j).max(0.0);
-							let imp_t = u_avg * (*acc_twist_impulse - old_imp);
-							apply_vel_raw(
-								ctx.vb,
-								ctx.wb,
-								ctx.inv_mass_b,
-								ctx.inv_i_b,
-								ctx.dyn_b,
-								Vec3::ZERO,
-								imp_t,
-							);
-							apply_vel_raw(
-								ctx.va,
-								ctx.wa,
-								ctx.inv_mass_a,
-								ctx.inv_i_a,
-								ctx.dyn_a,
-								Vec3::ZERO,
-								-imp_t,
-							);
-						} else if twist_angle >= *upper_twist_limit {
-							let j = -cur_vel / inv_ang;
-							let old_imp = *acc_twist_impulse;
-							*acc_twist_impulse = (old_imp + j).min(0.0);
+							*acc_twist_impulse = if is_locked {
+								old_imp + j
+							} else if twist_angle <= *lower_twist_limit {
+								(old_imp + j).max(0.0)
+							} else {
+								(old_imp + j).min(0.0)
+							};
 							let imp_t = u_avg * (*acc_twist_impulse - old_imp);
 							apply_vel_raw(
 								ctx.vb,

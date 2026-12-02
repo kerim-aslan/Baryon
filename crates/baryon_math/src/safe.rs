@@ -27,7 +27,6 @@ pub fn safe_div_vec3(v: Vec3, s: f32) -> Option<Vec3> {
 	let res = v / s;
 	res.is_finite().then_some(res)
 }
-/// Computes `a * b + c` using hardware FMA when `+fma` is enabled and `a * b + c` otherwise.
 /// Computes `a * b + c`, using hardware FMA when `+fma` is enabled and plain `a * b + c`
 /// otherwise so portable `x86_64` builds never emit slow `libm::fmaf` calls.
 #[inline(always)]
@@ -123,8 +122,14 @@ pub fn orthonormal_basis(normal: Vec3) -> Option<(Vec3, Vec3)> {
 #[inline]
 #[must_use]
 pub fn solve_sym3(k: Mat3, rhs: Vec3) -> Vec3 {
+	if !k.is_finite() || !rhs.is_finite() {
+		return Vec3::ZERO;
+	}
 	if let Some(inv_k) = try_inverse_mat3(k) {
-		return inv_k.mul_vec3(rhs);
+		let res = inv_k.mul_vec3(rhs);
+		if res.is_finite() {
+			return res;
+		}
 	}
 	let m = [
 		[k.x_axis.x, k.y_axis.x, k.z_axis.x],
@@ -134,7 +139,7 @@ pub fn solve_sym3(k: Mat3, rhs: Vec3) -> Vec3 {
 	let mut active_idx = [0usize; 3];
 	let mut active_len = 0usize;
 	for (i, row) in m.iter().enumerate() {
-		if row[i] > 1e-8 {
+		if row[i] > 1e-15 {
 			active_idx[active_len] = i;
 			active_len += 1;
 		}
@@ -144,13 +149,13 @@ pub fn solve_sym3(k: Mat3, rhs: Vec3) -> Vec3 {
 	if active_len == 2 {
 		let (i, j) = (active_idx[0], active_idx[1]);
 		let a = m[i][i];
-		let b = m[i][j];
+		let b = 0.5 * (m[i][j] + m[j][i]);
 		let d = m[j][j];
-		let det = crate::fma(a, d, -(b * b));
-		if det > 1e-10 * a * d {
+		let det = a * d - b * b;
+		if det > 1e-6 * a * d {
 			let inv_det = 1.0 / det;
-			out[i] = crate::fma(d, rhs[i], -(b * rhs[j])) * inv_det;
-			out[j] = crate::fma(-b, rhs[i], a * rhs[j]) * inv_det;
+			out[i] = (d * rhs[i] - b * rhs[j]) * inv_det;
+			out[j] = (-b * rhs[i] + a * rhs[j]) * inv_det;
 			return Vec3::from_array(out);
 		}
 	}

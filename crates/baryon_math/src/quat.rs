@@ -53,7 +53,12 @@ impl Quat {
 	#[inline]
 	#[must_use]
 	pub fn angle_between(self, other: Self) -> f32 {
-		2.0 * self.normalize().dot(other.normalize()).abs().clamp(0.0, 1.0).acos()
+		if !self.is_finite() || !other.is_finite() {
+			return f32::NAN;
+		}
+		let rel = self.normalize().conjugate() * other.normalize();
+		let v_len = Vec3::new(rel.x, rel.y, rel.z).length();
+		2.0 * v_len.atan2(rel.w.abs())
 	}
 
 	/// Creates a rotation quaternion from a unit `axis` and `angle` in radians.
@@ -92,13 +97,13 @@ impl Quat {
 	#[inline]
 	#[must_use]
 	pub fn from_rotation_arc(from: Vec3, to: Vec3) -> Self {
-		let one_minus_eps = crate::fma(2.0, -f32::EPSILON, 1.0);
+		let one_minus_eps = 1.0 - 1e-6_f32;
 		let dot = from.dot(to);
 		if dot > one_minus_eps {
 			Self::IDENTITY
 		} else if dot < -one_minus_eps {
-			let (ortho, _) = from.any_orthonormal_pair();
-			Self::from_xyzw(ortho.x, ortho.y, ortho.z, 0.0)
+			let (ortho, _) = from.normalize_or_zero().any_orthonormal_pair();
+			Self::from_xyzw(ortho.x, ortho.y, ortho.z, 0.0).normalize()
 		} else {
 			let c = from.cross(to);
 			Self::from_xyzw(c.x, c.y, c.z, 1.0 + dot).normalize()
@@ -231,11 +236,14 @@ impl Quat {
 			&& (self.w - other.w).abs() <= max_abs_diff
 	}
 
-	/// Extracts `(axis, angle)` in radians from a unit quaternion.
+	/// Extracts `(axis, angle)` in radians (shortest arc `[0, PI]`) from a unit quaternion.
 	#[inline]
 	#[must_use]
 	pub fn to_axis_angle(self) -> (Vec3, f32) {
-		let q = self.normalize();
+		let mut q = self.normalize();
+		if q.w < 0.0 {
+			q = -q;
+		}
 		let v = Vec3::new(q.x, q.y, q.z);
 		let len = v.length();
 		if len > 1e-6 {

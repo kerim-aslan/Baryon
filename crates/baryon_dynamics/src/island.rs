@@ -5,9 +5,18 @@ use crate::collision_system::ManifoldStore;
 use crate::joint::{Joint, JointKind};
 use crate::storage::BodyStorage;
 use baryon_core::{BodyHandle, BodyType, JointHandle};
-use baryon_math::Vec3;
+use baryon_math::{Vec3, try_normalize_vec3};
 use slotmap::{SecondaryMap, SlotMap};
 use std::collections::{BTreeMap, BTreeSet};
+
+#[inline]
+fn is_moving_kinematic(storage: &BodyStorage, handle: BodyHandle) -> bool {
+	storage.dense_index(handle).is_some_and(|d| {
+		storage.states[d].body_type == BodyType::Kinematic
+			&& (storage.motions[d].linear_velocity.length_squared() > 1e-8
+				|| storage.motions[d].angular_velocity.length_squared() > 1e-8)
+	})
+}
 
 /// Deterministic Union-Find island builder over active dynamic bodies.
 #[derive(Debug, Default, Clone)]
@@ -62,19 +71,11 @@ impl IslandBuilder {
 		self.is_awake.resize(n, false);
 		self.handle_to_dense.clear();
 
-		let mut any_awake = false;
 		for (i, &h) in dynamic_handles.iter().enumerate() {
 			self.parent[i] = i;
 			let awake = storage.dense_index(h).is_some_and(|d| !storage.states[d].is_sleeping());
 			self.is_awake[i] = awake;
-			if awake {
-				any_awake = true;
-			}
 			self.handle_to_dense.insert(h, i);
-		}
-
-		if !any_awake {
-			return Vec::new();
 		}
 
 		const WAKE_SPEED_SQ: f32 = 0.12;
@@ -82,30 +83,39 @@ impl IslandBuilder {
 			if meta.is_trigger_pair {
 				continue;
 			}
-			let (Some(&idx_a), Some(&idx_b)) = (
-				self.handle_to_dense.get(meta.body_a),
-				self.handle_to_dense.get(meta.body_b),
-			) else {
-				continue;
-			};
-			let awake_a = self.is_awake[idx_a];
-			let awake_b = self.is_awake[idx_b];
-			if awake_a && awake_b {
-				self.unite(idx_a, idx_b);
-			} else if awake_a != awake_b {
-				let awake_handle = if awake_a { meta.body_a } else { meta.body_b };
-				let mut should_wake = manifold.penetration > 0.04;
-				if !should_wake && let Some(d) = storage.dense_index(awake_handle) {
-					let mot = &storage.motions[d];
-					if mot.linear_velocity.length_squared() >= WAKE_SPEED_SQ
-						|| mot.angular_velocity.length_squared() >= WAKE_SPEED_SQ
-					{
-						should_wake = true;
+			let idx_a = self.handle_to_dense.get(meta.body_a).copied();
+			let idx_b = self.handle_to_dense.get(meta.body_b).copied();
+			match (idx_a, idx_b) {
+				(Some(ia), Some(ib)) => {
+					let awake_a = self.is_awake[ia];
+					let awake_b = self.is_awake[ib];
+					if awake_a && awake_b {
+						self.unite(ia, ib);
+					} else if awake_a != awake_b {
+						let awake_handle = if awake_a { meta.body_a } else { meta.body_b };
+						let mut should_wake = manifold.penetration > 0.04;
+						if !should_wake && let Some(d) = storage.dense_index(awake_handle) {
+							let mot = &storage.motions[d];
+							if mot.linear_velocity.length_squared() >= WAKE_SPEED_SQ
+								|| mot.angular_velocity.length_squared() >= WAKE_SPEED_SQ
+							{
+								should_wake = true;
+							}
+						}
+						if should_wake {
+							self.unite(ia, ib);
+						}
 					}
 				}
-				if should_wake {
-					self.unite(idx_a, idx_b);
+				(Some(dyn_idx), None) | (None, Some(dyn_idx)) => {
+					let other = if idx_a.is_some() { meta.body_b } else { meta.body_a };
+					if is_moving_kinematic(storage, other) {
+						let root = self.find_root(dyn_idx);
+						self.is_awake[dyn_idx] = true;
+						self.is_awake[root] = true;
+					}
 				}
+				(None, None) => {}
 			}
 		}
 
@@ -129,19 +139,33 @@ impl IslandBuilder {
 				} => *enable_motor && motor_speed.abs() > 1e-4,
 				_ => false,
 			};
+			let idx_a = self.handle_to_dense.get(joint.common.body_a).copied();
+			let idx_b = self.handle_to_dense.get(joint.common.body_b).copied();
 			if is_motor_driving {
-				if let Some(&idx_a) = self.handle_to_dense.get(joint.common.body_a) {
-					self.is_awake[idx_a] = true;
+				if let Some(ia) = idx_a {
+					let root = self.find_root(ia);
+					self.is_awake[ia] = true;
+					self.is_awake[root] = true;
 				}
-				if let Some(&idx_b) = self.handle_to_dense.get(joint.common.body_b) {
-					self.is_awake[idx_b] = true;
+				if let Some(ib) = idx_b {
+					let root = self.find_root(ib);
+					self.is_awake[ib] = true;
+					self.is_awake[root] = true;
 				}
 			}
-			if let (Some(&idx_a), Some(&idx_b)) = (
-				self.handle_to_dense.get(joint.common.body_a),
-				self.handle_to_dense.get(joint.common.body_b),
-			) {
-				self.unite(idx_a, idx_b);
+			match (idx_a, idx_b) {
+				(Some(ia), Some(ib)) => self.unite(ia, ib),
+				(Some(dyn_idx), None) if is_moving_kinematic(storage, joint.common.body_b) => {
+					let root = self.find_root(dyn_idx);
+					self.is_awake[dyn_idx] = true;
+					self.is_awake[root] = true;
+				}
+				(None, Some(dyn_idx)) if is_moving_kinematic(storage, joint.common.body_a) => {
+					let root = self.find_root(dyn_idx);
+					self.is_awake[dyn_idx] = true;
+					self.is_awake[root] = true;
+				}
+				_ => {}
 			}
 		}
 
@@ -159,8 +183,10 @@ impl IslandBuilder {
 				} else {
 					self.root_to_island[root]
 				};
-				if let Some(d) = storage.dense_index(h) {
-					storage.states[d].set_sleeping(false);
+				if let Some(d) = storage.dense_index(h)
+					&& storage.states[d].is_sleeping()
+				{
+					storage.states[d].wake();
 				}
 				active_islands[island_idx].push(h);
 			}
@@ -177,6 +203,7 @@ pub(crate) fn update_sleep(
 	manifolds: &ManifoldStore,
 	joints: &SlotMap<JointHandle, Joint>,
 	joint_handles: &[JointHandle],
+	acceleration_field: Vec3,
 	dt: f32,
 	sleep_linear_threshold: f32,
 	sleep_angular_threshold: f32,
@@ -184,6 +211,7 @@ pub(crate) fn update_sleep(
 ) {
 	let lin_thresh_sq = sleep_linear_threshold * sleep_linear_threshold;
 	let ang_thresh_sq = sleep_angular_threshold * sleep_angular_threshold;
+	let up = try_normalize_vec3(-acceleration_field).unwrap_or(Vec3::Y);
 
 	for island in islands {
 		let mut all_ready_to_sleep = true;
@@ -262,7 +290,7 @@ pub(crate) fn update_sleep(
 				if let Some(d) = storage.dense_index(h) {
 					let st = &storage.states[d];
 					if st.body_type == BodyType::Dynamic && st.sleep_timer >= time_to_sleep {
-						candidates.push((storage.poses[d].position.y, h));
+						candidates.push((storage.poses[d].position.dot(up), h));
 						candidate_set.insert(h);
 					}
 				}
@@ -297,11 +325,19 @@ pub(crate) fn update_sleep(
 				let mut has_support = false;
 				let mut all_supporters_settled = true;
 				for &(other, push_normal) in adj {
-					if push_normal.y > 0.35 {
+					if push_normal.dot(up) > 0.35 {
 						has_support = true;
 						let settled = storage.dense_index(other).is_some_and(|od| {
 							let os = &storage.states[od];
-							os.body_type != BodyType::Dynamic || os.is_sleeping() || grounded_sleep.contains(&other)
+							match os.body_type {
+								BodyType::Static => true,
+								BodyType::Kinematic => {
+									let om = &storage.motions[od];
+									om.linear_velocity.length_squared() <= 1e-8
+										&& om.angular_velocity.length_squared() <= 1e-8
+								}
+								BodyType::Dynamic => os.is_sleeping() || grounded_sleep.contains(&other),
+							}
 						});
 						if !settled {
 							all_supporters_settled = false;

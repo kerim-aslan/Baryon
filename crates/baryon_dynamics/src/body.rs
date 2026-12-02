@@ -191,17 +191,20 @@ impl BodyRecord {
 
 		if desc.body_type == BodyType::Dynamic {
 			mass_props.inverse_mass = 1.0 / desc.mass;
-			motion.linear_velocity = desc.linear_velocity;
-			motion.angular_velocity = desc.angular_velocity;
 		} else {
 			mass_props.inverse_mass = 0.0;
 			mass_props.inverse_inertia_tensor = Mat3::ZERO;
 			state.set_sleeping(false);
 		}
-		mass_props.update_world_inertia(desc.pose.orientation, desc.body_type, desc.locked_axes);
+		if desc.body_type != BodyType::Static {
+			motion.linear_velocity = desc.linear_velocity;
+			motion.angular_velocity = desc.angular_velocity;
+		}
+		let pose = Pose::new(desc.pose.position, desc.pose.orientation);
+		mass_props.update_world_inertia(pose.orientation, desc.body_type, desc.locked_axes);
 
 		Ok(Self {
-			pose: Pose::new(desc.pose.position, desc.pose.orientation),
+			pose,
 			motion,
 			mass_props,
 			material: Material {

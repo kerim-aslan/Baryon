@@ -112,15 +112,38 @@ impl SimulationSettings {
 	pub const fn sanitized(mut self) -> Self {
 		if !self.fixed_time_step.is_finite() || self.fixed_time_step < 1e-5 {
 			self.fixed_time_step = 1e-5;
+		} else if self.fixed_time_step > 1.0 {
+			self.fixed_time_step = 1.0;
 		}
 		if self.max_sub_steps == 0 {
 			self.max_sub_steps = 1;
+		} else if self.max_sub_steps > 64 {
+			self.max_sub_steps = 64;
 		}
 		if self.substep_count == 0 {
 			self.substep_count = 1;
+		} else if self.substep_count > 32 {
+			self.substep_count = 32;
 		}
 		if self.thread_count == 0 {
 			self.thread_count = 1;
+		}
+		if !self.broad_phase_velocity_expansion.is_finite() || self.broad_phase_velocity_expansion < 0.0 {
+			self.broad_phase_velocity_expansion = 0.0;
+		} else if self.broad_phase_velocity_expansion > 10.0 {
+			self.broad_phase_velocity_expansion = 10.0;
+		}
+		if !self.sleep_linear_threshold.is_finite() || self.sleep_linear_threshold < 0.0 {
+			self.sleep_linear_threshold = 0.0;
+		}
+		if !self.sleep_angular_threshold.is_finite() || self.sleep_angular_threshold < 0.0 {
+			self.sleep_angular_threshold = 0.0;
+		}
+		if !self.time_to_sleep.is_finite() || self.time_to_sleep < 0.0 {
+			self.time_to_sleep = 0.0;
+		}
+		if !self.max_speculative_distance.is_finite() || self.max_speculative_distance < 0.0 {
+			self.max_speculative_distance = 0.0;
 		}
 		self
 	}

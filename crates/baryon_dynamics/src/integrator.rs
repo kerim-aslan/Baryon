@@ -48,6 +48,7 @@ fn step_gyroscopic_rk4(pose: &Pose, motion: &mut Motion, mass_props: &MassProps,
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn integrate_velocity_one(
 	pose: &Pose,
 	motion: &mut Motion,
@@ -55,6 +56,7 @@ fn integrate_velocity_one(
 	state: &BodyState,
 	acceleration_field: Vec3,
 	enable_gyroscopic_torque: bool,
+	clear_forces: bool,
 	dt: f32,
 ) {
 	if state.body_type != BodyType::Dynamic || state.is_sleeping() {
@@ -96,8 +98,10 @@ fn integrate_velocity_one(
 		motion.angular_velocity.z = 0.0;
 	}
 
-	motion.external_force = Vec3::ZERO;
-	motion.external_torque = Vec3::ZERO;
+	if clear_forces {
+		motion.external_force = Vec3::ZERO;
+		motion.external_torque = Vec3::ZERO;
+	}
 }
 
 #[inline]
@@ -150,6 +154,7 @@ pub(crate) fn integrate_velocities(
 	storage: &mut BodyStorage,
 	acceleration_field: Vec3,
 	enable_gyroscopic_torque: bool,
+	clear_forces: bool,
 	dt: f32,
 	thread_count: usize,
 ) {
@@ -183,6 +188,7 @@ pub(crate) fn integrate_velocities(
 						state,
 						acceleration_field,
 						enable_gyroscopic_torque,
+						clear_forces,
 						dt,
 					);
 				}
@@ -203,6 +209,7 @@ pub(crate) fn integrate_velocities(
 			state,
 			acceleration_field,
 			enable_gyroscopic_torque,
+			clear_forces,
 			dt,
 		);
 	}

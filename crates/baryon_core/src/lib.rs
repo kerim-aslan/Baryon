@@ -12,7 +12,7 @@ pub mod components;
 pub mod constants;
 /// Error definitions for fallible physics operations.
 pub mod error;
-/// Zero-dependency bitflag types (`LockAxis`, `BodyFlags`, `SimFlags`).
+/// Packed bitflag types (`LockAxis`, `BodyFlags`, `SimFlags`)
 pub mod flags;
 /// Generational handles (`BodyHandle`, `JointHandle`) and canonical `BodyPairKey`.
 pub mod handles;

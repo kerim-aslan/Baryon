@@ -18,7 +18,6 @@ fn constants_and_settings_single_source_and_copy() {
 	assert_eq!(PhysicsConstants::MAX_LINEAR_CORRECTION, 0.2);
 	assert_eq!(PhysicsConstants::MAX_ANGULAR_CORRECTION, 0.25);
 	assert_eq!(PhysicsConstants::CONTACT_POINT_MATCH_RADIUS_SQ, 0.0025);
-	assert_eq!(PhysicsConstants::ROLLING_FRICTION_COEFFICIENT, 0.0);
 
 	let s = SimulationSettings::default();
 	let s_copy = s; // Verifies Copy semantics.
@@ -163,6 +162,40 @@ fn mass_props_constrained_subspace_inertia_lock_2d() {
 
 	mp.update_world_inertia(Quat::from_rotation_x(FRAC_PI_4), BodyType::Static, LockAxis::NONE);
 	assert_eq!(mp.inverse_inertia_tensor, Mat3::ZERO);
+
+	// Scale invariance for partial angular lock at very large and very small inertia tensors.
+	for scale in [1e8_f32, 1e-8_f32] {
+		mp.set_local_inertia(Mat3::from_diagonal(Vec3::new(2.0 * scale, 3.0 * scale, 5.0 * scale)))
+			.unwrap();
+		mp.update_world_inertia(Quat::from_rotation_y(angle), BodyType::Dynamic, LockAxis::LOCK_2D);
+		let expected = 1.0 / ((2.0 * scale * s).mul_add(s, 5.0 * scale * c * c));
+		let rel_err = (mp.inverse_inertia_tensor.z_axis.z - expected).abs() / expected.abs();
+		assert!(rel_err < 1e-4, "scale {scale}: rel_err={rel_err}");
+	}
+}
+
+#[test]
+fn settings_sanitized_guards_non_finite_and_bounds() {
+	let dirty = SimulationSettings {
+		fixed_time_step: f32::INFINITY,
+		max_sub_steps: 0,
+		substep_count: 0,
+		broad_phase_velocity_expansion: f32::NAN,
+		sleep_linear_threshold: -1.0,
+		sleep_angular_threshold: f32::INFINITY,
+		time_to_sleep: -5.0,
+		max_speculative_distance: f32::NEG_INFINITY,
+		..SimulationSettings::default()
+	};
+	let clean = dirty.sanitized();
+	assert!(clean.fixed_time_step.is_finite() && clean.fixed_time_step > 0.0);
+	assert!(clean.max_sub_steps >= 1);
+	assert!(clean.substep_count >= 1);
+	assert!(clean.broad_phase_velocity_expansion.is_finite() && clean.broad_phase_velocity_expansion >= 0.0);
+	assert!(clean.sleep_linear_threshold.is_finite() && clean.sleep_linear_threshold >= 0.0);
+	assert!(clean.sleep_angular_threshold.is_finite() && clean.sleep_angular_threshold >= 0.0);
+	assert!(clean.time_to_sleep.is_finite() && clean.time_to_sleep >= 0.0);
+	assert!(clean.max_speculative_distance.is_finite() && clean.max_speculative_distance >= 0.0);
 }
 
 #[test]

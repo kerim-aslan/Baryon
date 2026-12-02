@@ -75,6 +75,9 @@ impl SolverWorkspace {
 			v.clear();
 		}
 		for (store_idx, meta) in manifolds.meta.iter().enumerate() {
+			if meta.is_trigger_pair {
+				continue;
+			}
 			if let Some(&isl) = self
 				.body_to_island
 				.get(meta.body_a)

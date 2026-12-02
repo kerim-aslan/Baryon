@@ -212,7 +212,7 @@ pub(super) fn process_compound_collision<M: ManifoldLookup>(
 
 	let mut accumulated: Vec<ContactPoint> = Vec::new();
 	let mut best_normal = Vec3::ZERO;
-	let mut max_pen = 0.0_f32;
+	let mut max_pen = -1.0_f32;
 	let mut has_any = false;
 
 	for (idx_a, &(sa, ref pa)) in sub_a.iter().enumerate() {
@@ -295,6 +295,141 @@ pub(super) fn process_compound_collision<M: ManifoldLookup>(
 							sub_fid_base | 1,
 						));
 					}
+				}
+				(Shape::StaticMesh(_) | Shape::Heightfield(_), Shape::StaticMesh(_) | Shape::Heightfield(_)) => {}
+				(Shape::StaticMesh(mesh), other) | (other, Shape::StaticMesh(mesh)) => {
+					let terrain_is_b = matches!(sb, Shape::StaticMesh(_));
+					let (conv_pose, terrain_pose) = if terrain_is_b { (pa, pb) } else { (pb, pa) };
+					let conv_local = other.compute_local_aabb();
+					let query_aabb = compute_tight_local_query_aabb(&conv_local, conv_pose, terrain_pose, 0.05);
+					mesh.query_triangles_with_edges(&query_aabb, |tri, active_edges| {
+						let tri_shape = Shape::Triangle(*tri);
+						let Some(simplex) = NarrowPhase::gjk(other, conv_pose, &tri_shape, terrain_pose) else {
+							return;
+						};
+						let info = NarrowPhase::epa(&simplex, other, conv_pose, &tri_shape, terrain_pose);
+						if !info.has_collision {
+							return;
+						}
+						let raw_normal = -info.normal;
+						let current_normal = NarrowPhase::filter_triangle_contact_normal(
+							tri,
+							terrain_pose,
+							active_edges,
+							info.contact_point,
+							raw_normal,
+						);
+						let n_b_to_a = if terrain_is_b { current_normal } else { -current_normal };
+						let mut contact_world_pt = info.contact_point;
+						let mut contact_pen = info.penetration;
+						let v0_w = terrain_pose.transform_point(tri.v0);
+						let v1_w = terrain_pose.transform_point(tri.v1);
+						let v2_w = terrain_pose.transform_point(tri.v2);
+						if (v1_w - v0_w).cross(v2_w - v0_w).length_squared() > 1e-12
+							&& current_normal.dot(raw_normal) < 0.999
+						{
+							let pole = other.support_point(conv_pose, -current_normal);
+							let plane_pen = (v0_w - pole).dot(current_normal);
+							if plane_pen > 0.0 {
+								contact_world_pt = pole + current_normal * (plane_pen * 0.5);
+								contact_pen = plane_pen;
+							}
+						}
+						has_any = true;
+						if contact_pen > max_pen {
+							max_pen = contact_pen;
+							best_normal = n_b_to_a;
+						}
+						let mut sub_m = ContactManifold::new(pair.0, pair.1);
+						sub_m.normal = current_normal;
+						NarrowPhase::build_clipped_manifold(
+							ClippedManifoldQuery {
+								shape_a: other,
+								pose_a: conv_pose,
+								shape_b: &tri_shape,
+								pose_b: terrain_pose,
+								normal_b_to_a: current_normal,
+								fallback_point: contact_world_pt,
+								fallback_penetration: contact_pen,
+							},
+							&mut sub_m,
+						);
+						for cp in &sub_m.contacts[..sub_m.contact_count] {
+							accumulated.push(make_surface_contact(
+								cp.world_position,
+								n_b_to_a,
+								cp.penetration,
+								body_a.pose,
+								body_b.pose,
+								sub_fid_base | (cp.feature_id & 0xFF_FFFF),
+							));
+						}
+					});
+				}
+				(Shape::Heightfield(hf), other) | (other, Shape::Heightfield(hf)) => {
+					let terrain_is_b = matches!(sb, Shape::Heightfield(_));
+					let (conv_pose, terrain_pose) = if terrain_is_b { (pa, pb) } else { (pb, pa) };
+					let conv_local = other.compute_local_aabb();
+					let query_aabb = compute_tight_local_query_aabb(&conv_local, conv_pose, terrain_pose, 0.05);
+					hf.query_triangles_with_edges(&query_aabb, |tri, active_edges| {
+						let tri_shape = Shape::Triangle(*tri);
+						let Some(simplex) = NarrowPhase::gjk(other, conv_pose, &tri_shape, terrain_pose) else {
+							return;
+						};
+						let info = NarrowPhase::epa(&simplex, other, conv_pose, &tri_shape, terrain_pose);
+						if !info.has_collision {
+							return;
+						}
+						let raw_normal = -info.normal;
+						let current_normal = NarrowPhase::filter_triangle_contact_normal(
+							tri,
+							terrain_pose,
+							active_edges,
+							info.contact_point,
+							raw_normal,
+						);
+						let n_b_to_a = if terrain_is_b { current_normal } else { -current_normal };
+						let mut contact_world_pt = info.contact_point;
+						let mut contact_pen = info.penetration;
+						let v0_w = terrain_pose.transform_point(tri.v0);
+						if current_normal.dot(raw_normal) < 0.999 {
+							let pole = other.support_point(conv_pose, -current_normal);
+							let plane_pen = (v0_w - pole).dot(current_normal);
+							if plane_pen > 0.0 {
+								contact_world_pt = pole + current_normal * (plane_pen * 0.5);
+								contact_pen = plane_pen;
+							}
+						}
+						has_any = true;
+						if contact_pen > max_pen {
+							max_pen = contact_pen;
+							best_normal = n_b_to_a;
+						}
+						let mut sub_m = ContactManifold::new(pair.0, pair.1);
+						sub_m.normal = current_normal;
+						NarrowPhase::build_clipped_manifold(
+							ClippedManifoldQuery {
+								shape_a: other,
+								pose_a: conv_pose,
+								shape_b: &tri_shape,
+								pose_b: terrain_pose,
+								normal_b_to_a: current_normal,
+								fallback_point: contact_world_pt,
+								fallback_penetration: contact_pen,
+							},
+							&mut sub_m,
+						);
+						for cp in &sub_m.contacts[..sub_m.contact_count] {
+							accumulated.push(make_surface_contact(
+								cp.world_position,
+								n_b_to_a,
+								cp.penetration,
+								body_a.pose,
+								body_b.pose,
+								sub_fid_base | (cp.feature_id & 0xFF_FFFF),
+							));
+						}
+					});
 				}
 				_ => {
 					if let Some(simplex) = NarrowPhase::gjk(sa, pa, sb, pb) {

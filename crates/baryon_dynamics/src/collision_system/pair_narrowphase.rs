@@ -88,6 +88,7 @@ fn process_box_box_collision<M: ManifoldLookup>(
 		slot.manifold = Some(manifold);
 	} else if let Some(old) = old_manifolds.get_manifold(&pair)
 		&& old.contact_count > 0
+		&& old.penetration >= 0.0
 	{
 		let mut min_sep = PhysicsConstants::INFINITY;
 		let mut max_tan_sq = 0.0_f32;
@@ -104,6 +105,7 @@ fn process_box_box_collision<M: ManifoldLookup>(
 			&& max_tan_sq <= PhysicsConstants::CONTACT_POINT_MATCH_RADIUS_SQ
 		{
 			let mut reused = old.clone();
+			reused.is_trigger_pair = is_trigger;
 			reused.friction_override = None;
 			reused.restitution_override = None;
 			reused.rolling_friction_override = None;
@@ -178,6 +180,7 @@ fn process_convex_collision<M: ManifoldLookup>(
 				Some(info)
 			} else if let Some(old) = old_manifolds.get_manifold(&pair)
 				&& old.contact_count > 0
+				&& old.penetration >= 0.0
 			{
 				let old_cp = old.contacts[0];
 				let r_a = body_a.pose.orientation * old_cp.local_point_a;

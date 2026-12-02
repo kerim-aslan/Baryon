@@ -4,7 +4,7 @@
 [![Unsafe Forbidden](https://img.shields.io/badge/unsafe-forbid-brightgreen.svg)](https://doc.rust-lang.org/nomicon/meet-safe-and-unsafe.html)
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
 
-[English](README.md) | **Türkçe**
+[English](Readme.md) | **Türkçe**
 
 **Baryon**, saf Rust (`2024` edition) ile geliştirilmiş, güvenli (`#![forbid(unsafe_code)]`), deterministik ve çok çekirdekli bir **3B katı cisim fizik motorudur**. Yanında [Nimbus](https://github.com/Jixoid/Nimbus) arayüzü üzerine kurulu bağımsız 3B görsel hata ayıklayıcı ve telemetri aracı **Observer** ile birlikte gelir.
 

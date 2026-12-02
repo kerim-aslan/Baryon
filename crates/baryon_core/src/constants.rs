@@ -31,12 +31,8 @@ impl PhysicsConstants {
 
 	/// Linear velocity threshold below which a dynamic body is eligible to sleep (m/s).
 	pub const SLEEP_LINEAR_THRESHOLD: f32 = 0.05;
-	/// Squared linear sleep threshold (`SLEEP_LINEAR_THRESHOLD^2`).
-	pub const SLEEP_LINEAR_THRESHOLD_SQ: f32 = Self::SLEEP_LINEAR_THRESHOLD * Self::SLEEP_LINEAR_THRESHOLD;
 	/// Angular velocity threshold below which a dynamic body is eligible to sleep (rad/s).
 	pub const SLEEP_ANGULAR_THRESHOLD: f32 = 0.05;
-	/// Squared angular sleep threshold (`SLEEP_ANGULAR_THRESHOLD^2`).
-	pub const SLEEP_ANGULAR_THRESHOLD_SQ: f32 = Self::SLEEP_ANGULAR_THRESHOLD * Self::SLEEP_ANGULAR_THRESHOLD;
 	/// Continuous low-energy duration required before an island sleeps (seconds).
 	pub const TIME_TO_SLEEP: f32 = 0.5;
 	/// Penetration depth threshold that forces a sleeping body awake (meters).
@@ -56,12 +52,8 @@ impl PhysicsConstants {
 	pub const AABB_VELOCITY_INFLATION_TIME: f32 = 0.02;
 	/// Default maximum speculative contact lookahead distance (meters).
 	pub const MAX_SPECULATIVE_DISTANCE: f32 = 2.0;
-	/// Global baseline rolling friction coefficient (per-material overrides apply on top).
-	pub const ROLLING_FRICTION_COEFFICIENT: f32 = 0.0;
 	/// Minimum relative angular speed required to apply rolling friction (rad/s).
 	pub const ROLLING_FRICTION_ANGULAR_VELOCITY_THRESHOLD: f32 = 1e-4;
-	/// Default half-extent query margin for static mesh / heightfield queries (meters).
-	pub const DEFAULT_MESH_QUERY_EXTENT: f32 = 3.0;
 	/// Finite large sentinel scalar preventing `f32::INFINITY` / `NaN` propagation.
 	pub const INFINITY: f32 = 1e10;
 }

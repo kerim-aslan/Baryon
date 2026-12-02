@@ -104,9 +104,9 @@ impl Vec3 {
 	#[must_use]
 	pub fn cross(self, other: Self) -> Self {
 		Self::new(
-			crate::fma(self.y, other.z, -(self.z * other.y)),
-			crate::fma(self.z, other.x, -(self.x * other.z)),
-			crate::fma(self.x, other.y, -(self.y * other.x)),
+			self.y * other.z - self.z * other.y,
+			self.z * other.x - self.x * other.z,
+			self.x * other.y - self.y * other.x,
 		)
 	}
 
@@ -477,9 +477,9 @@ impl DVec3 {
 	#[must_use]
 	pub fn cross(self, other: Self) -> Self {
 		Self::new(
-			crate::fma_f64(self.y, other.z, -(self.z * other.y)),
-			crate::fma_f64(self.z, other.x, -(self.x * other.z)),
-			crate::fma_f64(self.x, other.y, -(self.y * other.x)),
+			self.y * other.z - self.z * other.y,
+			self.z * other.x - self.x * other.z,
+			self.x * other.y - self.y * other.x,
 		)
 	}
 

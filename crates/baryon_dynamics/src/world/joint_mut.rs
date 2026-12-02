@@ -51,13 +51,19 @@ impl<'a> JointMut<'a> {
 
 	/// Sets maximum reaction force (N) and torque (N·m) before breakage.
 	pub fn set_break_force(&mut self, max_force: f32, max_torque: f32) {
-		self.joint.common.break_force = max_force;
-		self.joint.common.break_torque = max_torque;
+		if max_force.is_finite() {
+			self.joint.common.break_force = max_force.max(0.0);
+		}
+		if max_torque.is_finite() {
+			self.joint.common.break_torque = max_torque.max(0.0);
+		}
 	}
 
 	/// Sets maximum reaction linear impulse (N·s) before breakage.
 	pub fn set_break_impulse(&mut self, max_impulse: f32) {
-		self.joint.common.break_impulse = max_impulse;
+		if max_impulse.is_finite() {
+			self.joint.common.break_impulse = max_impulse.max(0.0);
+		}
 	}
 
 	/// Configures stiffness and damping on a spring joint using harmonic frequency and damping ratio.
@@ -72,8 +78,14 @@ impl<'a> JointMut<'a> {
 		damping_ratio: f32,
 		effective_mass: f32,
 	) -> Result<(), PhysicsError> {
-		if !frequency_hz.is_finite() || !damping_ratio.is_finite() || !effective_mass.is_finite() {
-			return Err(PhysicsError::InvalidValue("non-finite spring parameter"));
+		if !frequency_hz.is_finite()
+			|| !damping_ratio.is_finite()
+			|| !effective_mass.is_finite()
+			|| frequency_hz < 0.0
+			|| damping_ratio < 0.0
+			|| effective_mass <= 0.0
+		{
+			return Err(PhysicsError::InvalidValue("invalid spring parameter"));
 		}
 		let (body_a, body_b) = if let JointKind::Spring { stiffness, damping, .. } = &mut self.joint.kind {
 			let omega = TAU * frequency_hz;

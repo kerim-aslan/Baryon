@@ -29,11 +29,12 @@ impl NarrowPhase {
 				contact_point,
 			})
 		} else {
+			let normal = Vec3::Y;
 			Some(CollisionInfo {
 				has_collision: true,
-				normal: Vec3::Y,
+				normal,
 				penetration: total_radius,
-				contact_point: pose_b.position,
+				contact_point: pose_b.position + normal * (r_b - 0.5 * total_radius),
 			})
 		}
 	}
@@ -314,7 +315,8 @@ impl NarrowPhase {
 		let normal = if dist > 1e-6 {
 			delta / dist
 		} else {
-			try_normalize_vec3(axis_a.cross(axis_b)).unwrap_or(Vec3::Y)
+			try_normalize_vec3(axis_a.cross(axis_b))
+				.unwrap_or_else(|| axis_a.normalize_or_zero().any_orthonormal_pair().0)
 		};
 		let penetration = total_r - dist;
 		let contact_point = pb + normal * (r_b - 0.5 * penetration);
@@ -406,17 +408,50 @@ impl NarrowPhase {
 				contact_point,
 			})
 		} else {
-			let d = half_extents - local_seg_pt.abs();
-			let (min_d, local_n) = if d.x <= d.y && d.x <= d.z {
-				(d.x, Vec3::new(if local_seg_pt.x >= 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0))
-			} else if d.y <= d.z {
-				(d.y, Vec3::new(0.0, if local_seg_pt.y >= 0.0 { 1.0 } else { -1.0 }, 0.0))
+			// Segment pierces the box interior: find the midpoint of the interior slab interval
+			// so we don't sit on an exit face with zero depth.
+			let mut t_enter = 0.0_f32;
+			let mut t_exit = 1.0_f32;
+			let mut slab_valid = seg_len_sq > 1e-10;
+			if slab_valid {
+				for axis in 0..3 {
+					let o = p0_local[axis];
+					let s = seg[axis];
+					let he = half_extents[axis];
+					if s.abs() < 1e-10 {
+						if o < -he || o > he {
+							slab_valid = false;
+							break;
+						}
+					} else {
+						let inv_s = 1.0 / s;
+						let t0 = (-he - o) * inv_s;
+						let t1 = (he - o) * inv_s;
+						t_enter = t_enter.max(t0.min(t1));
+						t_exit = t_exit.min(t0.max(t1));
+						if t_enter > t_exit {
+							slab_valid = false;
+							break;
+						}
+					}
+				}
+			}
+			let interior_pt = if slab_valid {
+				p0_local + seg * (0.5 * (t_enter + t_exit))
 			} else {
-				(d.z, Vec3::new(0.0, 0.0, if local_seg_pt.z >= 0.0 { 1.0 } else { -1.0 }))
+				local_seg_pt
+			};
+			let d = half_extents - interior_pt.abs();
+			let (min_d, local_n) = if d.x <= d.y && d.x <= d.z {
+				(d.x, Vec3::new(if interior_pt.x >= 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0))
+			} else if d.y <= d.z {
+				(d.y, Vec3::new(0.0, if interior_pt.y >= 0.0 { 1.0 } else { -1.0 }, 0.0))
+			} else {
+				(d.z, Vec3::new(0.0, 0.0, if interior_pt.z >= 0.0 { 1.0 } else { -1.0 }))
 			};
 			let normal = pose_box.orientation * local_n;
-			let penetration = cap_radius + min_d;
-			let w_a = pose_box.transform_point(local_seg_pt) - normal * cap_radius;
+			let penetration = cap_radius + min_d.max(0.0);
+			let w_a = pose_box.transform_point(interior_pt) - normal * cap_radius;
 			let contact_point = w_a + normal * (penetration * 0.5);
 			Some(CollisionInfo {
 				has_collision: true,

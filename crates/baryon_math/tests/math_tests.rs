@@ -207,6 +207,55 @@ fn safe_helpers_and_solve_sym3() {
 	let k_1d = Mat3::from_diagonal(Vec3::new(0.0, 5.0, 0.0));
 	assert_eq!(solve_sym3(k_1d, Vec3::new(1.0, 10.0, 1.0)), Vec3::new(0.0, 2.0, 0.0));
 	assert_eq!(solve_sym3(Mat3::ZERO, Vec3::ONE), Vec3::ZERO);
+
+	// NaN inputs must return ZERO rather than propagating NaN
+	assert_eq!(solve_sym3(k_1d, Vec3::new(f32::NAN, 1.0, 0.0)), Vec3::ZERO);
+	assert_eq!(
+		solve_sym3(Mat3::from_diagonal(Vec3::splat(f32::NAN)), Vec3::ONE),
+		Vec3::ZERO
+	);
+}
+
+#[test]
+fn aabb_empty_and_nan_ray_safety() {
+	assert!(Aabb::EMPTY.is_empty());
+	assert_eq!(Aabb::EMPTY.surface_area(), 0.0);
+	assert_eq!(Aabb::EMPTY.volume(), 0.0);
+	let inv_dir = Vec3::new(1.0, 0.0, 0.0);
+	let mask = 0b110;
+	assert_eq!(Aabb::EMPTY.test_ray_inv(Vec3::ZERO, inv_dir, mask, 10.0), None);
+	let unit = Aabb::from_center_half_extents(Vec3::ZERO, Vec3::ONE);
+	assert_eq!(
+		unit.test_ray_inv(Vec3::new(f32::NAN, 0.0, 0.0), inv_dir, mask, 10.0),
+		None
+	);
+	assert_eq!(unit.test_ray_inv(Vec3::ZERO, inv_dir, mask, -1.0), None);
+}
+
+#[test]
+fn quat_antiparallel_canonical_and_vec3_cross_self() {
+	let a = Vec3::new(0.0, 1.0, 0.0);
+	let b = Vec3::new(0.0, -0.999_999_8, 0.0);
+	let q = Quat::from_rotation_arc(a, b);
+	assert!(q.is_finite());
+	assert!((q * a - Vec3::NEG_Y).length() < 1e-4);
+
+	let (_, angle_neg_id) = (-Quat::IDENTITY).to_axis_angle();
+	assert!(
+		angle_neg_id.abs() < 1e-5,
+		"expected canonical angle 0, got {angle_neg_id}"
+	);
+
+	assert!(
+		Quat::IDENTITY
+			.angle_between(Quat::from_xyzw(f32::NAN, 0.0, 0.0, 1.0))
+			.is_nan()
+	);
+
+	let v = Vec3::new(1.234_567, -2.345_678, 3.456_789);
+	assert_eq!(v.cross(v), Vec3::ZERO);
+	let dv = DVec3::new(1.234_567_89, -2.345_678_91, 3.456_789_12);
+	assert_eq!(dv.cross(dv), DVec3::ZERO);
 }
 
 #[cfg(feature = "serde")]

@@ -177,11 +177,21 @@ impl PhysicsWorld {
 	/// Replaces the active [`SimulationSettings`], sanitizing invalid step bounds.
 	pub fn set_settings(&mut self, settings: SimulationSettings) {
 		self.settings = settings.sanitized();
+		if !self.settings.sleeping_enabled() {
+			for st in &mut self.storage.states {
+				st.wake();
+			}
+		}
 	}
 
 	/// Sets the uniform world acceleration field (gravity in m/s^2).
 	pub fn set_acceleration_field(&mut self, acceleration: Vec3) {
 		if acceleration.is_finite() {
+			if (self.acceleration_field - acceleration).length_squared() > 1e-12 {
+				for st in &mut self.storage.states {
+					st.wake();
+				}
+			}
 			self.acceleration_field = acceleration;
 		}
 	}
@@ -357,6 +367,11 @@ impl PhysicsWorld {
 		if let Some(node_idx) = tree_node {
 			self.bvh.remove_leaf(node_idx);
 		}
+		for linkage in &mut self.storage.linkages {
+			if linkage.is_some_and(|l| l.parent == Some(handle)) {
+				*linkage = None;
+			}
+		}
 		let _ = self.storage.remove(handle);
 		self.ordered_handles_dirty = true;
 		self.dynamic_handles_dirty = true;
@@ -430,6 +445,8 @@ impl PhysicsWorld {
 		if let Some(list) = self.body_to_joints.get_mut(desc.body_b) {
 			list.push(jh);
 		}
+		self.storage.states[da].wake();
+		self.storage.states[db].wake();
 		self.joint_handles_dirty = true;
 		Ok(jh)
 	}

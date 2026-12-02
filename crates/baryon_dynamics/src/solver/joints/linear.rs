@@ -4,7 +4,7 @@
 use super::{JointNgsCtx, JointVelCtx, build_point_effective_mass_k, quat_rot_error_b_to_target};
 use crate::joint::JointKind;
 use crate::solver::types::{WARM_START_JOINT_FACTOR, apply_ngs_raw, apply_vel_raw, dir_inv_mass};
-use baryon_math::{Vec3, solve_sym3, try_normalize_vec3};
+use baryon_math::{Vec3, fma, solve_sym3, try_normalize_vec3};
 
 pub(super) fn warm_start_linear(
 	kind: &mut JointKind,
@@ -111,10 +111,10 @@ pub(super) fn warm_start_linear(
 			if dt > 0.0 {
 				let k = stiffness.max(0.0);
 				let c = damping.max(0.0);
-				let denom = dt * dt.mul_add(k, c);
-				if denom > 1e-7 {
+				let denom = dt * fma(dt, k, c);
+				if denom > 1e-12 {
 					*gamma = denom.recip();
-					*bias_factor = (dt * k) / dt.mul_add(k, c);
+					*bias_factor = (dt * k) / fma(dt, k, c);
 				} else {
 					*gamma = 0.0;
 					*bias_factor = 0.0;
@@ -185,14 +185,14 @@ pub(super) fn solve_velocity_linear(
 				+ dir_inv_mass(ctx.inv_mass_b, u)
 				+ (ctx.inv_i_a * r_a_u).dot(r_a_u)
 				+ (ctx.inv_i_b * r_b_u).dot(r_b_u);
-			if inv_sum < 1e-7 {
+			if inv_sum < 1e-12 {
 				return;
 			}
 			let j = if *stiffness >= 0.99 {
 				-rel_vel / inv_sum
 			} else {
 				let bias = (0.2 / dt) * (dist - *target_distance) * stiffness.clamp(0.0, 1.0);
-				let damp_scale = damping.clamp(0.0, 1.0).mul_add(-0.05, 1.0).max(0.5);
+				let damp_scale = fma(damping.clamp(0.0, 1.0), -0.05, 1.0).max(0.5);
 				((-rel_vel - bias) / inv_sum) * damp_scale
 			};
 			*accumulated_impulse += j;
@@ -323,10 +323,10 @@ pub(super) fn solve_velocity_linear(
 				+ (ctx.inv_i_a * r_a_u).dot(r_a_u)
 				+ (ctx.inv_i_b * r_b_u).dot(r_b_u);
 			let eff_mass = inv_sum + *gamma;
-			if eff_mass < 1e-7 {
+			if eff_mass < 1e-12 {
 				return;
 			}
-			let d_lam = -gamma.mul_add(*accumulated_impulse, rel_speed + bias) / eff_mass;
+			let d_lam = -fma(*gamma, *accumulated_impulse, rel_speed + bias) / eff_mass;
 			*accumulated_impulse += d_lam;
 			let imp = u * d_lam;
 			apply_vel_raw(
@@ -381,7 +381,7 @@ pub(super) fn solve_position_ngs_linear(kind: &JointKind, anchor_a: Vec3, anchor
 				+ dir_inv_mass(ctx.inv_mass_b, u)
 				+ (*ctx.inv_i_a * r_a_u).dot(r_a_u)
 				+ (*ctx.inv_i_b * r_b_u).dot(r_b_u);
-			if inv_sum < 1e-7 {
+			if inv_sum < 1e-12 {
 				return;
 			}
 			let imp = u * ((-pos_err * 0.85) / inv_sum);

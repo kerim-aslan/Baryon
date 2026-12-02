@@ -130,10 +130,27 @@ impl Aabb {
 		}
 	}
 
+	/// Returns `true` if the AABB is empty (any `min` component exceeds `max`).
+	#[inline]
+	#[must_use]
+	pub fn is_empty(&self) -> bool {
+		self.min.x > self.max.x || self.min.y > self.max.y || self.min.z > self.max.z
+	}
+
+	/// Returns `true` if all corner coordinates are finite.
+	#[inline]
+	#[must_use]
+	pub fn is_finite(&self) -> bool {
+		self.min.is_finite() && self.max.is_finite()
+	}
+
 	/// Computes the surface area of the box (used by SAH/BVH cost heuristics).
 	#[inline]
 	#[must_use]
 	pub fn surface_area(&self) -> f32 {
+		if self.is_empty() {
+			return 0.0;
+		}
 		let d = self.max - self.min;
 		2.0 * crate::fma(d.x, d.y, crate::fma(d.y, d.z, d.x * d.z))
 	}
@@ -142,6 +159,9 @@ impl Aabb {
 	#[inline]
 	#[must_use]
 	pub fn volume(&self) -> f32 {
+		if self.is_empty() {
+			return 0.0;
+		}
 		let d = self.max - self.min;
 		d.x * d.y * d.z
 	}
@@ -200,6 +220,15 @@ impl Aabb {
 	#[inline]
 	#[must_use]
 	pub fn test_ray_inv_fast(&self, origin: Vec3, inv_dir: Vec3, max_dist: f32) -> Option<f32> {
+		if self.is_empty()
+			|| !self.is_finite()
+			|| !origin.is_finite()
+			|| !inv_dir.is_finite()
+			|| !max_dist.is_finite()
+			|| max_dist < 0.0
+		{
+			return None;
+		}
 		let t1 = (self.min - origin) * inv_dir;
 		let t2 = (self.max - origin) * inv_dir;
 		let tmin_v = t1.min(t2);
@@ -215,6 +244,15 @@ impl Aabb {
 	pub fn test_ray_inv(&self, origin: Vec3, inv_dir: Vec3, parallel_mask: u8, max_dist: f32) -> Option<f32> {
 		if parallel_mask == 0 {
 			return self.test_ray_inv_fast(origin, inv_dir, max_dist);
+		}
+		if self.is_empty()
+			|| !self.is_finite()
+			|| !origin.is_finite()
+			|| !inv_dir.is_finite()
+			|| !max_dist.is_finite()
+			|| max_dist < 0.0
+		{
+			return None;
 		}
 		let mut tmin = 0.0_f32;
 		let mut tmax = max_dist;

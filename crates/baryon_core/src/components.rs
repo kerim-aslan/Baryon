@@ -135,35 +135,58 @@ impl MassProps {
 			return;
 		}
 
-		// Constrained-subspace inversion: isolate locked world axes in I_world before inverting
-		// so free subspace effective inertias equal exact 1 / (n^T I n) instead of (I^{-1})_{ii}.
-		let mut w_i = rot * self.local_inertia_tensor * rot.transpose();
-		if locked_axes.contains(LockAxis::ANGULAR_X) {
-			w_i.x_axis = Vec3::X;
-			w_i.y_axis.x = 0.0;
-			w_i.z_axis.x = 0.0;
+		// Constrained-subspace inversion: invert the unlocked 1x1 or 2x2 subspace of I_world
+		// directly so free effective inertias are exact and fully scale-invariant.
+		let w_i = rot * self.local_inertia_tensor * rot.transpose();
+		let m = [
+			[w_i.x_axis.x, w_i.y_axis.x, w_i.z_axis.x],
+			[w_i.x_axis.y, w_i.y_axis.y, w_i.z_axis.y],
+			[w_i.x_axis.z, w_i.y_axis.z, w_i.z_axis.z],
+		];
+		let free = [
+			!locked_axes.contains(LockAxis::ANGULAR_X),
+			!locked_axes.contains(LockAxis::ANGULAR_Y),
+			!locked_axes.contains(LockAxis::ANGULAR_Z),
+		];
+		let mut free_idx = [0usize; 3];
+		let mut free_len = 0usize;
+		for (i, &is_free) in free.iter().enumerate() {
+			if is_free {
+				free_idx[free_len] = i;
+				free_len += 1;
+			}
 		}
-		if locked_axes.contains(LockAxis::ANGULAR_Y) {
-			w_i.y_axis = Vec3::Y;
-			w_i.x_axis.y = 0.0;
-			w_i.z_axis.y = 0.0;
+
+		let mut inv = [[0.0_f32; 3]; 3];
+		match free_len {
+			1 => {
+				let i = free_idx[0];
+				let diag = m[i][i];
+				if diag.is_finite() && diag > 1e-30 {
+					inv[i][i] = diag.recip();
+				}
+			}
+			2 => {
+				let (i, j) = (free_idx[0], free_idx[1]);
+				let a = m[i][i];
+				let b = 0.5 * (m[i][j] + m[j][i]);
+				let d = m[j][j];
+				let det = a * d - b * b;
+				if a.is_finite() && d.is_finite() && det.is_finite() && a > 0.0 && d > 0.0 && det > 1e-12 * a * d {
+					let inv_det = det.recip();
+					inv[i][i] = d * inv_det;
+					inv[j][j] = a * inv_det;
+					inv[i][j] = -b * inv_det;
+					inv[j][i] = -b * inv_det;
+				}
+			}
+			_ => {}
 		}
-		if locked_axes.contains(LockAxis::ANGULAR_Z) {
-			w_i.z_axis = Vec3::Z;
-			w_i.x_axis.z = 0.0;
-			w_i.y_axis.z = 0.0;
-		}
-		let mut inv = try_inverse_mat3(w_i).unwrap_or(Mat3::ZERO);
-		if locked_axes.contains(LockAxis::ANGULAR_X) {
-			inv.x_axis.x = 0.0;
-		}
-		if locked_axes.contains(LockAxis::ANGULAR_Y) {
-			inv.y_axis.y = 0.0;
-		}
-		if locked_axes.contains(LockAxis::ANGULAR_Z) {
-			inv.z_axis.z = 0.0;
-		}
-		self.inverse_inertia_tensor = inv;
+		self.inverse_inertia_tensor = Mat3::from_cols(
+			Vec3::new(inv[0][0], inv[1][0], inv[2][0]),
+			Vec3::new(inv[0][1], inv[1][1], inv[2][1]),
+			Vec3::new(inv[0][2], inv[1][2], inv[2][2]),
+		);
 	}
 }
 

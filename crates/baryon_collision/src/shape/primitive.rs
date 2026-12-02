@@ -102,7 +102,8 @@ impl Shape {
 			Self::Cone { radius, height } => (1.0 / 3.0) * PI * radius * radius * height,
 			Self::Compound(children) => compound::volume_estimate(children),
 			Self::Heightfield(_) | Self::StaticMesh(_) => 0.0,
-			Self::ConvexHull { .. } | Self::Triangle(_) => 1.0,
+			Self::ConvexHull { .. } => self.compute_local_aabb().volume().max(1e-6),
+			Self::Triangle(_) => 1e-6,
 		}
 	}
 

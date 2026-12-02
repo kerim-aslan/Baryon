@@ -173,6 +173,21 @@ impl<'a> BodyMut<'a> {
 		self.storage.masses[self.dense].update_world_inertia(orient, st.body_type, st.locked_axes);
 	}
 
+	fn wake_neighbors(&mut self) {
+		let mut to_wake = vec![self.handle];
+		if let Some(node_idx) = self.storage.colliders[self.dense].tree_node
+			&& let Some(old_aabb) = self.bvh.node_aabb(node_idx)
+		{
+			let query = old_aabb.expanded(Vec3::splat(0.05));
+			self.bvh.query_aabb(&query, |other| {
+				if other != self.handle {
+					to_wake.push(other);
+				}
+			});
+		}
+		wake_dynamic_island_from_seeds(self.storage, self.manifolds, self.joints, self.body_to_joints, to_wake);
+	}
+
 	fn sync_bvh_and_wake_neighbors(&mut self) {
 		let old_node = self.storage.colliders[self.dense].tree_node;
 		let world_aabb = self.storage.colliders[self.dense].world_aabb(&self.storage.poses[self.dense]);
@@ -427,14 +442,14 @@ impl<'a> BodyMut<'a> {
 			return Err(PhysicsError::InvalidValue("mass must be positive and finite"));
 		}
 		let old_mass = self.storage.masses[self.dense].mass;
-		self.storage.masses[self.dense].mass = mass;
-		if self.storage.states[self.dense].body_type == BodyType::Dynamic {
-			self.storage.masses[self.dense].inverse_mass = mass.recip();
-		}
 		if old_mass > 0.0 {
 			let scale = mass / old_mass;
 			let scaled_i = self.storage.masses[self.dense].local_inertia_tensor * scale;
 			self.storage.masses[self.dense].set_local_inertia(scaled_i)?;
+		}
+		self.storage.masses[self.dense].mass = mass;
+		if self.storage.states[self.dense].body_type == BodyType::Dynamic {
+			self.storage.masses[self.dense].inverse_mass = mass.recip();
 		}
 		self.wake();
 		self.update_world_inertia();
@@ -504,6 +519,7 @@ impl<'a> BodyMut<'a> {
 			return Err(PhysicsError::InvalidValue("non-finite gravity scale"));
 		}
 		self.storage.motions[self.dense].gravity_scale = scale;
+		self.wake();
 		Ok(())
 	}
 
@@ -525,17 +541,38 @@ impl<'a> BodyMut<'a> {
 	/// Sets world-space locked translation/rotation degrees of freedom and updates inertia.
 	pub fn set_locked_axes(&mut self, locked: LockAxis) {
 		self.storage.states[self.dense].locked_axes = locked;
+		let motion = &mut self.storage.motions[self.dense];
+		if locked.contains(LockAxis::LINEAR_X) {
+			motion.linear_velocity.x = 0.0;
+		}
+		if locked.contains(LockAxis::LINEAR_Y) {
+			motion.linear_velocity.y = 0.0;
+		}
+		if locked.contains(LockAxis::LINEAR_Z) {
+			motion.linear_velocity.z = 0.0;
+		}
+		if locked.contains(LockAxis::ANGULAR_X) {
+			motion.angular_velocity.x = 0.0;
+		}
+		if locked.contains(LockAxis::ANGULAR_Y) {
+			motion.angular_velocity.y = 0.0;
+		}
+		if locked.contains(LockAxis::ANGULAR_Z) {
+			motion.angular_velocity.z = 0.0;
+		}
 		self.update_world_inertia();
 	}
 
 	/// Replaces the collision layer/mask filter.
 	pub fn set_filter(&mut self, filter: CollisionFilter) {
 		self.storage.colliders[self.dense].filter = filter;
+		self.wake_neighbors();
 	}
 
 	/// Marks this body's collider as a sensor trigger or solid collider.
 	pub fn set_trigger(&mut self, is_trigger: bool) {
 		self.storage.colliders[self.dense].is_trigger = is_trigger;
+		self.wake_neighbors();
 	}
 
 	/// Attaches or detaches this body to a parent body in the kinematic hierarchy.
@@ -576,7 +613,7 @@ impl<'a> BodyMut<'a> {
 				steps += 1;
 			}
 		}
-		self.storage.linkages[self.dense] = Some(Linkage {
+		self.storage.linkages[self.dense] = parent.map(|_| Linkage {
 			parent,
 			local_position,
 			local_orientation,

@@ -320,6 +320,61 @@ fn mesh_and_heightfield_active_edge_filtering() {
 }
 
 #[test]
+fn raycast_inside_shapes_and_degenerate_capsule() {
+	let ray_in = Ray::try_new(Vec3::ZERO, Vec3::X, 10.0).unwrap();
+	for shape in [
+		Shape::Capsule {
+			radius: 0.5,
+			height: 1.0,
+		},
+		Shape::Cylinder {
+			radius: 0.5,
+			half_height: 1.0,
+		},
+		Shape::Cone {
+			radius: 0.5,
+			height: 2.0,
+		},
+	] {
+		let hit = NarrowPhase::raycast(&shape, &Pose::IDENTITY, &ray_in)
+			.expect("ray starting inside primitive should hit at t=0");
+		assert_eq!(hit.distance, 0.0);
+		assert!(hit.normal.is_finite());
+	}
+
+	let ray_outside = Ray::try_new(Vec3::new(-3.0, 0.0, 0.0), Vec3::X, 10.0).unwrap();
+	let degen_cap = Shape::Capsule {
+		radius: 0.5,
+		height: 0.0,
+	};
+	let hit = NarrowPhase::raycast(&degen_cap, &Pose::IDENTITY, &ray_outside)
+		.expect("zero-height capsule should behave like sphere");
+	assert!((hit.distance - 2.5).abs() < 1e-4);
+}
+
+#[test]
+fn analytic_coaxial_capsule_and_piercing_capsule_box() {
+	let rot_x = Pose::new(Vec3::ZERO, Quat::from_rotation_z(core::f32::consts::FRAC_PI_2));
+	let coax =
+		NarrowPhase::test_capsule_capsule(0.5, 1.0, &rot_x, 0.5, 1.0, &rot_x).expect("coaxial capsules must collide");
+	assert!(coax.normal.is_finite());
+	assert!((coax.normal.length() - 1.0).abs() < 1e-4);
+	assert!(
+		coax.normal.dot(Vec3::X).abs() < 1e-4,
+		"normal must be orthogonal to capsule axis"
+	);
+
+	// Vertical capsule segment piercing straight through a flat box from y=-2 to y=+2.
+	let pierce = NarrowPhase::test_capsule_box(0.5, 4.0, &Pose::IDENTITY, Vec3::new(1.0, 0.5, 1.0), &Pose::IDENTITY)
+		.expect("piercing capsule must collide with box");
+	assert!(
+		pierce.penetration >= 0.9,
+		"expected deep penetration, got {}",
+		pierce.penetration
+	);
+}
+
+#[test]
 fn arc_shape_sharing_is_o1() {
 	let hull_a = Shape::convex_hull(vec![Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z]);
 	let hull_b = hull_a.clone();

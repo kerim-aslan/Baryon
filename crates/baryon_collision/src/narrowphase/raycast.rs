@@ -125,10 +125,26 @@ fn raycast_box(half_extents: Vec3, pose: &Pose, ray: &Ray) -> Option<RaycastHit>
 }
 
 fn raycast_capsule(radius: f32, height: f32, pose: &Pose, ray: &Ray) -> Option<RaycastHit> {
+	if height <= 1e-6 {
+		return raycast_sphere(radius, pose, ray);
+	}
 	let p = pose.inverse_transform_point(ray.origin);
 	let d = pose.orientation.conjugate() * ray.direction;
 	let half_h = height * 0.5;
-	let mut closest_t = ray.max_distance + 1.0;
+	let clamped_y = p.y.clamp(-half_h, half_h);
+	let inside_dx = p.x;
+	let inside_dy = p.y - clamped_y;
+	let inside_dz = p.z;
+	if inside_dx * inside_dx + inside_dy * inside_dy + inside_dz * inside_dz <= radius * radius {
+		return Some(RaycastHit {
+			position: ray.origin,
+			normal: -ray.direction,
+			distance: 0.0,
+			body: None,
+		});
+	}
+
+	let mut closest_t = f32::INFINITY;
 	let mut local_norm = Vec3::Y;
 	let mut hit_any = false;
 
@@ -140,7 +156,7 @@ fn raycast_capsule(radius: f32, height: f32, pose: &Pose, ray: &Ray) -> Option<R
 		if discr >= 0.0 {
 			let sqrt_d = discr.sqrt();
 			for t_cand in [(-b - sqrt_d) / a, (-b + sqrt_d) / a] {
-				if t_cand > 0.0 && t_cand <= ray.max_distance {
+				if t_cand >= 0.0 && t_cand <= ray.max_distance {
 					let y_at_hit = d.y * t_cand + p.y;
 					if y_at_hit >= -half_h && y_at_hit <= half_h && t_cand < closest_t {
 						closest_t = t_cand;
@@ -161,7 +177,7 @@ fn raycast_capsule(radius: f32, height: f32, pose: &Pose, ray: &Ray) -> Option<R
 		let discr_s = b_s * b_s - c_s;
 		if discr_s >= 0.0 {
 			let t_s = -b_s - discr_s.sqrt();
-			if t_s > 0.0 && t_s <= ray.max_distance {
+			if t_s >= 0.0 && t_s <= ray.max_distance {
 				let hit_p = p + d * t_s;
 				if ((cap_y > 0.0 && hit_p.y >= half_h) || (cap_y < 0.0 && hit_p.y <= -half_h)) && t_s < closest_t {
 					closest_t = t_s;
@@ -187,7 +203,16 @@ fn raycast_capsule(radius: f32, height: f32, pose: &Pose, ray: &Ray) -> Option<R
 fn raycast_cylinder(radius: f32, half_h: f32, pose: &Pose, ray: &Ray) -> Option<RaycastHit> {
 	let p = pose.inverse_transform_point(ray.origin);
 	let d = pose.orientation.conjugate() * ray.direction;
-	let mut closest_t = ray.max_distance + 1.0;
+	if p.y >= -half_h && p.y <= half_h && (p.x * p.x + p.z * p.z) <= radius * radius {
+		return Some(RaycastHit {
+			position: ray.origin,
+			normal: -ray.direction,
+			distance: 0.0,
+			body: None,
+		});
+	}
+
+	let mut closest_t = f32::INFINITY;
 	let mut local_norm = Vec3::Y;
 	let mut hit_any = false;
 
@@ -199,7 +224,7 @@ fn raycast_cylinder(radius: f32, half_h: f32, pose: &Pose, ray: &Ray) -> Option<
 		if discr >= 0.0 {
 			let sqrt_d = discr.sqrt();
 			for t_cand in [(-b - sqrt_d) / a, (-b + sqrt_d) / a] {
-				if t_cand > 0.0 && t_cand <= ray.max_distance {
+				if t_cand >= 0.0 && t_cand <= ray.max_distance {
 					let y_at_hit = d.y * t_cand + p.y;
 					if y_at_hit >= -half_h && y_at_hit <= half_h && t_cand < closest_t {
 						closest_t = t_cand;
@@ -215,7 +240,7 @@ fn raycast_cylinder(radius: f32, half_h: f32, pose: &Pose, ray: &Ray) -> Option<
 	if d.y.abs() > 1e-7 {
 		for cap_y in [half_h, -half_h] {
 			let t_cap = (cap_y - p.y) / d.y;
-			if t_cap > 0.0 && t_cap <= ray.max_distance && t_cap < closest_t {
+			if t_cap >= 0.0 && t_cap <= ray.max_distance && t_cap < closest_t {
 				let x_hit = d.x * t_cap + p.x;
 				let z_hit = d.z * t_cap + p.z;
 				if x_hit * x_hit + z_hit * z_hit <= radius * radius {
@@ -250,13 +275,25 @@ fn raycast_cone(radius: f32, height: f32, pose: &Pose, ray: &Ray) -> Option<Rayc
 	let k = radius / height;
 	let k2 = k * k;
 
-	let mut closest_t = ray.max_distance + 1.0;
+	if p.y >= y_base && p.y <= y_apex {
+		let r_at_y = k * (y_apex - p.y);
+		if p.x * p.x + p.z * p.z <= r_at_y * r_at_y {
+			return Some(RaycastHit {
+				position: ray.origin,
+				normal: -ray.direction,
+				distance: 0.0,
+				body: None,
+			});
+		}
+	}
+
+	let mut closest_t = f32::INFINITY;
 	let mut local_norm = Vec3::Y;
 	let mut hit_any = false;
 
 	if d.y.abs() > 1e-7 {
 		let t_base = (y_base - p.y) / d.y;
-		if t_base > 0.0 && t_base <= ray.max_distance && t_base < closest_t {
+		if t_base >= 0.0 && t_base <= ray.max_distance && t_base < closest_t {
 			let x_hit = d.x * t_base + p.x;
 			let z_hit = d.z * t_base + p.z;
 			if x_hit * x_hit + z_hit * z_hit <= radius * radius {
@@ -273,7 +310,7 @@ fn raycast_cone(radius: f32, height: f32, pose: &Pose, ray: &Ray) -> Option<Rayc
 	let c = p.x * p.x + p.z * p.z - k2 * delta_y * delta_y;
 
 	let mut check_t = |t_cand: f32| {
-		if t_cand > 0.0 && t_cand <= ray.max_distance && t_cand < closest_t {
+		if t_cand >= 0.0 && t_cand <= ray.max_distance && t_cand < closest_t {
 			let y_hit = d.y * t_cand + p.y;
 			if y_hit >= y_base && y_hit <= y_apex {
 				closest_t = t_cand;
@@ -408,7 +445,7 @@ fn raycast_static_mesh(mesh: &StaticMeshData, pose: &Pose, ray: &Ray) -> Option<
 	let mut hit_any = false;
 	mesh.query_triangles(&local_aabb, |tri| {
 		if let Some((t, n)) = raycast_triangle_local(tri, local_origin, local_dir, closest_t)
-			&& t < closest_t
+			&& (!hit_any || t < closest_t)
 		{
 			closest_t = t;
 			best_norm = n;
@@ -438,7 +475,7 @@ fn raycast_heightfield(hf: &HeightfieldData, pose: &Pose, ray: &Ray) -> Option<R
 	let mut hit_any = false;
 	hf.query_triangles(&local_aabb, |tri| {
 		if let Some((t, n)) = raycast_triangle_local(tri, local_origin, local_dir, closest_t)
-			&& t < closest_t
+			&& (!hit_any || t < closest_t)
 		{
 			closest_t = t;
 			best_norm = n;

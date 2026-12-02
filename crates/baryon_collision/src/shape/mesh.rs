@@ -189,9 +189,14 @@ impl StaticMeshData {
 		let mut stack = [0u32; 128];
 		let mut sp = 1usize;
 		stack[0] = 0u32;
-		while sp > 0 {
-			sp -= 1;
-			let node_idx = stack[sp];
+		let mut overflow: Vec<u32> = Vec::new();
+		while sp > 0 || !overflow.is_empty() {
+			let node_idx = if let Some(top) = overflow.pop() {
+				top
+			} else {
+				sp -= 1;
+				stack[sp]
+			};
 			let node = &self.nodes[node_idx as usize];
 			if !node.bounds.intersects(target_aabb) {
 				continue;
@@ -204,10 +209,15 @@ impl StaticMeshData {
 						callback(&td.tri, td.active_edges);
 					}
 				}
-			} else if sp + 2 <= stack.len() {
-				stack[sp] = node.left_first;
-				stack[sp + 1] = node.left_first + 1;
-				sp += 2;
+			} else {
+				for child in [node.left_first, node.left_first + 1] {
+					if sp < stack.len() && overflow.is_empty() {
+						stack[sp] = child;
+						sp += 1;
+					} else {
+						overflow.push(child);
+					}
+				}
 			}
 		}
 	}

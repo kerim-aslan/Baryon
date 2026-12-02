@@ -2,14 +2,16 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::body::BodyView;
+use crate::joint::Joint;
 use crate::storage::BodyStorage;
 use crate::world::{ContactFilter, ContactFilterContext};
 use baryon_collision::{DynamicBvh, NarrowPhase, Shape};
-use baryon_core::{BodyHandle, BodyPairKey, BodyType, LockAxis, Motion, PhysicsConstants};
+use baryon_core::{BodyHandle, BodyPairKey, BodyType, JointHandle, LockAxis, Motion, PhysicsConstants};
 use baryon_math::{Aabb, Pose, Quat, Vec3, integrate_quat_delta, try_normalize_vec3};
 use core::f32::consts::FRAC_PI_2;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
+use slotmap::{SecondaryMap, SlotMap};
 
 struct CcdUpdate {
 	dense: usize,
@@ -78,6 +80,8 @@ fn compute_ccd_update(
 	dense: usize,
 	storage: &BodyStorage,
 	bvh: &DynamicBvh<BodyHandle>,
+	joints: &SlotMap<JointHandle, Joint>,
+	body_to_joints: &SecondaryMap<BodyHandle, Vec<JointHandle>>,
 	acceleration_field: Vec3,
 	delta_time: f32,
 	contact_filter: Option<&dyn ContactFilter>,
@@ -156,6 +160,19 @@ fn compute_ccd_update(
 	bvh.query_aabb(&sweep_aabb, |obstacle| {
 		if obstacle == h {
 			return;
+		}
+		if let Some(jlist) = body_to_joints.get(h) {
+			for &jh in jlist {
+				if let Some(j) = joints.get(jh)
+					&& j.common.is_enabled
+					&& !j.common.is_broken
+					&& !j.common.collide_connected
+					&& ((j.common.body_a == h && j.common.body_b == obstacle)
+						|| (j.common.body_a == obstacle && j.common.body_b == h))
+				{
+					return;
+				}
+			}
 		}
 		let Some(obs) = storage.view(obstacle) else {
 			return;
@@ -331,7 +348,7 @@ fn compute_ccd_update(
 		if locked.contains(LockAxis::LINEAR_Z) {
 			new_vel.z = 0.0;
 		}
-		let new_pos = body.pose.position + new_vel * safe_time;
+		let new_pos = body.pose.position + eff_lin_a * safe_time;
 		let new_orientation = integrate_quat_delta(body.pose.orientation, eff_ang_a * safe_time);
 		Some(CcdUpdate {
 			dense,
@@ -344,11 +361,14 @@ fn compute_ccd_update(
 	}
 }
 
+#[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(feature = "parallel"), allow(unused_variables))]
 pub(crate) fn apply_ccd_pass(
 	storage: &mut BodyStorage,
 	dynamic_handles: &[BodyHandle],
 	bvh: &DynamicBvh<BodyHandle>,
+	joints: &SlotMap<JointHandle, Joint>,
+	body_to_joints: &SecondaryMap<BodyHandle, Vec<JointHandle>>,
 	acceleration_field: Vec3,
 	delta_time: f32,
 	contact_filter: Option<&dyn ContactFilter>,
@@ -379,21 +399,53 @@ pub(crate) fn apply_ccd_pass(
 		candidates
 			.par_iter()
 			.filter_map(|&(h, d)| {
-				compute_ccd_update(h, d, storage, bvh, acceleration_field, delta_time, contact_filter)
+				compute_ccd_update(
+					h,
+					d,
+					storage,
+					bvh,
+					joints,
+					body_to_joints,
+					acceleration_field,
+					delta_time,
+					contact_filter,
+				)
 			})
 			.collect()
 	} else {
 		candidates
 			.iter()
 			.filter_map(|&(h, d)| {
-				compute_ccd_update(h, d, storage, bvh, acceleration_field, delta_time, contact_filter)
+				compute_ccd_update(
+					h,
+					d,
+					storage,
+					bvh,
+					joints,
+					body_to_joints,
+					acceleration_field,
+					delta_time,
+					contact_filter,
+				)
 			})
 			.collect()
 	};
 	#[cfg(not(feature = "parallel"))]
 	let updates: Vec<CcdUpdate> = candidates
 		.iter()
-		.filter_map(|&(h, d)| compute_ccd_update(h, d, storage, bvh, acceleration_field, delta_time, contact_filter))
+		.filter_map(|&(h, d)| {
+			compute_ccd_update(
+				h,
+				d,
+				storage,
+				bvh,
+				joints,
+				body_to_joints,
+				acceleration_field,
+				delta_time,
+				contact_filter,
+			)
+		})
 		.collect();
 
 	if updates.is_empty() {

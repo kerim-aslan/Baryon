@@ -66,13 +66,7 @@ impl PhysicsWorld {
 				hits.push(hit);
 			}
 		});
-		hits.sort_by(|a, b| {
-			if (a.distance - b.distance).abs() < 1e-6 {
-				a.body.cmp(&b.body)
-			} else {
-				a.distance.total_cmp(&b.distance)
-			}
-		});
+		hits.sort_by(|a, b| a.distance.total_cmp(&b.distance).then_with(|| a.body.cmp(&b.body)));
 		hits
 	}
 
@@ -112,7 +106,7 @@ impl PhysicsWorld {
 	/// Returns sorted handles of all bodies overlapping an oriented box.
 	#[must_use]
 	pub fn overlap_box(&self, center: Vec3, half_extents: Vec3, orientation: Quat, layer_mask: u32) -> Vec<BodyHandle> {
-		if !half_extents.is_finite() || (half_extents.x <= 0.0 && half_extents.y <= 0.0 && half_extents.z <= 0.0) {
+		if !half_extents.is_finite() || (half_extents.x <= 0.0 || half_extents.y <= 0.0 || half_extents.z <= 0.0) {
 			return Vec::new();
 		}
 		self.overlap_shape(

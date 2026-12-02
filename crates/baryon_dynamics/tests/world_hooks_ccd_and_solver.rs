@@ -3,7 +3,7 @@
 
 //! Integration tests for contact filter/modify hooks, CCD edge cases, and solver scaling.
 
-use baryon_collision::{CompoundChild, Shape, StaticMeshData};
+use baryon_collision::{CompoundChild, HeightfieldData, Shape, StaticMeshData};
 use baryon_core::{BodyHandle, BodyPairKey, BodyType, LockAxis};
 use baryon_dynamics::{
 	BodyDesc, CollisionEvent, ContactFilter, ContactFilterContext, ContactModify, ContactModifyContext, JointDesc,
@@ -437,4 +437,232 @@ fn thin_plate_ccd_and_body_mut_swap_remove_consistency() {
 		world.step(1.0 / 60.0);
 	}
 	assert!(world.body(plate).unwrap().pose.position.y > 0.0);
+}
+
+#[test]
+fn compound_collides_with_static_mesh_and_heightfield() {
+	let verts = vec![
+		Vec3::new(-5.0, 0.0, -5.0),
+		Vec3::new(5.0, 0.0, -5.0),
+		Vec3::new(5.0, 0.0, 5.0),
+		Vec3::new(-5.0, 0.0, 5.0),
+	];
+	let mesh = Arc::new(StaticMeshData::new(&verts, &[0, 2, 1, 0, 3, 2]).unwrap());
+	let compound = Shape::compound(vec![
+		CompoundChild::new(
+			Shape::Sphere { radius: 0.4 },
+			Pose::from_position(Vec3::new(-0.4, 0.0, 0.0)),
+		),
+		CompoundChild::new(
+			Shape::Sphere { radius: 0.4 },
+			Pose::from_position(Vec3::new(0.4, 0.0, 0.0)),
+		),
+	]);
+
+	let mut world_mesh = PhysicsWorld::new();
+	world_mesh.set_acceleration_field(Vec3::new(0.0, -9.81, 0.0));
+	world_mesh
+		.create_body(BodyDesc {
+			shape: Shape::StaticMesh(mesh),
+			body_type: BodyType::Static,
+			..Default::default()
+		})
+		.unwrap();
+	let b_mesh = world_mesh
+		.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(0.0, 1.0, 0.0)),
+			shape: compound.clone(),
+			..Default::default()
+		})
+		.unwrap();
+	for _ in 0..90 {
+		world_mesh.step(1.0 / 60.0);
+	}
+	let y_mesh = world_mesh.body(b_mesh).unwrap().pose.position.y;
+	assert!(
+		y_mesh > 0.25 && y_mesh < 0.65,
+		"compound fell through StaticMesh: y={y_mesh}"
+	);
+
+	let hf = Arc::new(HeightfieldData::new(5, 5, 2.0, vec![0.0; 25], true));
+	let mut world_hf = PhysicsWorld::new();
+	world_hf.set_acceleration_field(Vec3::new(0.0, -9.81, 0.0));
+	world_hf
+		.create_body(BodyDesc {
+			shape: Shape::Heightfield(hf),
+			body_type: BodyType::Static,
+			..Default::default()
+		})
+		.unwrap();
+	let b_hf = world_hf
+		.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(0.0, 1.0, 0.0)),
+			shape: compound,
+			..Default::default()
+		})
+		.unwrap();
+	for _ in 0..90 {
+		world_hf.step(1.0 / 60.0);
+	}
+	let y_hf = world_hf.body(b_hf).unwrap().pose.position.y;
+	assert!(
+		y_hf > 0.25 && y_hf < 0.65,
+		"compound fell through Heightfield: y={y_hf}"
+	);
+}
+
+#[test]
+fn substepping_applies_full_external_force_across_substeps() {
+	let mut world = PhysicsWorld::new();
+	let mut settings = *world.settings();
+	settings.set_substepping(true);
+	settings.substep_count = 4;
+	world.set_settings(settings);
+	world.set_acceleration_field(Vec3::ZERO);
+
+	let body = world
+		.create_body(BodyDesc {
+			mass: 2.0,
+			linear_damping: 0.0,
+			..Default::default()
+		})
+		.unwrap();
+	world
+		.body_mut(body)
+		.unwrap()
+		.apply_force(Vec3::new(120.0, 0.0, 0.0))
+		.unwrap();
+	world.step(1.0 / 60.0);
+
+	// Expected dv = (F / m) * dt = (120 / 2) * (1/60) = 1.0 m/s across all 4 substeps.
+	let vx = world.body(body).unwrap().motion.linear_velocity.x;
+	assert!((vx - 1.0).abs() < 1e-3, "expected vx ~= 1.0 under 4 substeps, got {vx}");
+}
+
+#[test]
+fn dynamic_trigger_across_islands_does_not_corrupt_floor_contact() {
+	let mut world = PhysicsWorld::new();
+	world.set_acceleration_field(Vec3::new(0.0, -9.81, 0.0));
+	world
+		.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(0.0, -0.5, 0.0)),
+			shape: Shape::Box {
+				half_extents: Vec3::new(10.0, 0.5, 10.0),
+			},
+			body_type: BodyType::Static,
+			..Default::default()
+		})
+		.unwrap();
+	let solid = world
+		.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(0.0, 0.5, 0.0)),
+			shape: Shape::Box {
+				half_extents: Vec3::splat(0.5),
+			},
+			..Default::default()
+		})
+		.unwrap();
+	let _trigger = world
+		.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(0.0, 0.5, 0.0)),
+			shape: Shape::Sphere { radius: 0.6 },
+			is_trigger: true,
+			gravity_scale: 0.0,
+			..Default::default()
+		})
+		.unwrap();
+
+	for _ in 0..60 {
+		world.step(1.0 / 60.0);
+	}
+	let y = world.body(solid).unwrap().pose.position.y;
+	assert!(
+		y > 0.45 && y < 0.55,
+		"trigger overlap corrupted solid floor support: y={y}"
+	);
+}
+
+#[test]
+fn speculative_contact_does_not_halt_body_in_mid_air() {
+	let mut world = PhysicsWorld::new();
+	let mut settings = *world.settings();
+	settings.set_speculative_contacts(true);
+	settings.max_speculative_distance = 0.5;
+	world.set_settings(settings);
+	world.set_acceleration_field(Vec3::ZERO);
+
+	world
+		.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(0.0, -0.5, 0.0)),
+			shape: Shape::Box {
+				half_extents: Vec3::new(10.0, 0.5, 10.0),
+			},
+			body_type: BodyType::Static,
+			..Default::default()
+		})
+		.unwrap();
+	// Start 0.3m above floor (within max_speculative_distance=0.5) moving down slowly at -1 m/s.
+	let ball = world
+		.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(0.0, 0.8, 0.0)),
+			shape: Shape::Sphere { radius: 0.5 },
+			linear_velocity: Vec3::new(0.0, -1.0, 0.0),
+			linear_damping: 0.0,
+			..Default::default()
+		})
+		.unwrap();
+
+	world.step(1.0 / 60.0);
+	let vy = world.body(ball).unwrap().motion.linear_velocity.y;
+	assert!(vy < -0.9, "speculative contact halted body in mid-air: vy={vy}");
+}
+
+#[test]
+fn ccd_respects_joint_collide_connected_false_and_kinematic_initial_velocity() {
+	let mut world = PhysicsWorld::new();
+	world.set_acceleration_field(Vec3::ZERO);
+
+	let kin = world
+		.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(0.0, 5.0, 0.0)),
+			body_type: BodyType::Kinematic,
+			linear_velocity: Vec3::new(6.0, 0.0, 0.0),
+			..Default::default()
+		})
+		.unwrap();
+	assert_eq!(
+		world.body(kin).unwrap().motion.linear_velocity,
+		Vec3::new(6.0, 0.0, 0.0)
+	);
+
+	let wall = world
+		.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(1.0, 0.0, 0.0)),
+			shape: Shape::Box {
+				half_extents: Vec3::new(0.1, 2.0, 2.0),
+			},
+			body_type: BodyType::Static,
+			..Default::default()
+		})
+		.unwrap();
+	let bullet = world
+		.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(-0.5, 0.0, 0.0)),
+			shape: Shape::Sphere { radius: 0.2 },
+			linear_velocity: Vec3::new(200.0, 0.0, 0.0),
+			use_ccd: true,
+			..Default::default()
+		})
+		.unwrap();
+	let jh = world
+		.create_joint(JointDesc::spring(wall, bullet, 1.5, 0.0, 0.0))
+		.unwrap();
+	world.joint_mut(jh).unwrap().set_collide_connected(false);
+
+	world.step(1.0 / 60.0);
+	assert!(
+		world.body(bullet).unwrap().pose.position.x > 1.5,
+		"CCD should ignore joint-connected obstacle when collide_connected=false"
+	);
+	assert!(world.body(kin).unwrap().pose.position.x > 0.05);
 }

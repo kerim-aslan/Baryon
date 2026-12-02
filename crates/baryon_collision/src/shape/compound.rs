@@ -72,6 +72,9 @@ pub(super) fn compute_inertia(children: &[CompoundChild], total_mass: f32) -> Ma
 		} else {
 			total_mass / (children.len() as f32)
 		};
+		if m_i <= 1e-12 {
+			continue;
+		}
 		let i_local = child.shape.compute_inertia_tensor(m_i);
 		let r = child.local_pose.orientation_matrix();
 		let i_rot = r * i_local * r.transpose();

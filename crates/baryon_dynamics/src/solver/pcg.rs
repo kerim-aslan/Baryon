@@ -42,7 +42,9 @@ pub(super) fn solve_ball_socket_velocity_pcg(
 			bb.inv_inertia,
 			r_b,
 		);
-		let k_reg = k_mat + Mat3::from_diagonal(Vec3::splat(1e-7));
+		let diag_scale = k_mat.x_axis.x.abs().max(k_mat.y_axis.y.abs()).max(k_mat.z_axis.z.abs());
+		let reg = (diag_scale * 1e-6).max(1e-12);
+		let k_reg = k_mat + Mat3::from_diagonal(Vec3::splat(reg));
 		if let Some(inv_k) = try_inverse_mat3(k_reg) {
 			items.push(PcgBs {
 				j_idx,
@@ -207,7 +209,7 @@ pub(super) fn solve_distance_velocity_pcg(
 			+ dir_inv_mass(bb.inv_mass_vec, u)
 			+ (ba.inv_inertia * r_a_u).dot(r_a_u)
 			+ (bb.inv_inertia * r_b_u).dot(r_b_u);
-		if k_diag > 1e-7 {
+		if k_diag > 1e-12 {
 			items.push(PcgDist {
 				j_idx,
 				ia,
@@ -216,7 +218,7 @@ pub(super) fn solve_distance_velocity_pcg(
 				r_b,
 				u,
 				k_diag,
-				inv_k_diag: (k_diag + 1e-7).recip(),
+				inv_k_diag: (k_diag * (1.0 + 1e-7)).recip(),
 			});
 		}
 	}
@@ -368,7 +370,9 @@ pub(super) fn solve_ball_socket_position_pcg(
 			bb.inv_inertia,
 			r_b,
 		);
-		let k_reg = k_mat + Mat3::from_diagonal(Vec3::splat(1e-7));
+		let diag_scale = k_mat.x_axis.x.abs().max(k_mat.y_axis.y.abs()).max(k_mat.z_axis.z.abs());
+		let reg = (diag_scale * 1e-6).max(1e-12);
+		let k_reg = k_mat + Mat3::from_diagonal(Vec3::splat(reg));
 		if let Some(inv_k) = try_inverse_mat3(k_reg) {
 			items.push(PcgBsNgs {
 				ia,
@@ -530,7 +534,7 @@ pub(super) fn solve_distance_position_pcg(
 			+ dir_inv_mass(bb.inv_mass_vec, u)
 			+ (ba.inv_inertia * r_a_u).dot(r_a_u)
 			+ (bb.inv_inertia * r_b_u).dot(r_b_u);
-		if k_diag > 1e-7 {
+		if k_diag > 1e-12 {
 			items.push(PcgDistNgs {
 				ia,
 				ib,
@@ -539,7 +543,7 @@ pub(super) fn solve_distance_position_pcg(
 				u,
 				pos_error: dist - target_distance,
 				k_diag,
-				inv_k_diag: (k_diag + 1e-7).recip(),
+				inv_k_diag: (k_diag * (1.0 + 1e-7)).recip(),
 			});
 		}
 	}

@@ -197,12 +197,12 @@ fn solve_contact_normal_pair_block_core(
 	let (i0, i1) = indices;
 	let p0 = pts[i0];
 	let p1 = pts[i1];
-	let bias0 = if use_bias || p0.velocity_bias > 0.0 {
+	let bias0 = if use_bias || p0.velocity_bias != 0.0 {
 		p0.velocity_bias
 	} else {
 		0.0
 	};
-	let bias1 = if use_bias || p1.velocity_bias > 0.0 {
+	let bias1 = if use_bias || p1.velocity_bias != 0.0 {
 		p1.velocity_bias
 	} else {
 		0.0
@@ -349,7 +349,7 @@ fn solve_contact_velocity_core(
 		if solved_mask[idx] || pt.normal_mass <= 0.0 {
 			continue;
 		}
-		let bias = if use_bias || pt.velocity_bias > 0.0 {
+		let bias = if use_bias || pt.velocity_bias != 0.0 {
 			pt.velocity_bias
 		} else {
 			0.0
