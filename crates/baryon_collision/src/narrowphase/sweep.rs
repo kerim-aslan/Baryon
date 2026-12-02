@@ -50,6 +50,10 @@ impl NarrowPhase {
 			return best;
 		}
 
+		if matches!(shape_a, Shape::StaticMesh(_) | Shape::Heightfield(_)) {
+			return None;
+		}
+
 		if let Shape::StaticMesh(mesh_b) = shape_b {
 			return sweep_against_triangles(shape_a, start_pose_a, dir, max_distance, pose_b, |qaabb, cb| {
 				mesh_b.query_triangles(qaabb, cb)

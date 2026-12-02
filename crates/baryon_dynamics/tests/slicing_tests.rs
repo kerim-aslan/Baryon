@@ -523,3 +523,59 @@ fn slicing_showcase_five_consecutive_slices_stay_stable_and_finite() {
 		}
 	}
 }
+
+#[test]
+fn slice_body_wakes_joint_connected_sleeping_partner() {
+	let mut world = PhysicsWorld::new();
+	world.set_acceleration_field(Vec3::new(0.0, -9.81, 0.0));
+	let mut settings = *world.settings();
+	settings.set_sleeping(true);
+	settings.time_to_sleep = 0.2;
+	world.set_settings(settings);
+
+	world
+		.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(0.0, -0.5, 0.0)),
+			shape: Shape::Box {
+				half_extents: Vec3::new(10.0, 0.5, 10.0),
+			},
+			body_type: BodyType::Static,
+			..Default::default()
+		})
+		.unwrap();
+
+	let target = world
+		.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(-2.0, 0.5, 0.0)),
+			shape: Shape::Box {
+				half_extents: Vec3::splat(0.5),
+			},
+			..Default::default()
+		})
+		.unwrap();
+	let partner = world
+		.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(2.0, 0.5, 0.0)),
+			shape: Shape::Box {
+				half_extents: Vec3::splat(0.5),
+			},
+			..Default::default()
+		})
+		.unwrap();
+	let jh = world.create_joint(JointDesc::distance(target, partner, 4.0)).unwrap();
+
+	for _ in 0..90 {
+		world.step(1.0 / 60.0);
+	}
+	assert!(world.body(target).unwrap().is_sleeping());
+	assert!(world.body(partner).unwrap().is_sleeping());
+
+	let cut = Plane::try_from_point_normal(Vec3::new(-2.0, 0.5, 0.0), Vec3::X).unwrap();
+	let res = world.slice_body(target, cut, SliceOptions::default()).unwrap().unwrap();
+	assert!(!world.body(partner).unwrap().is_sleeping());
+	assert!(world.joint(jh).is_ok());
+	assert!(
+		world.joint(jh).unwrap().common.body_a == res.positive_body
+			|| world.joint(jh).unwrap().common.body_a == res.negative_body
+	);
+}

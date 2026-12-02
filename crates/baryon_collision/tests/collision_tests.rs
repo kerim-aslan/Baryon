@@ -569,3 +569,31 @@ fn serde_roundtrip() {
 		sweep_hit
 	);
 }
+
+#[test]
+fn terrain_overlap_and_sweep_as_first_shape_are_guarded() {
+	let mesh = Shape::StaticMesh(Arc::new(
+		StaticMeshData::new(
+			&[
+				Vec3::new(-1.0, 0.0, -1.0),
+				Vec3::new(1.0, 0.0, -1.0),
+				Vec3::new(0.0, 0.0, 1.0),
+			],
+			&[0, 1, 2],
+		)
+		.unwrap(),
+	));
+	let hf = Shape::Heightfield(Arc::new(HeightfieldData::new(2, 2, 2.0, vec![0.0; 4], true)));
+	let sphere = Shape::Sphere { radius: 0.4 };
+
+	assert!(!NarrowPhase::test_overlap(
+		&mesh,
+		&Pose::IDENTITY,
+		&mesh,
+		&Pose::IDENTITY
+	));
+	assert!(!NarrowPhase::test_overlap(&mesh, &Pose::IDENTITY, &hf, &Pose::IDENTITY));
+	assert!(!NarrowPhase::test_overlap(&hf, &Pose::IDENTITY, &mesh, &Pose::IDENTITY));
+	assert!(NarrowPhase::sweep_shape(&mesh, &Pose::IDENTITY, Vec3::Y, 2.0, &sphere, &Pose::IDENTITY).is_none());
+	assert!(NarrowPhase::sweep_shape(&hf, &Pose::IDENTITY, Vec3::Y, 2.0, &sphere, &Pose::IDENTITY).is_none());
+}

@@ -292,6 +292,18 @@ impl PhysicsWorld {
 		self.last_step_profile = StepProfile::default();
 	}
 
+	pub(super) fn insert_body_record(&mut self, record: BodyRecord) -> BodyHandle {
+		let world_aabb = record.collider.world_aabb(&record.pose);
+		let handle = self.storage.insert(record);
+		if let Some(dense) = self.storage.dense_index(handle) {
+			self.storage.colliders[dense].tree_node = Some(self.bvh.insert_leaf(handle, &world_aabb));
+		}
+		self.body_to_joints.insert(handle, Vec::new());
+		self.ordered_handles_dirty = true;
+		self.dynamic_handles_dirty = true;
+		handle
+	}
+
 	/// Spawns a new rigid body described by `desc` and returns its generational [`BodyHandle`].
 	///
 	/// # Errors
@@ -307,15 +319,7 @@ impl PhysicsWorld {
 			return Err(PhysicsError::CapacityExceeded);
 		}
 		let record = BodyRecord::from_desc(desc)?;
-		let world_aabb = record.collider.world_aabb(&record.pose);
-		let handle = self.storage.insert(record);
-		if let Some(dense) = self.storage.dense_index(handle) {
-			self.storage.colliders[dense].tree_node = Some(self.bvh.insert_leaf(handle, &world_aabb));
-		}
-		self.body_to_joints.insert(handle, Vec::new());
-		self.ordered_handles_dirty = true;
-		self.dynamic_handles_dirty = true;
-		Ok(handle)
+		Ok(self.insert_body_record(record))
 	}
 
 	/// Destroys a body, wakes overlapping/connected islands, and removes attached joints and manifolds.

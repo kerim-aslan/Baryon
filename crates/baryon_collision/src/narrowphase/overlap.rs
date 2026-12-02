@@ -30,6 +30,12 @@ impl NarrowPhase {
 			return false;
 		}
 
+		if matches!(shape_a, Shape::StaticMesh(_) | Shape::Heightfield(_))
+			&& matches!(shape_b, Shape::StaticMesh(_) | Shape::Heightfield(_))
+		{
+			return false;
+		}
+
 		if let Shape::Heightfield(hf_a) = shape_a {
 			return overlap_against_triangles(pose_a, shape_b, pose_b, false, |qaabb, cb| {
 				hf_a.query_triangles(qaabb, cb)

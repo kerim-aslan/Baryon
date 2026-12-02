@@ -9,7 +9,7 @@ use baryon_dynamics::{
 	BodyDesc, CollisionEvent, ContactFilter, ContactFilterContext, ContactModify, ContactModifyContext, JointDesc,
 	PhysicsWorld,
 };
-use baryon_math::{Pose, Vec3};
+use baryon_math::{Pose, Quat, Vec3};
 use std::sync::Arc;
 
 struct RejectOnePair(BodyPairKey);
@@ -665,4 +665,200 @@ fn ccd_respects_joint_collide_connected_false_and_kinematic_initial_velocity() {
 		"CCD should ignore joint-connected obstacle when collide_connected=false"
 	);
 	assert!(world.body(kin).unwrap().pose.position.x > 0.05);
+}
+
+#[test]
+fn sweep_box_rejects_partial_non_positive_extents() {
+	let mut world = PhysicsWorld::new();
+	world
+		.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(5.0, 0.0, 0.0)),
+			shape: Shape::Box {
+				half_extents: Vec3::splat(1.0),
+			},
+			body_type: BodyType::Static,
+			..Default::default()
+		})
+		.unwrap();
+
+	assert!(
+		world
+			.sweep_box(
+				Vec3::ZERO,
+				Vec3::new(1.0, -1.0, 1.0),
+				Quat::IDENTITY,
+				Vec3::X,
+				10.0,
+				u32::MAX
+			)
+			.is_none()
+	);
+	assert!(
+		world
+			.sweep_box(
+				Vec3::ZERO,
+				Vec3::new(1.0, 0.0, 1.0),
+				Quat::IDENTITY,
+				Vec3::X,
+				10.0,
+				u32::MAX
+			)
+			.is_none()
+	);
+	assert!(
+		world
+			.sweep_box(
+				Vec3::ZERO,
+				Vec3::new(0.5, 0.5, 0.5),
+				Quat::IDENTITY,
+				Vec3::X,
+				10.0,
+				u32::MAX
+			)
+			.is_some()
+	);
+}
+
+#[test]
+fn speculative_contact_ignores_gap_in_concave_compound() {
+	let mut world = PhysicsWorld::new();
+	let mut settings = *world.settings();
+	settings.set_speculative_contacts(true);
+	settings.max_speculative_distance = 0.5;
+	world.set_settings(settings);
+	world.set_acceleration_field(Vec3::ZERO);
+
+	// Gate made of two pillars separated by a 2.0 m gap along X (no collider at x = 0).
+	let gate = Shape::compound(vec![
+		CompoundChild::new(
+			Shape::Box {
+				half_extents: Vec3::new(0.5, 1.0, 0.5),
+			},
+			Pose::from_position(Vec3::new(-1.5, 0.0, 0.0)),
+		),
+		CompoundChild::new(
+			Shape::Box {
+				half_extents: Vec3::new(0.5, 1.0, 0.5),
+			},
+			Pose::from_position(Vec3::new(1.5, 0.0, 0.0)),
+		),
+	]);
+	world
+		.create_body(BodyDesc {
+			pose: Pose::IDENTITY,
+			shape: gate,
+			body_type: BodyType::Static,
+			..Default::default()
+		})
+		.unwrap();
+
+	let ball = world
+		.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(0.0, 0.0, 0.85)),
+			shape: Shape::Sphere { radius: 0.4 },
+			linear_velocity: Vec3::new(0.0, 0.0, -5.0),
+			linear_damping: 0.0,
+			..Default::default()
+		})
+		.unwrap();
+
+	for _ in 0..30 {
+		world.step(1.0 / 60.0);
+	}
+	let v = world.body(ball).unwrap();
+	assert!(
+		v.pose.position.z < -0.5,
+		"ball hit phantom speculative contact in compound gap: z={}",
+		v.pose.position.z
+	);
+	assert!(
+		(v.motion.linear_velocity.z - (-5.0)).abs() < 1e-3,
+		"velocity altered in empty gap: {:?}",
+		v.motion.linear_velocity
+	);
+}
+
+#[test]
+fn wake_invariants_for_body_type_position_and_joint_collide_connected() {
+	let mut world = PhysicsWorld::new();
+	world.set_acceleration_field(Vec3::new(0.0, -9.81, 0.0));
+	let mut settings = *world.settings();
+	settings.set_sleeping(true);
+	settings.time_to_sleep = 0.2;
+	world.set_settings(settings);
+
+	let floor = world
+		.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(0.0, -0.5, 0.0)),
+			shape: Shape::Box {
+				half_extents: Vec3::new(5.0, 0.5, 5.0),
+			},
+			body_type: BodyType::Static,
+			..Default::default()
+		})
+		.unwrap();
+	let cube = world
+		.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(0.0, 0.5, 0.0)),
+			shape: Shape::Box {
+				half_extents: Vec3::splat(0.5),
+			},
+			..Default::default()
+		})
+		.unwrap();
+
+	for _ in 0..90 {
+		world.step(1.0 / 60.0);
+	}
+	assert!(world.body(cube).unwrap().is_sleeping());
+
+	// 1. Converting supporting static floor to dynamic must wake the sleeping cube on top.
+	world.body_mut(floor).unwrap().set_body_type(BodyType::Dynamic);
+	assert!(!world.body(cube).unwrap().is_sleeping());
+	world.body_mut(floor).unwrap().set_body_type(BodyType::Static);
+
+	for _ in 0..90 {
+		world.step(1.0 / 60.0);
+	}
+	assert!(world.body(cube).unwrap().is_sleeping());
+
+	// 2. Moving a distant static obstacle onto the sleeping cube must wake it.
+	let mover = world
+		.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(20.0, 0.5, 0.0)),
+			shape: Shape::Box {
+				half_extents: Vec3::splat(0.4),
+			},
+			body_type: BodyType::Static,
+			..Default::default()
+		})
+		.unwrap();
+	world
+		.body_mut(mover)
+		.unwrap()
+		.set_position(Vec3::new(0.0, 0.5, 0.0))
+		.unwrap();
+	assert!(!world.body(cube).unwrap().is_sleeping());
+	world.destroy_body(mover).unwrap();
+
+	// 3. Toggling collide_connected on a joint between sleeping bodies must wake them.
+	let partner = world
+		.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(3.0, 0.5, 0.0)),
+			shape: Shape::Box {
+				half_extents: Vec3::splat(0.5),
+			},
+			..Default::default()
+		})
+		.unwrap();
+	let jh = world.create_joint(JointDesc::distance(cube, partner, 3.0)).unwrap();
+	for _ in 0..90 {
+		world.step(1.0 / 60.0);
+	}
+	assert!(world.body(cube).unwrap().is_sleeping());
+	assert!(world.body(partner).unwrap().is_sleeping());
+
+	world.joint_mut(jh).unwrap().set_collide_connected(false);
+	assert!(!world.body(cube).unwrap().is_sleeping());
+	assert!(!world.body(partner).unwrap().is_sleeping());
 }

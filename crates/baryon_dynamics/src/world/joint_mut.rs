@@ -47,6 +47,8 @@ impl<'a> JointMut<'a> {
 	/// Sets whether the two connected bodies may collide with each other.
 	pub fn set_collide_connected(&mut self, collide_connected: bool) {
 		self.joint.common.collide_connected = collide_connected;
+		let (a, b) = (self.joint.common.body_a, self.joint.common.body_b);
+		self.wake_endpoints(a, b);
 	}
 
 	/// Sets maximum reaction force (N) and torque (N·m) before breakage.

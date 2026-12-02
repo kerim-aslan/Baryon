@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::PhysicsWorld;
-use crate::body::BodyDesc;
+use crate::body::{BodyDesc, BodyRecord};
 use baryon_collision::{SliceGeometryLimits, SlicePiece, slice_shape};
 use baryon_core::{BodyHandle, BodyType, JointHandle, PhysicsError};
 use baryon_math::{Plane, Pose, Vec3, try_normalize_vec3};
@@ -196,8 +196,29 @@ impl PhysicsWorld {
 			locked_axes: old_state.locked_axes,
 		};
 
+		let pos_desc = make_desc(pos_world_pos, sliced.positive.shape.clone(), pos_mass, pos_vel);
+		let neg_desc = make_desc(neg_world_pos, sliced.negative.shape.clone(), neg_mass, neg_vel);
+
+		// Validate and construct both records before mutating world state so slice_body is atomic on error.
+		let mut pos_record = BodyRecord::from_desc(pos_desc)?;
+		let mut neg_record = BodyRecord::from_desc(neg_desc)?;
+
+		for (rec, unit_i, mass) in [
+			(&mut pos_record, sliced.positive.unit_inertia, pos_mass),
+			(&mut neg_record, sliced.negative.unit_inertia, neg_mass),
+		] {
+			let exact_i = unit_i * mass;
+			if rec.mass_props.set_local_inertia(exact_i).is_ok() {
+				let st = rec.state;
+				let orient = rec.pose.orientation;
+				rec.mass_props
+					.update_world_inertia(orient, st.body_type, st.locked_axes);
+			}
+			rec.state.ccd_motion_threshold = old_state.ccd_motion_threshold;
+		}
+
 		// Detach joints scheduled for reattachment BEFORE destroying the original body.
-		let mut joints_to_reattach: Vec<(JointHandle, bool, bool)> = Vec::new();
+		let mut joints_to_reattach: Vec<(JointHandle, bool, bool, BodyHandle)> = Vec::new();
 		if options.joint_policy == SliceJointPolicy::ReattachOrBreak
 			&& let Some(jlist) = self.body_to_joints.get_mut(handle)
 		{
@@ -205,13 +226,13 @@ impl PhysicsWorld {
 			for jh in jlist.drain(..) {
 				if let Some(j) = self.joints.get(jh) {
 					let is_a = j.common.body_a == handle;
-					let anchor = if is_a {
-						j.common.local_anchor_a
+					let (anchor, other_body) = if is_a {
+						(j.common.local_anchor_a, j.common.body_b)
 					} else {
-						j.common.local_anchor_b
+						(j.common.local_anchor_b, j.common.body_a)
 					};
 					let on_pos = local_plane.signed_distance(anchor) >= 0.0;
-					joints_to_reattach.push((jh, is_a, on_pos));
+					joints_to_reattach.push((jh, is_a, on_pos, other_body));
 				} else {
 					retained.push(jh);
 				}
@@ -222,30 +243,13 @@ impl PhysicsWorld {
 		// Destroy the original body (also wakes neighboring sleeping islands and cleans up manifolds).
 		self.destroy_body(handle)?;
 
-		let pos_desc = make_desc(pos_world_pos, sliced.positive.shape.clone(), pos_mass, pos_vel);
-		let neg_desc = make_desc(neg_world_pos, sliced.negative.shape.clone(), neg_mass, neg_vel);
+		let positive_body = self.insert_body_record(pos_record);
+		let negative_body = self.insert_body_record(neg_record);
 
-		let positive_body = self.create_body(pos_desc)?;
-		let negative_body = self.create_body(neg_desc)?;
-
-		// Apply exact Mirtich volumetric inertia tensors to both halves.
-		for (bh, unit_i, mass) in [
-			(positive_body, sliced.positive.unit_inertia, pos_mass),
-			(negative_body, sliced.negative.unit_inertia, neg_mass),
-		] {
-			if let Some(d) = self.storage.dense_index(bh) {
-				let exact_i = unit_i * mass;
-				if self.storage.masses[d].set_local_inertia(exact_i).is_ok() {
-					let st = self.storage.states[d];
-					let orient = self.storage.poses[d].orientation;
-					self.storage.masses[d].update_world_inertia(orient, st.body_type, st.locked_axes);
-				}
-				self.storage.states[d].ccd_motion_threshold = old_state.ccd_motion_threshold;
-			}
-		}
-
-		// Re-attach preserved joints to their corresponding half with CoM-shifted local anchors.
-		for (jh, is_a, on_pos) in joints_to_reattach {
+		// Re-attach preserved joints to their corresponding half with CoM-shifted local anchors,
+		// and wake connected partners.
+		let mut joint_wake_seeds: Vec<BodyHandle> = Vec::with_capacity(joints_to_reattach.len());
+		for (jh, is_a, on_pos, other_body) in joints_to_reattach {
 			let (target_body, offset) = if on_pos {
 				(positive_body, sliced.positive.local_offset)
 			} else {
@@ -262,8 +266,16 @@ impl PhysicsWorld {
 				if let Some(list) = self.body_to_joints.get_mut(target_body) {
 					list.push(jh);
 				}
+				joint_wake_seeds.push(other_body);
 			}
 		}
+		super::body_mut::wake_dynamic_island_from_seeds(
+			&mut self.storage,
+			&self.manifolds,
+			&self.joints,
+			&self.body_to_joints,
+			joint_wake_seeds,
+		);
 
 		Ok(Some(SliceResult {
 			positive_body,

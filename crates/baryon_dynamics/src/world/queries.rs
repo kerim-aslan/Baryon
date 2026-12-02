@@ -193,7 +193,7 @@ impl PhysicsWorld {
 		max_distance: f32,
 		layer_mask: u32,
 	) -> Option<SweepHit> {
-		if !half_extents.is_finite() || (half_extents.x <= 0.0 && half_extents.y <= 0.0 && half_extents.z <= 0.0) {
+		if !half_extents.is_finite() || (half_extents.x <= 0.0 || half_extents.y <= 0.0 || half_extents.z <= 0.0) {
 			return None;
 		}
 		self.sweep_shape(

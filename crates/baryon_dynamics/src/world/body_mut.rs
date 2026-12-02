@@ -202,6 +202,12 @@ impl<'a> BodyMut<'a> {
 				}
 			});
 		}
+		let new_query = world_aabb.expanded(Vec3::splat(0.05));
+		self.bvh.query_aabb(&new_query, |other| {
+			if other != self.handle {
+				to_wake.push(other);
+			}
+		});
 		wake_dynamic_island_from_seeds(self.storage, self.manifolds, self.joints, self.body_to_joints, to_wake);
 		let new_node = if let Some(node_idx) = old_node {
 			self.bvh.update_leaf(node_idx, &world_aabb)
@@ -426,9 +432,11 @@ impl<'a> BodyMut<'a> {
 		} else {
 			let m = self.storage.masses[self.dense].mass;
 			self.storage.masses[self.dense].inverse_mass = if m > 0.0 { m.recip() } else { 1.0 };
+			self.wake();
 			self.update_world_inertia();
 		}
 		*self.dynamic_handles_dirty = true;
+		self.wake_neighbors();
 	}
 
 	/// Sets body mass (kg) and proportionally scales the inertia tensor.

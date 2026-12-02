@@ -5,7 +5,17 @@ use super::PairContactSlot;
 use crate::body::BodyView;
 use baryon_collision::{ContactManifold, ContactPoint, NarrowPhase, Shape};
 use baryon_core::{BodyPairKey, BodyType};
-use baryon_math::{Aabb, Vec3, try_normalize_vec3};
+use baryon_math::{Aabb, Pose, Vec3, try_normalize_vec3};
+
+fn flatten_compound<'a>(shape: &'a Shape, pose: Pose, out: &mut Vec<(&'a Shape, Pose)>) {
+	if let Shape::Compound(children) = shape {
+		for c in children.iter() {
+			flatten_compound(&c.shape, pose.compose(&c.local_pose), out);
+		}
+	} else {
+		out.push((shape, pose));
+	}
+}
 
 pub(super) fn try_generate_speculative_contact(
 	pair: BodyPairKey,
@@ -26,87 +36,104 @@ pub(super) fn try_generate_speculative_contact(
 		return;
 	}
 
-	let (mut closest_dist, mut best_pa, mut best_pb, mut found) = (1e9_f32, Vec3::ZERO, Vec3::ZERO, false);
+	let mut comp_a_buf = Vec::new();
+	let single_a = [(&body_a.collider.shape, *body_a.pose)];
+	let sub_a: &[(&Shape, Pose)] = if matches!(body_a.collider.shape, Shape::Compound(_)) {
+		flatten_compound(&body_a.collider.shape, *body_a.pose, &mut comp_a_buf);
+		&comp_a_buf
+	} else {
+		&single_a
+	};
 
-	match (&body_a.collider.shape, &body_b.collider.shape) {
-		(Shape::StaticMesh(mesh_a), _) => {
-			let radius_b = (body_b.collider.local_aabb.max - body_b.collider.local_aabb.min).length() * 0.5;
-			let delta_pos = body_b.motion.linear_velocity * delta_time;
-			let ls = body_a.pose.inverse_transform_point(body_b.pose.position);
-			let le = body_a.pose.inverse_transform_point(body_b.pose.position + delta_pos);
-			let qaabb = Aabb::new(ls.min(le), ls.max(le)).expanded(Vec3::splat(radius_b + 1.0));
-			mesh_a.query_triangles(&qaabb, |tri| {
-				let ts = Shape::Triangle(*tri);
-				let (d, pa, pb) = NarrowPhase::gjk_distance(&ts, body_a.pose, &body_b.collider.shape, body_b.pose);
-				if d < closest_dist {
-					closest_dist = d;
-					best_pa = pa;
-					best_pb = pb;
-					found = true;
+	let mut comp_b_buf = Vec::new();
+	let single_b = [(&body_b.collider.shape, *body_b.pose)];
+	let sub_b: &[(&Shape, Pose)] = if matches!(body_b.collider.shape, Shape::Compound(_)) {
+		flatten_compound(&body_b.collider.shape, *body_b.pose, &mut comp_b_buf);
+		&comp_b_buf
+	} else {
+		&single_b
+	};
+
+	let mut closest = (1e9_f32, Vec3::ZERO, Vec3::ZERO, false);
+
+	for &(sa, ref pa) in sub_a {
+		for &(sb, ref pb) in sub_b {
+			let is_terrain_a = matches!(sa, Shape::StaticMesh(_) | Shape::Heightfield(_));
+			let is_terrain_b = matches!(sb, Shape::StaticMesh(_) | Shape::Heightfield(_));
+			if is_terrain_a && is_terrain_b {
+				continue;
+			}
+			match (sa, sb) {
+				(Shape::StaticMesh(mesh_a), other) => {
+					let radius_b = other.compute_local_aabb().size().length() * 0.5;
+					let delta_pos = body_b.motion.linear_velocity * delta_time;
+					let ls = pa.inverse_transform_point(pb.position);
+					let le = pa.inverse_transform_point(pb.position + delta_pos);
+					let qaabb = Aabb::new(ls.min(le), ls.max(le)).expanded(Vec3::splat(radius_b + 1.0));
+					mesh_a.query_triangles(&qaabb, |tri| {
+						let ts = Shape::Triangle(*tri);
+						let (d, p_a, p_b) = NarrowPhase::gjk_distance(&ts, pa, other, pb);
+						if d < closest.0 {
+							closest = (d, p_a, p_b, true);
+						}
+					});
 				}
-			});
-		}
-		(_, Shape::StaticMesh(mesh_b)) => {
-			let radius_a = (body_a.collider.local_aabb.max - body_a.collider.local_aabb.min).length() * 0.5;
-			let delta_pos = body_a.motion.linear_velocity * delta_time;
-			let ls = body_b.pose.inverse_transform_point(body_a.pose.position);
-			let le = body_b.pose.inverse_transform_point(body_a.pose.position + delta_pos);
-			let qaabb = Aabb::new(ls.min(le), ls.max(le)).expanded(Vec3::splat(radius_a + 1.0));
-			mesh_b.query_triangles(&qaabb, |tri| {
-				let ts = Shape::Triangle(*tri);
-				let (d, pa, pb) = NarrowPhase::gjk_distance(&body_a.collider.shape, body_a.pose, &ts, body_b.pose);
-				if d < closest_dist {
-					closest_dist = d;
-					best_pa = pa;
-					best_pb = pb;
-					found = true;
+				(other, Shape::StaticMesh(mesh_b)) => {
+					let radius_a = other.compute_local_aabb().size().length() * 0.5;
+					let delta_pos = body_a.motion.linear_velocity * delta_time;
+					let ls = pb.inverse_transform_point(pa.position);
+					let le = pb.inverse_transform_point(pa.position + delta_pos);
+					let qaabb = Aabb::new(ls.min(le), ls.max(le)).expanded(Vec3::splat(radius_a + 1.0));
+					mesh_b.query_triangles(&qaabb, |tri| {
+						let ts = Shape::Triangle(*tri);
+						let (d, p_a, p_b) = NarrowPhase::gjk_distance(other, pa, &ts, pb);
+						if d < closest.0 {
+							closest = (d, p_a, p_b, true);
+						}
+					});
 				}
-			});
-		}
-		(Shape::Heightfield(hf_a), _) => {
-			let radius_b = (body_b.collider.local_aabb.max - body_b.collider.local_aabb.min).length() * 0.5;
-			let delta_pos = body_b.motion.linear_velocity * delta_time;
-			let ls = body_a.pose.inverse_transform_point(body_b.pose.position);
-			let le = body_a.pose.inverse_transform_point(body_b.pose.position + delta_pos);
-			let qaabb = Aabb::new(ls.min(le), ls.max(le)).expanded(Vec3::splat(radius_b + 1.0));
-			hf_a.query_triangles(&qaabb, |tri| {
-				let ts = Shape::Triangle(*tri);
-				let (d, pa, pb) = NarrowPhase::gjk_distance(&ts, body_a.pose, &body_b.collider.shape, body_b.pose);
-				if d < closest_dist {
-					closest_dist = d;
-					best_pa = pa;
-					best_pb = pb;
-					found = true;
+				(Shape::Heightfield(hf_a), other) => {
+					let radius_b = other.compute_local_aabb().size().length() * 0.5;
+					let delta_pos = body_b.motion.linear_velocity * delta_time;
+					let ls = pa.inverse_transform_point(pb.position);
+					let le = pa.inverse_transform_point(pb.position + delta_pos);
+					let qaabb = Aabb::new(ls.min(le), ls.max(le)).expanded(Vec3::splat(radius_b + 1.0));
+					hf_a.query_triangles(&qaabb, |tri| {
+						let ts = Shape::Triangle(*tri);
+						let (d, p_a, p_b) = NarrowPhase::gjk_distance(&ts, pa, other, pb);
+						if d < closest.0 {
+							closest = (d, p_a, p_b, true);
+						}
+					});
 				}
-			});
-		}
-		(_, Shape::Heightfield(hf_b)) => {
-			let radius_a = (body_a.collider.local_aabb.max - body_a.collider.local_aabb.min).length() * 0.5;
-			let delta_pos = body_a.motion.linear_velocity * delta_time;
-			let ls = body_b.pose.inverse_transform_point(body_a.pose.position);
-			let le = body_b.pose.inverse_transform_point(body_a.pose.position + delta_pos);
-			let qaabb = Aabb::new(ls.min(le), ls.max(le)).expanded(Vec3::splat(radius_a + 1.0));
-			hf_b.query_triangles(&qaabb, |tri| {
-				let ts = Shape::Triangle(*tri);
-				let (d, pa, pb) = NarrowPhase::gjk_distance(&body_a.collider.shape, body_a.pose, &ts, body_b.pose);
-				if d < closest_dist {
-					closest_dist = d;
-					best_pa = pa;
-					best_pb = pb;
-					found = true;
+				(other, Shape::Heightfield(hf_b)) => {
+					let radius_a = other.compute_local_aabb().size().length() * 0.5;
+					let delta_pos = body_a.motion.linear_velocity * delta_time;
+					let ls = pb.inverse_transform_point(pa.position);
+					let le = pb.inverse_transform_point(pa.position + delta_pos);
+					let qaabb = Aabb::new(ls.min(le), ls.max(le)).expanded(Vec3::splat(radius_a + 1.0));
+					hf_b.query_triangles(&qaabb, |tri| {
+						let ts = Shape::Triangle(*tri);
+						let (d, p_a, p_b) = NarrowPhase::gjk_distance(other, pa, &ts, pb);
+						if d < closest.0 {
+							closest = (d, p_a, p_b, true);
+						}
+					});
 				}
-			});
-		}
-		_ => {
-			let (d, pa, pb) =
-				NarrowPhase::gjk_distance(&body_a.collider.shape, body_a.pose, &body_b.collider.shape, body_b.pose);
-			closest_dist = d;
-			best_pa = pa;
-			best_pb = pb;
-			found = true;
+				_ => {
+					let (d, p_a, p_b) = NarrowPhase::gjk_distance(sa, pa, sb, pb);
+					if d < closest.0 {
+						closest = (d, p_a, p_b, true);
+					}
+				}
+			}
+			if closest.3 && closest.0 <= 1e-4 {
+				return;
+			}
 		}
 	}
 
+	let (closest_dist, best_pa, best_pb, found) = closest;
 	if !found || closest_dist <= 1e-4 || closest_dist > max_speculative_distance {
 		return;
 	}
