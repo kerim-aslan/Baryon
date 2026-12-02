@@ -339,6 +339,10 @@ fn main() {
 		events.register("DropSphere", move || tx.send(PhysicsCommand::DropSphere));
 	}
 	{
+		let tx = cmd_tx.clone();
+		events.register("SliceBodies", move || tx.send(PhysicsCommand::SliceBodies));
+	}
+	{
 		let vp_cam = Arc::clone(&viewport_shared);
 		let sig = Arc::clone(&render_signal);
 		events.register("ResetCamera", move || {

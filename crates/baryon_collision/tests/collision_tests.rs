@@ -375,6 +375,125 @@ fn analytic_coaxial_capsule_and_piercing_capsule_box() {
 }
 
 #[test]
+fn slice_box_axis_aligned_and_oblique_recursive() {
+	use baryon_collision::{SliceGeometryLimits, slice_shape};
+	use baryon_math::Plane;
+
+	let box_shape = Shape::Box {
+		half_extents: Vec3::ONE, // 2x2x2 => volume = 8.0
+	};
+	let limits = SliceGeometryLimits::default();
+
+	// 1. Axis-aligned cut at x = 0.25 => positive width 0.75 (V=3.0), negative width 1.25 (V=5.0).
+	let aa_plane = Plane::try_from_point_normal(Vec3::new(0.25, 0.0, 0.0), Vec3::X).unwrap();
+	let aa = slice_shape(&box_shape, aa_plane, limits).expect("axis-aligned cut must succeed");
+	assert!(matches!(aa.positive.shape, Shape::Box { .. }));
+	assert!(matches!(aa.negative.shape, Shape::Box { .. }));
+	assert!((aa.positive.volume - 3.0).abs() < 1e-4);
+	assert!((aa.negative.volume - 5.0).abs() < 1e-4);
+	assert!((aa.positive.local_offset - Vec3::new(0.625, 0.0, 0.0)).length() < 1e-4);
+	assert!((aa.negative.local_offset - Vec3::new(-0.375, 0.0, 0.0)).length() < 1e-4);
+
+	// 2. Oblique 45-degree cut => exact volume & CoM conservation + recursive re-slicing.
+	let oblique = Plane::try_from_point_normal(Vec3::new(0.2, 0.1, 0.0), Vec3::new(1.0, 1.0, 0.0)).unwrap();
+	let res = slice_shape(&box_shape, oblique, limits).expect("oblique cut must succeed");
+	assert!(matches!(res.positive.shape, Shape::ConvexHull { .. }));
+	assert!(matches!(res.negative.shape, Shape::ConvexHull { .. }));
+	let total_v = res.positive.volume + res.negative.volume;
+	assert!((total_v - 8.0).abs() < 1e-3, "expected total volume 8.0, got {total_v}");
+	let combined_com =
+		(res.positive.local_offset * res.positive.volume + res.negative.local_offset * res.negative.volume) / total_v;
+	assert!(
+		combined_com.length() < 1e-3,
+		"CoM must be conserved, got {combined_com:?}"
+	);
+	assert!(!res.positive.mesh_indices.is_empty() && res.positive.mesh_indices.len().is_multiple_of(3));
+	assert!(!res.negative.mesh_indices.is_empty() && res.negative.mesh_indices.len().is_multiple_of(3));
+
+	// 3. Recursively slice both ConvexHull halves along Z = 0 => 4 pieces conserving total volume 8.0.
+	let z_plane = Plane::try_from_point_normal(Vec3::ZERO, Vec3::Z).unwrap();
+	let sub_pos = slice_shape(&res.positive.shape, z_plane, limits).expect("re-slicing positive hull must succeed");
+	let sub_neg = slice_shape(&res.negative.shape, z_plane, limits).expect("re-slicing negative hull must succeed");
+	let sum_4 = sub_pos.positive.volume + sub_pos.negative.volume + sub_neg.positive.volume + sub_neg.negative.volume;
+	assert!((sum_4 - 8.0).abs() < 2e-3, "4-piece total volume mismatch: {sum_4}");
+}
+
+#[test]
+fn slice_all_volumetric_primitives_compound_and_guards() {
+	use baryon_collision::{SliceGeometryLimits, slice_shape};
+	use baryon_math::Plane;
+
+	let limits = SliceGeometryLimits::default();
+	let plane = Plane::try_from_point_normal(Vec3::ZERO, Vec3::new(0.3, 1.0, 0.2)).unwrap();
+
+	let shapes = [
+		Shape::Sphere { radius: 0.8 },
+		Shape::Capsule {
+			radius: 0.4,
+			height: 1.0,
+		},
+		Shape::Cylinder {
+			radius: 0.5,
+			half_height: 0.8,
+		},
+		Shape::Cone {
+			radius: 0.6,
+			height: 1.4,
+		},
+		Shape::compound(vec![
+			CompoundChild::new(
+				Shape::Box {
+					half_extents: Vec3::splat(0.4),
+				},
+				Pose::from_position(Vec3::new(-0.5, 0.0, 0.0)),
+			),
+			CompoundChild::new(
+				Shape::Sphere { radius: 0.4 },
+				Pose::from_position(Vec3::new(0.5, 0.0, 0.0)),
+			),
+		]),
+	];
+	for s in &shapes {
+		let cut = slice_shape(s, plane, limits).expect("volumetric shape must slice cleanly");
+		assert!(cut.positive.volume > limits.min_volume);
+		assert!(cut.negative.volume > limits.min_volume);
+		assert!(cut.positive.shape.validate().is_ok());
+		assert!(cut.negative.shape.validate().is_ok());
+	}
+
+	assert!(
+		slice_shape(
+			&Shape::Triangle(Triangle::new(Vec3::ZERO, Vec3::X, Vec3::Y)),
+			plane,
+			limits
+		)
+		.is_none()
+	);
+	let miss = Plane::try_from_point_normal(Vec3::new(10.0, 0.0, 0.0), Vec3::X).unwrap();
+	assert!(
+		slice_shape(
+			&Shape::Box {
+				half_extents: Vec3::ONE
+			},
+			miss,
+			limits
+		)
+		.is_none()
+	);
+	let sliver = Plane::try_from_point_normal(Vec3::new(0.9999, 0.0, 0.0), Vec3::X).unwrap();
+	assert!(
+		slice_shape(
+			&Shape::Box {
+				half_extents: Vec3::ONE
+			},
+			sliver,
+			limits
+		)
+		.is_none()
+	);
+}
+
+#[test]
 fn arc_shape_sharing_is_o1() {
 	let hull_a = Shape::convex_hull(vec![Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z]);
 	let hull_b = hull_a.clone();

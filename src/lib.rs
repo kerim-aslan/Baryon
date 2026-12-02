@@ -24,8 +24,8 @@ pub mod collision {
 	pub use baryon_collision::{
 		ACTIVE_EDGE_01, ACTIVE_EDGE_12, ACTIVE_EDGE_20, ACTIVE_EDGES_ALL, ClippedManifoldQuery, CollisionInfo,
 		CompoundChild, ContactManifold, ContactPoint, DynamicBvh, HeightfieldData, MAX_SUPPORTING_FACE_VERTS,
-		NarrowPhase, RaycastHit, Shape, Simplex, StaticMeshData, SupportingFace, SweepHit, Triangle,
-		make_surface_contact,
+		NarrowPhase, RaycastHit, Shape, Simplex, SliceGeometryLimits, SlicePiece, SliceShapesResult, StaticMeshData,
+		SupportingFace, SweepHit, Triangle, make_surface_contact, slice_shape,
 	};
 	pub use baryon_dynamics::{CollisionEvent, JointBreakEvent};
 }
@@ -37,14 +37,17 @@ pub mod world {
 	pub use baryon_dynamics::{
 		BodyDesc, BodyMut, BodyRecord, BodyView, ColliderState, ContactFilter, ContactFilterContext, ContactModify,
 		ContactModifyContext, Joint, JointCommon, JointDesc, JointKind, JointKindDesc, JointMut, PhysicsWorld,
-		StepProfile,
+		SliceJointPolicy, SliceOptions, SliceResult, StepProfile,
 	};
 }
 
 #[cfg(feature = "serde")]
 pub use baryon_dynamics::WorldSnapshot;
-pub use collision::{CollisionEvent, JointBreakEvent, Shape};
+pub use collision::{CollisionEvent, JointBreakEvent, Shape, SliceGeometryLimits, SlicePiece, SliceShapesResult};
 pub use handles::{
 	BodyHandle, BodyType, CollisionFilter, JointHandle, LockAxis, PhysicsConstants, PhysicsError, SimulationSettings,
 };
-pub use world::{BodyDesc, BodyMut, BodyView, JointDesc, JointKind, JointKindDesc, JointMut, PhysicsWorld, StepProfile};
+pub use world::{
+	BodyDesc, BodyMut, BodyView, JointDesc, JointKind, JointKindDesc, JointMut, PhysicsWorld, SliceJointPolicy,
+	SliceOptions, SliceResult, StepProfile,
+};

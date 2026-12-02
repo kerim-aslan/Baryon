@@ -2,8 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use baryon::math::{Aabb, Mat4, Pose, Vec3, Vec4};
-use baryon::{BodyType, PhysicsWorld, Shape, StepProfile};
+use baryon::{BodyHandle, BodyType, PhysicsWorld, Shape, StepProfile};
+use std::collections::BTreeMap;
 use std::f32::consts::TAU;
+use std::sync::Arc;
+
+pub type SlicedMeshMap = BTreeMap<BodyHandle, Arc<(Vec<Vec3>, Vec<u32>)>>;
 
 #[derive(Debug, Clone)]
 pub struct RenderBody {
@@ -14,6 +18,7 @@ pub struct RenderBody {
 	pub is_trigger: bool,
 	pub linear_velocity: Vec3,
 	pub world_aabb: Aabb,
+	pub sliced_mesh: Option<Arc<(Vec<Vec3>, Vec<u32>)>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -45,7 +50,13 @@ pub struct RenderFrameData {
 
 impl RenderFrameData {
 	#[must_use]
-	pub fn from_world(world: &PhysicsWorld, step_counter: u64, paused: bool, event_lines: Vec<String>) -> Self {
+	pub fn from_world(
+		world: &PhysicsWorld,
+		sliced_meshes: &SlicedMeshMap,
+		step_counter: u64,
+		paused: bool,
+		event_lines: Vec<String>,
+	) -> Self {
 		let mut bodies = Vec::with_capacity(world.body_count());
 		for view in world.iter_bodies() {
 			bodies.push(RenderBody {
@@ -56,6 +67,7 @@ impl RenderFrameData {
 				is_trigger: view.collider.is_trigger,
 				linear_velocity: view.motion.linear_velocity,
 				world_aabb: view.world_aabb(),
+				sliced_mesh: sliced_meshes.get(&view.handle).cloned(),
 			});
 		}
 
@@ -507,6 +519,50 @@ fn draw_wire_circle(fb: &mut SoftFramebuffer, vp: Mat4, center: Vec3, axes: (Vec
 	}
 }
 
+fn draw_mesh_solid(
+	fb: &mut SoftFramebuffer,
+	vp: Mat4,
+	eye: Vec3,
+	pose: &Pose,
+	verts: &[Vec3],
+	indices: &[u32],
+	base_color: Rgba,
+) {
+	let light_dir = Vec3::new(0.45, 0.82, 0.35).normalize();
+	let edge_col = Rgba::rgba(18, 22, 28, 175);
+	for tri in indices.as_chunks::<3>().0 {
+		let (Some(&a), Some(&b), Some(&c)) = (
+			verts.get(tri[0] as usize),
+			verts.get(tri[1] as usize),
+			verts.get(tri[2] as usize),
+		) else {
+			continue;
+		};
+		let wa = pose.transform_point(a);
+		let wb = pose.transform_point(b);
+		let wc = pose.transform_point(c);
+		let n = (wb - wa).cross(wc - wa).normalize_or_zero();
+		let center = (wa + wb + wc) * (1.0 / 3.0);
+		if n.dot(eye - center) <= 0.0 {
+			continue;
+		}
+		let (Some(p0), Some(p1), Some(p2)) = (fb.project(vp, wa), fb.project(vp, wb), fb.project(vp, wc)) else {
+			continue;
+		};
+		let shade = 0.48_f32.mul_add(n.dot(light_dir).max(0.0), 0.52);
+		let fill = Rgba::rgba(
+			(base_color.0 as f32 * shade) as u8,
+			(base_color.1 as f32 * shade) as u8,
+			(base_color.2 as f32 * shade) as u8,
+			base_color.3,
+		);
+		fb.fill_triangle(p0, p1, p2, fill);
+		fb.draw_line_2d(p0, p1, edge_col, false);
+		fb.draw_line_2d(p1, p2, edge_col, false);
+		fb.draw_line_2d(p2, p0, edge_col, false);
+	}
+}
+
 fn draw_shape(fb: &mut SoftFramebuffer, vp: Mat4, eye: Vec3, shape: &Shape, pose: &Pose, color: Rgba) {
 	match shape {
 		Shape::Box { half_extents } => {
@@ -632,7 +688,11 @@ pub fn render_frame_to_fb(
 				continue;
 			}
 			let color = body_color(rec, opts.color_mode);
-			draw_shape(fb, vp, eye, &rec.shape, &rec.pose, color);
+			if let Some(mesh) = &rec.sliced_mesh {
+				draw_mesh_solid(fb, vp, eye, &rec.pose, &mesh.0, &mesh.1, color);
+			} else {
+				draw_shape(fb, vp, eye, &rec.shape, &rec.pose, color);
+			}
 		}
 	}
 
@@ -915,7 +975,8 @@ mod tests {
 			for _ in 0..steps {
 				world.step(1.0 / 60.0);
 			}
-			let frame = RenderFrameData::from_world(&world, steps as u64, false, Vec::new());
+			let empty_meshes = SlicedMeshMap::new();
+			let frame = RenderFrameData::from_world(&world, &empty_meshes, steps as u64, false, Vec::new());
 			render_frame_to_fb(&mut fb, &cam, &frame, opts, [15, 19, 28], [24, 30, 44]);
 			let png = encode_rgba_png(fb.width, fb.height, &fb.pixels);
 			fs::write(assets_dir.join(filename), png).expect("write showcase png");
@@ -941,7 +1002,8 @@ mod tests {
 				assert!(view.pose.is_finite(), "non-finite body pose in {:?}", kind);
 			}
 
-			let frame = RenderFrameData::from_world(&world, 2, false, vec![kind.name().to_owned()]);
+			let empty_meshes = SlicedMeshMap::new();
+			let frame = RenderFrameData::from_world(&world, &empty_meshes, 2, false, vec![kind.name().to_owned()]);
 			render_frame_to_fb(&mut fb, &cam, &frame, opts, [17, 21, 30], [26, 31, 43]);
 			assert_eq!(fb.pixels.len(), 160 * 120 * 4);
 		}

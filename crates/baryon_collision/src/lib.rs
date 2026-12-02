@@ -16,6 +16,8 @@ pub mod narrowphase;
 pub mod query;
 /// Collision shape definitions, inertia tensors, meshes, heightfields, and compounds.
 pub mod shape;
+/// Deterministic 3D convex polyhedron plane slicing with exact volumetric mass properties.
+pub mod slicing;
 
 pub use bvh::DynamicBvh;
 pub use manifold::{ContactManifold, ContactPoint};
@@ -25,3 +27,4 @@ pub use shape::{
 	ACTIVE_EDGE_01, ACTIVE_EDGE_12, ACTIVE_EDGE_20, ACTIVE_EDGES_ALL, CompoundChild, HeightfieldData,
 	MAX_SUPPORTING_FACE_VERTS, Shape, StaticMeshData, SupportingFace, Triangle,
 };
+pub use slicing::{SliceGeometryLimits, SlicePiece, SliceShapesResult, slice_shape};

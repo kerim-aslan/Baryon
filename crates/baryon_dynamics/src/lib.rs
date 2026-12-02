@@ -23,5 +23,5 @@ pub use joint::{Joint, JointCommon, JointDesc, JointKind, JointKindDesc};
 pub use snapshot::WorldSnapshot;
 pub use world::{
 	BodyMut, ContactFilter, ContactFilterContext, ContactModify, ContactModifyContext, JointMut, PhysicsWorld,
-	StepProfile,
+	SliceJointPolicy, SliceOptions, SliceResult, StepProfile,
 };

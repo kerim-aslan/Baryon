@@ -52,14 +52,17 @@ impl NarrowPhase {
 
 		if face_a.count < 2 || face_b.count < 2 {
 			let fid = ((face_a.face_id as u64) << 32) | ((face_b.face_id as u64) << 16);
-			out_manifold.add_contact(make_surface_contact(
-				query.fallback_point,
-				normal,
-				query.fallback_penetration,
-				pose_a,
-				pose_b,
-				fid,
-			));
+			let pen = query.fallback_penetration.max(0.0);
+			let contact_pt = if face_a.count == 1 && face_b.count >= 2 {
+				face_a.vertices[0] + normal * (pen * 0.5)
+			} else if face_b.count == 1 && face_a.count >= 2 {
+				face_b.vertices[0] - normal * (pen * 0.5)
+			} else if face_a.count == 1 && face_b.count == 1 {
+				(face_a.vertices[0] + face_b.vertices[0]) * 0.5
+			} else {
+				query.fallback_point
+			};
+			out_manifold.add_contact(make_surface_contact(contact_pt, normal, pen, pose_a, pose_b, fid));
 			return;
 		}
 
@@ -202,13 +205,16 @@ impl NarrowPhase {
 			clipped_ids[..clipped_count].copy_from_slice(&next_ids[..clipped_count]);
 		}
 
-		let ref_v0 = ref_face.vertices[0];
+		let mut ref_max_d = f32::NEG_INFINITY;
+		for &rv in ref_face.as_slice() {
+			ref_max_d = ref_max_d.max(rv.dot(ref_n));
+		}
 		let base_fid = ((face_a.face_id as u64) << 32) | ((face_b.face_id as u64) << 16);
 		let mut candidates: Vec<ContactPoint> = Vec::with_capacity(clipped_count);
 
 		for i in 0..clipped_count {
 			let v = clipped[i];
-			let pen = (ref_v0 - v).dot(ref_n);
+			let pen = ref_max_d - v.dot(ref_n);
 			if pen >= -2e-3 {
 				let clamped_pen = pen.max(0.0);
 				let wp = v + ref_n * (clamped_pen * 0.5);
@@ -224,14 +230,18 @@ impl NarrowPhase {
 		}
 
 		if candidates.is_empty() {
-			out_manifold.add_contact(make_surface_contact(
-				query.fallback_point,
-				normal,
-				query.fallback_penetration,
-				pose_a,
-				pose_b,
-				base_fid,
-			));
+			let pen = query.fallback_penetration.max(0.0);
+			let best_inc = inc_face
+				.as_slice()
+				.iter()
+				.copied()
+				.min_by(|a, b| a.dot(ref_n).total_cmp(&b.dot(ref_n)));
+			let contact_pt = if let Some(v) = best_inc {
+				v + ref_n * (pen * 0.5)
+			} else {
+				query.fallback_point
+			};
+			out_manifold.add_contact(make_surface_contact(contact_pt, normal, pen, pose_a, pose_b, base_fid));
 		} else if out_manifold.contact_count == 0 && candidates.len() > 4 {
 			out_manifold.reduce_contacts(&candidates);
 		} else {

@@ -5,6 +5,7 @@ mod body_mut;
 mod hooks;
 mod joint_mut;
 mod queries;
+mod slice;
 #[cfg(feature = "serde")]
 mod snapshot_io;
 mod step;
@@ -12,6 +13,7 @@ mod step;
 pub use body_mut::BodyMut;
 pub use hooks::{ContactFilter, ContactFilterContext, ContactModify, ContactModifyContext};
 pub use joint_mut::JointMut;
+pub use slice::{SliceJointPolicy, SliceOptions, SliceResult};
 
 use crate::body::{BodyDesc, BodyRecord, BodyView};
 use crate::collision_system::{BroadphaseWorkspace, ManifoldStore};

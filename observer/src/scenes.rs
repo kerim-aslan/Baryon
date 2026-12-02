@@ -28,10 +28,11 @@ pub enum SceneKind {
 	NewtonsCradle,
 	WreckingBallPyramid,
 	SpiralDominoCascade,
+	SlicingShowcase,
 }
 
 impl SceneKind {
-	pub const ALL: [Self; 19] = [
+	pub const ALL: [Self; 20] = [
 		Self::BoxStacking,
 		Self::TunnelingCcd,
 		Self::Ccd850Mps,
@@ -51,6 +52,7 @@ impl SceneKind {
 		Self::NewtonsCradle,
 		Self::WreckingBallPyramid,
 		Self::SpiralDominoCascade,
+		Self::SlicingShowcase,
 	];
 
 	#[must_use]
@@ -75,6 +77,7 @@ impl SceneKind {
 			Self::NewtonsCradle => "Newton's Cradle (Elastic Transfer)",
 			Self::WreckingBallPyramid => "Wrecking Ball vs Pyramid",
 			Self::SpiralDominoCascade => "Spiral Domino Cascade (60x)",
+			Self::SlicingShowcase => "Dynamic Slicing Showcase",
 		}
 	}
 
@@ -123,6 +126,9 @@ impl SceneKind {
 			}
 			Self::SpiralDominoCascade => {
 				"60 dominos arranged along a curved path demonstrating sequential contact & topple propagation."
+			}
+			Self::SlicingShowcase => {
+				"Click 'Slice!' repeatedly to cut boxes, cylinders, spheres, and resulting shards along rotating 3D planes."
 			}
 		}
 	}
@@ -900,6 +906,49 @@ pub fn load_scene(world: &mut PhysicsWorld, kind: SceneKind) {
 					..Default::default()
 				});
 			}
+		}
+		SceneKind::SlicingShowcase => {
+			add_ground(world, 18.0);
+			// Central large sliceable cube.
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(0.0, 1.1, 0.0)),
+				shape: Shape::Box {
+					half_extents: Vec3::splat(1.0),
+				},
+				mass: 8.0,
+				friction: 0.55,
+				..Default::default()
+			});
+			// Mini 3-box tower beside it.
+			for i in 0..3 {
+				let _ = world.create_body(BodyDesc {
+					pose: Pose::from_position(Vec3::new(-2.8, (i as f32).mul_add(1.02, 0.55), 0.0)),
+					shape: Shape::Box {
+						half_extents: Vec3::splat(0.5),
+					},
+					mass: 2.0,
+					friction: 0.55,
+					..Default::default()
+				});
+			}
+			// Cylinder and Sphere on the right side.
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(2.8, 1.0, -0.6)),
+				shape: Shape::Cylinder {
+					radius: 0.65,
+					half_height: 0.95,
+				},
+				mass: 4.0,
+				friction: 0.5,
+				..Default::default()
+			});
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(2.8, 0.85, 1.4)),
+				shape: Shape::Sphere { radius: 0.75 },
+				mass: 3.0,
+				friction: 0.45,
+				..Default::default()
+			});
 		}
 	}
 }
