@@ -199,8 +199,16 @@ fn spawn_car(mochi: &mut MochiGpuContext, car: &RenderCar, frame: &CityRenderFra
 		mochi.spawn_box(&wing_pose, Vec3::new(0.22, 0.05, 0.96), [28, 32, 40, 255], true);
 	} else if car.style == CarStyle::PoliceSuv {
 		let flash_left = (frame.step_counter / 10).is_multiple_of(2);
-		let l_col = if flash_left { [255, 50, 55, 255] } else { [55, 135, 255, 255] };
-		let r_col = if flash_left { [55, 135, 255, 255] } else { [255, 50, 55, 255] };
+		let l_col = if flash_left {
+			[255, 50, 55, 255]
+		} else {
+			[55, 135, 255, 255]
+		};
+		let r_col = if flash_left {
+			[55, 135, 255, 255]
+		} else {
+			[255, 50, 55, 255]
+		};
 		let lp = pose.compose(&Pose::from_position(Vec3::new(-0.15, 0.78, -0.35)));
 		let rp = pose.compose(&Pose::from_position(Vec3::new(-0.15, 0.78, 0.35)));
 		mochi.spawn_box(&lp, Vec3::new(0.12, 0.07, 0.28), l_col, false);
@@ -269,6 +277,7 @@ fn spawn_humanoid(mochi: &mut MochiGpuContext, h: &RenderHumanoid) {
 	}
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_city_mochi(
 	mochi: &mut MochiGpuContext,
 	camera: &mut CityCameraState,

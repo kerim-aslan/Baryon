@@ -152,8 +152,8 @@ impl Widget for CityViewportWidget {
 		if let Some(frame) = &self.hud_frame {
 			// Crosshair when on foot
 			if !frame.hud.in_vehicle {
-				let cx = ctx.bounds.x() + ctx.bounds.width() * 0.5;
-				let cy = ctx.bounds.y() + ctx.bounds.height() * 0.5;
+				let cx = ctx.bounds.width().mul_add(0.5, ctx.bounds.x());
+				let cy = ctx.bounds.height().mul_add(0.5, ctx.bounds.y());
 				let ch_col = Color::new(0.96, 0.98, 1.0, 0.92);
 				canvas.draw(RectShape::new(Rect::new(cx - 8.0, cy - 1.0, 5.0, 2.0), ch_col));
 				canvas.draw(RectShape::new(Rect::new(cx + 3.0, cy - 1.0, 5.0, 2.0), ch_col));

@@ -17,8 +17,8 @@ use mochi_scene::{
 	CameraComponent, DirectionalLightComponent, Mesh, MeshRendererComponent, Scene, TransformComponent, Vertex,
 };
 use nimbus::rhi::{
-	CommandManager as NimbusCommandManager, Device as NimbusDevice,
-	ExternalMemoryHandle as NimbusExternalMemoryHandle, Format as NimbusFormat, ImportedTexture,
+	CommandManager as NimbusCommandManager, Device as NimbusDevice, ExternalMemoryHandle as NimbusExternalMemoryHandle,
+	Format as NimbusFormat, ImportedTexture,
 };
 use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
@@ -171,8 +171,7 @@ impl MochiGpuContext {
 		let alloc: Arc<dyn MochiAllocator> = device.create_allocator().map_err(|e| format!("{e}"))?.into();
 		let pipemng: Arc<dyn MochiPipelineManager> =
 			device.create_pipeline_manager().map_err(|e| format!("{e}"))?.into();
-		let cmdmng: Arc<dyn MochiCommandManager> =
-			device.create_command_manager().map_err(|e| format!("{e}"))?.into();
+		let cmdmng: Arc<dyn MochiCommandManager> = device.create_command_manager().map_err(|e| format!("{e}"))?.into();
 		let uploader: Arc<dyn MochiUploader> = device
 			.create_uploader(alloc.clone(), cmdmng.clone())
 			.map_err(|e| format!("{e}"))?
@@ -524,6 +523,7 @@ impl MochiGpuContext {
 		}
 	}
 
+	#[allow(clippy::too_many_arguments)]
 	pub fn render_look_at(
 		&mut self,
 		eye: BVec3,
@@ -547,11 +547,7 @@ impl MochiGpuContext {
 			.map_err(|e| format!("{e}"))?;
 
 		let fwd = (target - eye).normalize_or_zero();
-		let fwd = if fwd.length_squared() > 1e-6 {
-			fwd
-		} else {
-			BVec3::NEG_Z
-		};
+		let fwd = if fwd.length_squared() > 1e-6 { fwd } else { BVec3::NEG_Z };
 		let right_raw = fwd.cross(BVec3::Y);
 		let right = if right_raw.length_squared() > 1e-6 {
 			right_raw.normalize()
@@ -625,7 +621,12 @@ fn build_unit_box() -> (Vec<Vertex>, Vec<u32>) {
 			[0.0, 0.0, 1.0],
 		),
 		(
-			[[1.0, -1.0, -1.0], [-1.0, -1.0, -1.0], [-1.0, 1.0, -1.0], [1.0, 1.0, -1.0]],
+			[
+				[1.0, -1.0, -1.0],
+				[-1.0, -1.0, -1.0],
+				[-1.0, 1.0, -1.0],
+				[1.0, 1.0, -1.0],
+			],
 			[0.0, 0.0, -1.0],
 		),
 		(
@@ -633,7 +634,12 @@ fn build_unit_box() -> (Vec<Vertex>, Vec<u32>) {
 			[1.0, 0.0, 0.0],
 		),
 		(
-			[[-1.0, -1.0, -1.0], [-1.0, -1.0, 1.0], [-1.0, 1.0, 1.0], [-1.0, 1.0, -1.0]],
+			[
+				[-1.0, -1.0, -1.0],
+				[-1.0, -1.0, 1.0],
+				[-1.0, 1.0, 1.0],
+				[-1.0, 1.0, -1.0],
+			],
 			[-1.0, 0.0, 0.0],
 		),
 		(
@@ -641,7 +647,12 @@ fn build_unit_box() -> (Vec<Vertex>, Vec<u32>) {
 			[0.0, 1.0, 0.0],
 		),
 		(
-			[[-1.0, -1.0, -1.0], [1.0, -1.0, -1.0], [1.0, -1.0, 1.0], [-1.0, -1.0, 1.0]],
+			[
+				[-1.0, -1.0, -1.0],
+				[1.0, -1.0, -1.0],
+				[1.0, -1.0, 1.0],
+				[-1.0, -1.0, 1.0],
+			],
 			[0.0, -1.0, 0.0],
 		),
 	];
@@ -725,7 +736,7 @@ fn build_cylinder(sectors: usize) -> (Vec<Vertex>, Vec<u32>) {
 			verts.push(Vertex::new(
 				[x, y, z],
 				[0.0, ny, 0.0],
-				[x * 0.5 + 0.5, z * 0.5 + 0.5],
+				[x.mul_add(0.5, 0.5), z.mul_add(0.5, 0.5)],
 				[1.0; 4],
 			));
 		}
@@ -801,15 +812,15 @@ fn build_capsule(radius: f32, height: f32, sectors: usize, hemi_stacks: usize) -
 		let phi = t * (PI * 0.5);
 		let ny = phi.cos();
 		let nr = phi.sin();
-		push_ring(half_h + ny * radius, nr * radius, ny, nr, t * 0.4);
+		push_ring(ny.mul_add(radius, half_h), nr * radius, ny, nr, t * 0.4);
 	}
 
 	for i in 0..=hemi_stacks {
 		let t = i as f32 / hemi_stacks as f32;
-		let phi = (PI * 0.5) + t * (PI * 0.5);
+		let phi = t.mul_add(PI * 0.5, PI * 0.5);
 		let ny = phi.cos();
 		let nr = phi.sin();
-		push_ring(-half_h + ny * radius, nr * radius, ny, nr, 0.6 + t * 0.4);
+		push_ring(ny.mul_add(radius, -half_h), nr * radius, ny, nr, t.mul_add(0.4, 0.6));
 	}
 
 	let stride = (sectors + 1) as u32;

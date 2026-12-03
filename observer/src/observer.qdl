@@ -1,6 +1,6 @@
 styles {
   section_title {
-    font_size: 15
+    font_size: 14
   }
   subtle_text {
     font_size: 12
@@ -11,521 +11,614 @@ styles {
 }
 
 root qstd::vbox {
-  spacing: 10
-  paddings: 12
-  color: "monet(SurfaceContainerLowest)"
+  spacing: 0
+  paddings: 0
+  color: "monet(SurfaceContainerHigh)"
 
-  node qstd::hbox {
+  node observer::zen_bar "zen_topbar" {
     anchor: "top-fill"
-    spacing: 10
-    paddings: 10
-    color: "monet(SurfaceContainer)"
-    corner_radius: 16
-    scrollable: true
+    pinned: false
+    trigger_height: 8.0
 
-    node qstd::text {
-      text: "BARYON OBSERVER"
-      color: "monet(Primary)"
-      font_size: 19
-    }
+    node qstd::titlebar "main_titlebar" {
+      anchor: "top-fill"
+      title: "BARYON"
+      height: 34
+      font_size: 13.5
+      padding_x: 10
+      spacing: 12
+      color: "transparent"
+      text_color: "monet(Primary)"
+      show_divider: false
 
-    node qstd::text "status_badge" {
-      text: "LIVE   | Step: 00000 | 00.00 ms"
-      color: "monet(OnSurfaceVariant)"
-      font_size: 13
-    }
+      node observer::fit_width {
+        node qstd::menubar {
+        items: [
+          {
+            text: "Simulation",
+            items: [
+              { text: "Play / Pause", shortcut: "Space", action: "TogglePause" },
+              { text: "Single Step", action: "SingleStep" },
+              { text: "Reset Scene", shortcut: "R", action: "ResetScene" },
+              "-",
+              { text: "Save Snapshot", action: "SaveSnapshot" },
+              { text: "Load Snapshot", action: "LoadSnapshot" }
+            ]
+          },
+          {
+            text: "Actions",
+            items: [
+              { text: "Drop Box", action: "DropBox" },
+              { text: "Drop Sphere", action: "DropSphere" },
+              "-",
+              { text: "Slice Bodies", action: "SliceBodies" },
+              { text: "Fracture Bodies", action: "FractureBodies" },
+              { text: "Fire Bullet", action: "FireBullet" },
+              "-",
+              { text: "Reset Camera", action: "ResetCamera" }
+            ]
+          },
+          {
+            text: "View",
+            items: [
+              { text: "Pin / Unpin Top Bar", action: "ToggleCompactBar" }
+            ]
+          },
+          {
+            text: "Theme",
+            items: [
+              {
+                text: "Mode",
+                items: [
+                  { text: "Auto (System)", action: "ThemeModeAuto" },
+                  { text: "Dark", action: "ThemeModeDark" },
+                  { text: "Light", action: "ThemeModeLight" }
+                ]
+              },
+              {
+                text: "Palette",
+                items: [
+                  { text: "Auto (System)", action: "ThemePalAuto" },
+                  { text: "Ocean", action: "ThemePalOcean" },
+                  { text: "Amber", action: "ThemePalAmber" },
+                  { text: "Forest", action: "ThemePalForest" },
+                  { text: "Rose", action: "ThemePalRose" }
+                ]
+              }
+            ]
+          }
+        ]
+        on_action: "OnMenuAction"
+      }
+      }
 
-    node qstd::button "btn_play_pause" {
-      text: "Pause"
-      variant: "filled"
-      on_click: "TogglePause"
-    }
-
-    node qstd::button {
-      text: "Step"
-      variant: "tonal"
-      on_click: "SingleStep"
-    }
-
-    node qstd::button {
-      text: "Reset"
-      variant: "outlined"
-      on_click: "ResetScene"
-    }
-
-    node qstd::button {
-      text: "Save Snap"
-      variant: "tonal"
-      on_click: "SaveSnapshot"
-    }
-
-    node qstd::button {
-      text: "Load Snap"
-      variant: "outlined"
-      on_click: "LoadSnapshot"
-    }
-
-    node qstd::button {
-      text: "+ Box"
-      variant: "elevated"
-      on_click: "DropBox"
-    }
-
-    node qstd::button {
-      text: "+ Sphere"
-      variant: "elevated"
-      on_click: "DropSphere"
-    }
-
-    node qstd::button {
-      text: "Slice!"
-      variant: "filled"
-      on_click: "SliceBodies"
-    }
-
-    node qstd::button {
-      text: "Fracture!"
-      variant: "filled"
-      on_click: "FractureBodies"
-    }
-
-    node qstd::button {
-      text: "Fire Bullet"
-      variant: "elevated"
-      on_click: "FireBullet"
-    }
-
-    node qstd::button {
-      text: "Reset Cam"
-      variant: "outlined"
-      on_click: "ResetCamera"
-    }
-
-    node qstd::choice "theme_palette" {
-      tabs: ["Ocean", "Amber", "Forest", "Rose"]
-      tab_id: 0
-      on_changed: "ChangePalette"
-    }
-
-    node qstd::choice "theme_mode" {
-      tabs: ["Dark", "Light"]
-      tab_id: 0
-      on_changed: "ChangeThemeMode"
+      node qstd::text "status_badge" {
+        text: "LIVE   | Step: 00000 | 00.00 ms"
+        color: "monet(OnSurfaceVariant)"
+        font_size: 12
+      }
     }
   }
 
-  node qstd::hbox {
+  node qstd::vbox {
     anchor: "fill"
-    spacing: 10
+    paddings: 4
     color: "transparent"
 
     node qstd::vbox {
-      anchor: "left-fill"
-      spacing: 10
-      paddings: 12
-      color: "monet(SurfaceContainer)"
-      corner_radius: 16
+      anchor: "fill"
+      spacing: 6
+      paddings: 8
+      color: "monet(SurfaceContainerLowest)"
+      corner_radius: 12
+
+    node qstd::hbox {
+      anchor: "top-fill"
+      spacing: 8
+      paddings: 8
+      color: "monet(SurfaceContainerLow)"
+      corner_radius: 14
       scrollable: true
 
-      node qstd::text {
-        style: "section_title"
-        text: "Scene"
-        color: "monet(Primary)"
+      node qstd::button "btn_play_pause" {
+        text: "Pause"
+        variant: "filled"
+        on_click: "TogglePause"
       }
 
-      node qstd::combobox "scene_selector" {
-        title: "Active Scene"
-        anchor: "top-fill"
-        items: [
-          "Box Stacking Tower (n=10)",
-          "High-Speed CCD Tunneling",
-          "850 m/s Supersonic CCD",
-          "Restitution Bounce Showcase",
-          "Heavy Chain (BallSocket PCG)",
-          "Joint Breakage (Cantilever)",
-          "Revolute Hinge & Prismatic Slider",
-          "Spring Suspension & ConeTwist",
-          "Compound & Mixed Primitives",
-          "Dzhanibekov Effect (RK4 Gyro)",
-          "StaticMesh Floor & Primitives",
-          "Trigger Sensors & Events",
-          "Multi-Island Parallel Stress",
-          "Dense Box Pile (1000 Boxes)",
-          "Head-On Collision (500 vs 500)",
-          "Squeeze & Depenetration Stress",
-          "Newton's Cradle (Elastic Transfer)",
-          "Wrecking Ball vs Pyramid",
-          "Spiral Domino Cascade (60x)",
-          "Dynamic Slicing Showcase",
-          "Voronoi Impact Fracture",
-          "Bullet vs Glass Pane",
-          "Buoyancy Pool & Righting Torque",
-          "Buoyant River Current & Shards",
-          "Force Fields (Zero-G, Wind, Blast)",
-          "Raycast Vehicle — Test Track & Obstacles",
-          "Raycast Vehicle — Terrain & Hills"
-        ]
-        selected: 0
-        on_changed: "SelectScene"
+      node qstd::button {
+        text: "Step"
+        variant: "tonal"
+        on_click: "SingleStep"
       }
+
+      node qstd::button {
+        text: "Reset"
+        variant: "outlined"
+        on_click: "ResetScene"
+      }
+
+      node qstd::button {
+        text: "+ Box"
+        variant: "elevated"
+        on_click: "DropBox"
+      }
+
+      node qstd::button {
+        text: "+ Sphere"
+        variant: "elevated"
+        on_click: "DropSphere"
+      }
+
+      node qstd::button {
+        text: "Slice!"
+        variant: "filled"
+        on_click: "SliceBodies"
+      }
+
+      node qstd::button {
+        text: "Fracture!"
+        variant: "filled"
+        on_click: "FractureBodies"
+      }
+
+      node qstd::button {
+        text: "Fire Bullet"
+        variant: "elevated"
+        on_click: "FireBullet"
+      }
+
+      node qstd::button {
+        text: "Reset Cam"
+        variant: "outlined"
+        on_click: "ResetCamera"
+      }
+    }
+
+    node dock::area "main_dock" {
+      anchor: "fill"
+
+    node dock::pane "pane_viewport" {
+      title: "3D Viewport"
+      slot: "center"
+      closable: false
 
       node qstd::vbox {
-        spacing: 8
-        paddings: 10
-        anchor: "top-fill"
-        color: "monet(SurfaceContainerHigh)"
-        corner_radius: 12
-
-        node qstd::text {
-          style: "section_title"
-          text: "Simulation"
-          color: "monet(Secondary)"
-        }
-
-        node qstd::text "speed_label" {
-          style: "subtle_text"
-          text: "Speed: 1.00x"
-          color: "monet(OnSurface)"
-        }
-
-        node qstd::slider "sim_speed" {
-          value: 1.0
-          min: 0.1
-          max: 2.0
-          anchor: "fill"
-          on_changed: "SetSimSpeed"
-        }
-
-        node qstd::text "bullet_speed_label" {
-          style: "subtle_text"
-          text: "Bullet: 90 m/s"
-          color: "monet(OnSurface)"
-        }
-
-        node qstd::slider "bullet_speed" {
-          value: 90.0
-          min: 5.0
-          max: 250.0
-          anchor: "fill"
-          on_changed: "SetBulletSpeed"
-        }
-
-        node qstd::switch "sw_sleeping" {
-          text: "Enable Sleeping"
-          anchor: "fill"
-          checked: true
-          on_changed: "ToggleSleeping"
-        }
-
-        node qstd::switch "sw_speculative" {
-          text: "Speculative"
-          anchor: "fill"
-          checked: false
-          on_changed: "ToggleSpeculative"
-        }
-
-        node qstd::switch "sw_gyro" {
-          text: "Gyro Torque"
-          anchor: "fill"
-          checked: false
-          on_changed: "ToggleGyro"
-        }
-
-        node qstd::spinbox "spin_vel_iters" {
-          title: "Velocity Iters"
-          anchor: "fill"
-          value: 12
-          min: 4
-          max: 40
-          step: 1
-          on_changed: "SetVelIters"
-        }
-
-        node qstd::spinbox "spin_threads" {
-          title: "Worker Threads"
-          anchor: "fill"
-          value: 1
-          min: 1
-          max: 8
-          step: 1
-          on_changed: "SetThreads"
-        }
-      }
-
-      node qstd::vbox {
+        anchor: "fill"
         spacing: 6
-        paddings: 10
-        color: "monet(SurfaceContainerHigh)"
-        corner_radius: 12
+        color: "transparent"
 
-        node qstd::text {
-          style: "section_title"
-          text: "Visualization"
-          color: "monet(Secondary)"
-        }
-
-        node qstd::choice "color_mode" {
-          tabs: ["Default", "Sleep", "Speed"]
-          tab_id: 0
-          on_changed: "SetColorMode"
-        }
-
-        node qstd::check "chk_grid" {
-          text: "Ground Grid"
-          checked: true
-          on_changed: "ToggleGrid"
-        }
-
-        node qstd::check "chk_axes" {
-          text: "World Axes"
-          checked: true
-          on_changed: "ToggleAxes"
-        }
-
-        node qstd::check "chk_shapes" {
-          text: "Shapes"
-          checked: true
-          on_changed: "ToggleShapes"
-        }
-
-        node qstd::check "chk_aabbs" {
-          text: "AABBs"
-          checked: false
-          on_changed: "ToggleAabbs"
-        }
-
-        node qstd::check "chk_contacts" {
-          text: "Contacts"
-          checked: true
-          on_changed: "ToggleContacts"
-        }
-
-        node qstd::check "chk_velocities" {
-          text: "Velocities"
-          checked: true
-          on_changed: "ToggleVelocities"
-        }
-
-        node qstd::check "chk_joints" {
-          text: "Joints"
-          checked: true
-          on_changed: "ToggleJoints"
-        }
-
-        node qstd::check "chk_vehicle_debug" {
-          text: "Vehicle Wheels"
-          checked: true
-          on_changed: "ToggleVehicleDebug"
-        }
-      }
-
-      node qstd::vbox {
-        spacing: 8
-        paddings: 10
-        anchor: "top-fill"
-        color: "monet(SurfaceContainerHigh)"
-        corner_radius: 12
-
-        node qstd::text {
-          style: "section_title"
-          text: "Vehicle Test Rig"
-          color: "monet(Secondary)"
-        }
-
-        node qstd::choice "veh_drive_mode" {
-          tabs: ["Autopilot", "Manual"]
-          tab_id: 0
-          on_changed: "SetVehicleDriveMode"
-        }
-
-        node qstd::choice "veh_cast_mode" {
-          tabs: ["Raycast", "SphereSweep"]
-          tab_id: 0
-          on_changed: "SetVehicleCastMode"
-        }
-
-        node qstd::text "veh_throttle_label" {
-          style: "subtle_text"
-          text: "Throttle: 0.00"
-          color: "monet(OnSurface)"
-        }
-
-        node qstd::slider "veh_throttle" {
-          value: 0.0
-          min: -1.0
-          max: 1.0
+        node qstd::stack {
           anchor: "fill"
-          on_changed: "SetVehicleThrottle"
+          color: "transparent"
+
+          node observer::viewport "physics_viewport" {
+            anchor: "fill"
+            corner_radius: 14
+            border_width: 1.5
+            shadow_blur: 8.0
+          }
+
+          node gizmo::orientation "viewport_gizmo" {
+            anchor: "right-top"
+            size: 84
+            margin: 10
+            on_snap: "GizmoCameraSnap"
+            on_orbit: "GizmoCameraOrbit"
+          }
         }
 
-        node qstd::text "veh_steer_label" {
-          style: "subtle_text"
-          text: "Steer: 0.00"
-          color: "monet(OnSurface)"
-        }
+        node qstd::hbox {
+          anchor: "bottom-fill"
+          spacing: 12
+          paddings: 6
+          color: "monet(SurfaceContainer)"
+          corner_radius: 10
+          scrollable: true
 
-        node qstd::slider "veh_steer" {
-          value: 0.0
-          min: -1.0
-          max: 1.0
-          anchor: "fill"
-          on_changed: "SetVehicleSteer"
-        }
+          node qstd::text "scene_desc" {
+            style: "subtle_text"
+            text: "10-box aligned tower testing SAT clipping, warm-starting and split-impulse stability."
+            color: "monet(OnSurfaceVariant)"
+          }
 
-        node qstd::switch "sw_veh_brake" {
-          text: "Brake"
-          anchor: "fill"
-          checked: false
-          on_changed: "ToggleVehicleBrake"
-        }
-
-        node qstd::switch "sw_veh_handbrake" {
-          text: "Handbrake (Drift)"
-          anchor: "fill"
-          checked: false
-          on_changed: "ToggleVehicleHandbrake"
-        }
-
-        node qstd::switch "sw_follow_cam" {
-          text: "Follow Vehicle Cam"
-          anchor: "fill"
-          checked: true
-          on_changed: "ToggleFollowCam"
+          node qstd::text {
+            style: "subtle_text"
+            text: "LMB Orbit | RMB Pan | Wheel Zoom"
+            color: "monet(Secondary)"
+          }
         }
       }
     }
 
-    node qstd::vbox {
-      anchor: "fill"
-      spacing: 8
-      color: "transparent"
+    node dock::pane "pane_controls" {
+      title: "Scene & Controls"
+      slot: "left"
+      closable: false
 
-      node observer::viewport "physics_viewport" {
+      node qstd::vbox {
         anchor: "fill"
-        corner_radius: 16
-        border_width: 1.5
-        shadow_blur: 8.0
-      }
-
-      node qstd::hbox {
-        anchor: "bottom-fill"
-        spacing: 12
-        paddings: 8
-        color: "monet(SurfaceContainer)"
-        corner_radius: 12
+        spacing: 10
+        paddings: 6
+        color: "transparent"
         scrollable: true
 
-        node qstd::text "scene_desc" {
-          style: "subtle_text"
-          text: "10-box aligned tower testing SAT clipping, warm-starting and split-impulse stability."
-          color: "monet(OnSurfaceVariant)"
+        node qstd::text {
+          style: "section_title"
+          text: "Scene"
+          color: "monet(Primary)"
+        }
+
+        node qstd::combobox "scene_selector" {
+          title: "Active Scene"
+          anchor: "top-fill"
+          items: [
+            "Box Stacking Tower (n=10)",
+            "High-Speed CCD Tunneling",
+            "850 m/s Supersonic CCD",
+            "Restitution Bounce Showcase",
+            "Heavy Chain (BallSocket PCG)",
+            "Joint Breakage (Cantilever)",
+            "Revolute Hinge & Prismatic Slider",
+            "Spring Suspension & ConeTwist",
+            "Compound & Mixed Primitives",
+            "Dzhanibekov Effect (RK4 Gyro)",
+            "StaticMesh Floor & Primitives",
+            "Trigger Sensors & Events",
+            "Multi-Island Parallel Stress",
+            "Dense Box Pile (1000 Boxes)",
+            "Head-On Collision (500 vs 500)",
+            "Squeeze & Depenetration Stress",
+            "Newton's Cradle (Elastic Transfer)",
+            "Wrecking Ball vs Pyramid",
+            "Spiral Domino Cascade (60x)",
+            "Dynamic Slicing Showcase",
+            "Voronoi Impact Fracture",
+            "Bullet vs Glass Pane",
+            "Buoyancy Pool & Righting Torque",
+            "Buoyant River Current & Shards",
+            "Force Fields (Zero-G, Wind, Blast)",
+            "Raycast Vehicle — Test Track & Obstacles",
+            "Raycast Vehicle — Terrain & Hills"
+          ]
+          selected: 0
+          on_changed: "SelectScene"
+        }
+
+        node qstd::vbox {
+          spacing: 8
+          paddings: 10
+          anchor: "top-fill"
+          color: "monet(SurfaceContainerHigh)"
+          corner_radius: 12
+
+          node qstd::text {
+            style: "section_title"
+            text: "Simulation"
+            color: "monet(Secondary)"
+          }
+
+          node qstd::text "speed_label" {
+            style: "subtle_text"
+            text: "Speed: 1.00x"
+            color: "monet(OnSurface)"
+          }
+
+          node qstd::slider "sim_speed" {
+            value: 1.0
+            min: 0.1
+            max: 2.0
+            anchor: "fill"
+            on_changed: "SetSimSpeed"
+          }
+
+          node qstd::text "bullet_speed_label" {
+            style: "subtle_text"
+            text: "Bullet: 90 m/s"
+            color: "monet(OnSurface)"
+          }
+
+          node qstd::slider "bullet_speed" {
+            value: 90.0
+            min: 5.0
+            max: 250.0
+            anchor: "fill"
+            on_changed: "SetBulletSpeed"
+          }
+
+          node qstd::switch "sw_sleeping" {
+            text: "Enable Sleeping"
+            anchor: "fill"
+            checked: true
+            on_changed: "ToggleSleeping"
+          }
+
+          node qstd::switch "sw_speculative" {
+            text: "Speculative"
+            anchor: "fill"
+            checked: false
+            on_changed: "ToggleSpeculative"
+          }
+
+          node qstd::switch "sw_gyro" {
+            text: "Gyro Torque"
+            anchor: "fill"
+            checked: false
+            on_changed: "ToggleGyro"
+          }
+
+          node qstd::spinbox "spin_vel_iters" {
+            title: "Velocity Iters"
+            anchor: "fill"
+            value: 12
+            min: 4
+            max: 40
+            step: 1
+            on_changed: "SetVelIters"
+          }
+
+          node qstd::spinbox "spin_threads" {
+            title: "Worker Threads"
+            anchor: "fill"
+            value: 1
+            min: 1
+            max: 8
+            step: 1
+            on_changed: "SetThreads"
+          }
+        }
+
+        node qstd::vbox {
+          spacing: 6
+          paddings: 10
+          color: "monet(SurfaceContainerHigh)"
+          corner_radius: 12
+
+          node qstd::text {
+            style: "section_title"
+            text: "Visualization"
+            color: "monet(Secondary)"
+          }
+
+          node qstd::choice "color_mode" {
+            tabs: ["Default", "Sleep", "Speed"]
+            tab_id: 0
+            on_changed: "SetColorMode"
+          }
+
+          node qstd::check "chk_grid" {
+            text: "Ground Grid"
+            checked: true
+            on_changed: "ToggleGrid"
+          }
+
+          node qstd::check "chk_axes" {
+            text: "World Axes"
+            checked: true
+            on_changed: "ToggleAxes"
+          }
+
+          node qstd::check "chk_shapes" {
+            text: "Shapes"
+            checked: true
+            on_changed: "ToggleShapes"
+          }
+
+          node qstd::check "chk_aabbs" {
+            text: "AABBs"
+            checked: false
+            on_changed: "ToggleAabbs"
+          }
+
+          node qstd::check "chk_contacts" {
+            text: "Contacts"
+            checked: true
+            on_changed: "ToggleContacts"
+          }
+
+          node qstd::check "chk_velocities" {
+            text: "Velocities"
+            checked: true
+            on_changed: "ToggleVelocities"
+          }
+
+          node qstd::check "chk_joints" {
+            text: "Joints"
+            checked: true
+            on_changed: "ToggleJoints"
+          }
+
+          node qstd::check "chk_vehicle_debug" {
+            text: "Vehicle Wheels"
+            checked: true
+            on_changed: "ToggleVehicleDebug"
+          }
+        }
+
+        node qstd::vbox {
+          spacing: 8
+          paddings: 10
+          anchor: "top-fill"
+          color: "monet(SurfaceContainerHigh)"
+          corner_radius: 12
+
+          node qstd::text {
+            style: "section_title"
+            text: "Vehicle Test Rig"
+            color: "monet(Secondary)"
+          }
+
+          node qstd::choice "veh_drive_mode" {
+            tabs: ["Autopilot", "Manual"]
+            tab_id: 0
+            on_changed: "SetVehicleDriveMode"
+          }
+
+          node qstd::choice "veh_cast_mode" {
+            tabs: ["Raycast", "SphereSweep"]
+            tab_id: 0
+            on_changed: "SetVehicleCastMode"
+          }
+
+          node qstd::text "veh_throttle_label" {
+            style: "subtle_text"
+            text: "Throttle: 0.00"
+            color: "monet(OnSurface)"
+          }
+
+          node qstd::slider "veh_throttle" {
+            value: 0.0
+            min: -1.0
+            max: 1.0
+            anchor: "fill"
+            on_changed: "SetVehicleThrottle"
+          }
+
+          node qstd::text "veh_steer_label" {
+            style: "subtle_text"
+            text: "Steer: 0.00"
+            color: "monet(OnSurface)"
+          }
+
+          node qstd::slider "veh_steer" {
+            value: 0.0
+            min: -1.0
+            max: 1.0
+            anchor: "fill"
+            on_changed: "SetVehicleSteer"
+          }
+
+          node qstd::switch "sw_veh_brake" {
+            text: "Brake"
+            anchor: "fill"
+            checked: false
+            on_changed: "ToggleVehicleBrake"
+          }
+
+          node qstd::switch "sw_veh_handbrake" {
+            text: "Handbrake (Drift)"
+            anchor: "fill"
+            checked: false
+            on_changed: "ToggleVehicleHandbrake"
+          }
+
+          node qstd::switch "sw_follow_cam" {
+            text: "Follow Vehicle Cam"
+            anchor: "fill"
+            checked: true
+            on_changed: "ToggleFollowCam"
+          }
         }
       }
     }
 
-    node qstd::vbox {
-      anchor: "right-fill"
-      spacing: 10
-      paddings: 12
-      color: "monet(SurfaceContainer)"
-      corner_radius: 16
-      scrollable: true
+    node dock::pane "pane_profiler" {
+      title: "Profiler & Telemetry"
+      slot: "right"
 
       node qstd::vbox {
-        spacing: 6
-        paddings: 10
-        color: "monet(SurfaceContainerHigh)"
-        corner_radius: 12
+        anchor: "fill"
+        spacing: 10
+        paddings: 6
+        color: "transparent"
+        scrollable: true
 
-        node qstd::text {
-          style: "section_title"
-          text: "Profiler"
-          color: "monet(Primary)"
+        node qstd::vbox {
+          spacing: 6
+          paddings: 10
+          color: "monet(SurfaceContainerHigh)"
+          corner_radius: 12
+
+          node qstd::text {
+            style: "section_title"
+            text: "Profiler"
+            color: "monet(Primary)"
+          }
+
+          node qstd::multiprogressbar "profiler_bar" {
+            height: 16
+          }
+
+          node qstd::text "prof_counts" {
+            style: "metric_text"
+            text: "Bodies: 0000 | Joints: 00 | Isl: 00"
+            color: "monet(OnSurface)"
+          }
+
+          node qstd::text "prof_manifolds" {
+            style: "metric_text"
+            text: "Man: 0000 (Pts: 0000) | BP: 0000"
+            color: "monet(OnSurfaceVariant)"
+          }
+
+          node qstd::text "prof_total" {
+            style: "metric_text"
+            text: "Total: 0.000 ms"
+            color: "monet(Primary)"
+          }
+
+          node qstd::text "prof_integrator" {
+            style: "metric_text"
+            text: "Integ: 0.000 ms | CCD: 0.000 ms"
+            color: "monet(OnSurfaceVariant)"
+          }
+
+          node qstd::text "prof_collision" {
+            style: "metric_text"
+            text: "Broad: 0.000 ms | Narr: 0.000 ms"
+            color: "monet(OnSurfaceVariant)"
+          }
+
+          node qstd::text "prof_solver" {
+            style: "metric_text"
+            text: "Isl:   0.000 ms | Solv: 0.000 ms"
+            color: "monet(OnSurfaceVariant)"
+          }
         }
 
-        node qstd::multiprogressbar "profiler_bar" {
-          height: 16
-        }
+        node qstd::vbox {
+          spacing: 4
+          paddings: 10
+          color: "monet(SurfaceContainerHigh)"
+          corner_radius: 12
 
-        node qstd::text "prof_counts" {
-          style: "metric_text"
-          text: "Bodies: 0000 | Joints: 00 | Isl: 00"
-          color: "monet(OnSurface)"
-        }
+          node qstd::text {
+            style: "section_title"
+            text: "Vehicle Telemetry"
+            color: "monet(Secondary)"
+          }
 
-        node qstd::text "prof_manifolds" {
-          style: "metric_text"
-          text: "Man: 0000 (Pts: 0000) | BP: 0000"
-          color: "monet(OnSurfaceVariant)"
-        }
+          node qstd::text "veh_speed" {
+            style: "metric_text"
+            text: "Speed: -- km/h (-- m/s)"
+            color: "monet(Primary)"
+          }
 
-        node qstd::text "prof_total" {
-          style: "metric_text"
-          text: "Total: 0.000 ms"
-          color: "monet(Primary)"
-        }
+          node qstd::text "veh_state" {
+            style: "subtle_text"
+            text: "Wheels: -/- | Steer: -- deg"
+            color: "monet(OnSurface)"
+          }
 
-        node qstd::text "prof_integrator" {
-          style: "metric_text"
-          text: "Integ: 0.000 ms | CCD: 0.000 ms"
-          color: "monet(OnSurfaceVariant)"
-        }
-
-        node qstd::text "prof_collision" {
-          style: "metric_text"
-          text: "Broad: 0.000 ms | Narr: 0.000 ms"
-          color: "monet(OnSurfaceVariant)"
-        }
-
-        node qstd::text "prof_solver" {
-          style: "metric_text"
-          text: "Isl:   0.000 ms | Solv: 0.000 ms"
-          color: "monet(OnSurfaceVariant)"
+          node qstd::text "veh_susp" {
+            style: "subtle_text"
+            text: "Comp: [--, --, --, --] | Skid: --"
+            color: "monet(OnSurfaceVariant)"
+          }
         }
       }
+    }
+
+    node dock::pane "pane_events" {
+      title: "Event Log"
+      slot: "bottom"
 
       node qstd::vbox {
+        anchor: "fill"
         spacing: 4
-        paddings: 10
-        color: "monet(SurfaceContainerHigh)"
-        corner_radius: 12
-
-        node qstd::text {
-          style: "section_title"
-          text: "Vehicle Telemetry"
-          color: "monet(Secondary)"
-        }
-
-        node qstd::text "veh_speed" {
-          style: "metric_text"
-          text: "Speed: -- km/h (-- m/s)"
-          color: "monet(Primary)"
-        }
-
-        node qstd::text "veh_state" {
-          style: "subtle_text"
-          text: "Wheels: -/- | Steer: -- deg"
-          color: "monet(OnSurface)"
-        }
-
-        node qstd::text "veh_susp" {
-          style: "subtle_text"
-          text: "Comp: [--, --, --, --] | Skid: --"
-          color: "monet(OnSurfaceVariant)"
-        }
-      }
-
-      node qstd::vbox {
-        spacing: 4
-        paddings: 10
-        color: "monet(SurfaceContainerHigh)"
-        corner_radius: 12
-
-        node qstd::text {
-          style: "section_title"
-          text: "Event Log"
-          color: "monet(Secondary)"
-        }
+        paddings: 6
+        color: "transparent"
+        scrollable: true
 
         node qstd::text "ev_0" { style: "subtle_text" text: "Ready." color: "monet(OnSurfaceVariant)" }
         node qstd::text "ev_1" { style: "subtle_text" text: " " color: "monet(OnSurfaceVariant)" }
@@ -538,12 +631,8 @@ root qstd::vbox {
         node qstd::text "ev_8" { style: "subtle_text" text: " " color: "monet(OnSurfaceVariant)" }
         node qstd::text "ev_9" { style: "subtle_text" text: " " color: "monet(OnSurfaceVariant)" }
       }
-
-      node qstd::text {
-        style: "subtle_text"
-        text: "LMB Orbit | RMB Pan | Wheel Zoom"
-        color: "monet(OnSurfaceVariant)"
-      }
     }
+  }
+  }
   }
 }

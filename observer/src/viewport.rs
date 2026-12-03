@@ -9,9 +9,7 @@ use nimbus::core::{
 };
 use nimbus::math::{Color, Rect, Vec2};
 use nimbus::render2d::{Canvas2D, RectShape};
-use nimbus::rhi::{
-	CommandManager, Device, ExternalMemoryHandle, Format, ImportedTexture,
-};
+use nimbus::rhi::{CommandManager, Device, ExternalMemoryHandle, Format, ImportedTexture};
 use nimbus::theme::MonetRole;
 use std::cell::Cell;
 use std::sync::{Arc, Mutex};
@@ -39,22 +37,12 @@ impl Default for ViewportShared {
 	}
 }
 
+#[derive(Default)]
 pub struct MochiViewportTexture {
 	imported: Option<Box<dyn ImportedTexture>>,
 	pub texture_id: Option<u32>,
 	pub width: u32,
 	pub height: u32,
-}
-
-impl Default for MochiViewportTexture {
-	fn default() -> Self {
-		Self {
-			imported: None,
-			texture_id: None,
-			width: 0,
-			height: 0,
-		}
-	}
 }
 
 impl MochiViewportTexture {

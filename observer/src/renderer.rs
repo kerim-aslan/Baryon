@@ -358,6 +358,7 @@ impl SoftFramebuffer {
 		}
 	}
 
+	#[allow(dead_code)]
 	pub fn resize(&mut self, width: u32, height: u32) {
 		let w = width.max(1);
 		let h = height.max(1);

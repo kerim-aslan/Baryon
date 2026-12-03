@@ -11,12 +11,14 @@ mod renderer;
 mod scenes;
 mod sim;
 mod viewport;
+mod zen_bar;
 
 use baryon::{SimulationSettings, WheelCastMode};
 use mochi_bridge::MochiRenderEvent;
-use nimbus::core::{Application, MethodTable, ObjectID, UiTree, WidgetRegistry, Window};
+use nimbus::core::{Application, MethodTable, ObjectID, UiTree, WidgetRegistry, WindowBuilder};
+use nimbus::ext::gizmo::{CameraViewPreset, GizmoCamera, OrientationGizmo, Rad, Vec3 as GizmoVec3};
 use nimbus::math::Color;
-use nimbus::theme::{ElevationTokens, Monet, RadiusTokens, StrokeTokens, Theme};
+use nimbus::theme::{ElevationTokens, Monet, RadiusTokens, StrokeTokens, Theme, ThemeSubscription};
 use nimbus::ui::{Button, MultiProgressBar, ProgressSegment, SpinBox, Switch, Text, Toast};
 use render_worker::{RenderSignal, spawn_render_thread};
 use renderer::{ColorMode, RenderFrameData};
@@ -27,36 +29,31 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, TryLockError, mpsc};
 use viewport::{ObserverViewportWidget, ViewportShared};
+use zen_bar::{FitWidth, ZenAutoHideBar};
 
+#[derive(Default)]
 struct UiLocalState {
-	is_dark: bool,
+	/// 0 = Auto (System), 1 = Dark, 2 = Light
+	theme_mode: i32,
+	/// 0 = Auto (System), 1 = Ocean, 2 = Amber, 3 = Forest, 4 = Rose
 	palette_idx: i32,
-}
-
-impl Default for UiLocalState {
-	fn default() -> Self {
-		Self {
-			is_dark: true,
-			palette_idx: 0,
-		}
-	}
 }
 
 fn make_monet(palette: i32, is_dark: bool) -> Monet {
 	match palette {
-		1 => Monet::new(
+		2 => Monet::new(
 			Color::from_oklch(0.68, 0.14, 65.0),
 			Color::from_oklch(0.56, 0.05, 65.0),
 			Color::from_oklch(0.54, 0.07, 300.0),
 			is_dark,
 		),
-		2 => Monet::new(
+		3 => Monet::new(
 			Color::from_oklch(0.64, 0.13, 148.0),
 			Color::from_oklch(0.56, 0.05, 135.0),
 			Color::from_oklch(0.62, 0.10, 95.0),
 			is_dark,
 		),
-		3 => Monet::new(
+		4 => Monet::new(
 			Color::from_oklch(0.66, 0.15, 355.0),
 			Color::from_oklch(0.58, 0.06, 330.0),
 			Color::from_oklch(0.62, 0.11, 35.0),
@@ -73,7 +70,9 @@ fn make_monet(palette: i32, is_dark: bool) -> Monet {
 
 #[derive(Clone, Copy)]
 struct UiNodes {
+	zen_topbar: Option<ObjectID>,
 	viewport: Option<ObjectID>,
+	viewport_gizmo: Option<ObjectID>,
 	status_badge: Option<ObjectID>,
 	btn_play_pause: Option<ObjectID>,
 	scene_desc: Option<ObjectID>,
@@ -290,6 +289,10 @@ fn main() {
 	{
 		let mut registry = WidgetRegistry::global().write().unwrap();
 		nimbus::ui::register_widgets(&mut registry);
+		nimbus::ext::dock::register_widgets(&mut registry);
+		nimbus::ext::gizmo::register_widgets(&mut registry);
+		registry.register("observer::zen_bar", || Box::new(ZenAutoHideBar::default()));
+		registry.register("observer::fit_width", || Box::new(FitWidth));
 		registry.register("observer::viewport", move || {
 			Box::new(ObserverViewportWidget::new(
 				Arc::clone(&vp_for_widget),
@@ -298,18 +301,23 @@ fn main() {
 		});
 	}
 
+	let initial_monet = Monet::from_system().unwrap_or_else(|| make_monet(1, true));
+	if let Ok(mut vp) = viewport_shared.lock() {
+		vp.is_dark = initial_monet.surface.main.r < 0.5;
+	}
+
 	let theme = Theme {
 		elevation: ElevationTokens::default(),
 		radius: RadiusTokens::default(),
 		stroke: StrokeTokens::default(),
-		monet: Monet::from_system().unwrap_or_else(|| make_monet(0, true)),
+		monet: initial_monet,
 	};
 
 	let mut app = Application::new(theme);
 	let app_theme = app.theme;
 	let app_tasks = app.task_queue();
 
-	let main_handle = app.create_window(Window::new("Baryon Observer", 1480, 880));
+	let main_handle = app.create_window(WindowBuilder::new("Baryon Observer", 1520, 920).frameless().build());
 	let main_window = app.window_mut(main_handle).unwrap();
 	let tasks = main_window.task_queue();
 
@@ -339,7 +347,9 @@ fn main() {
 	);
 
 	let nodes_cell = Rc::new(Cell::new(UiNodes {
+		zen_topbar: None,
 		viewport: None,
+		viewport_gizmo: None,
 		status_badge: None,
 		btn_play_pause: None,
 		scene_desc: None,
@@ -495,7 +505,7 @@ fn main() {
 	}
 	{
 		let tx = cmd_tx.clone();
-		let tq = tasks;
+		let tq = tasks.clone();
 		let nc = Rc::clone(&nodes_cell);
 		events.register("SetVehicleSteer", move |val: f32| {
 			let clamped = val.clamp(-1.0, 1.0);
@@ -656,37 +666,193 @@ fn main() {
 			sig.notify();
 		});
 	}
+	let theme_sub: Rc<RefCell<Option<ThemeSubscription>>> = Rc::new(RefCell::new(None));
+	let apply_theme_selection = {
+		let app_tasks = app_tasks;
+		let theme_sub = Rc::clone(&theme_sub);
+		let vp = Arc::clone(&viewport_shared);
+		let sig = Arc::clone(&render_signal);
+		move |pal: i32, mode: i32| {
+			if pal == 0 || mode == 0 {
+				let queue = app_tasks.clone();
+				let vp_cb = Arc::clone(&vp);
+				let sig_cb = Arc::clone(&sig);
+				*theme_sub.borrow_mut() = Some(Monet::subscribe(move |sys_monet, _| {
+					let is_dark = match mode {
+						1 => true,
+						2 => false,
+						_ => sys_monet.surface.main.r < 0.5,
+					};
+					let monet = if pal == 0 {
+						if mode == 0 {
+							sys_monet
+						} else {
+							Monet::from_seed(sys_monet.primary.fixed, is_dark)
+						}
+					} else {
+						make_monet(pal, is_dark)
+					};
+					if let Ok(mut shared) = vp_cb.lock() {
+						shared.is_dark = is_dark;
+					}
+					sig_cb.notify();
+					queue.push_theme(move |theme| {
+						theme.monet = monet;
+					});
+				}));
+			} else {
+				*theme_sub.borrow_mut() = None;
+				let is_dark = mode == 1;
+				if let Ok(mut shared) = vp.lock() {
+					shared.is_dark = is_dark;
+				}
+				sig.notify();
+				app_tasks.push_theme(move |theme| {
+					theme.monet = make_monet(pal, is_dark);
+				});
+			}
+		}
+	};
+
+	apply_theme_selection(0, 0);
+
 	{
+		let tx = cmd_tx.clone();
+		let vp_cam = Arc::clone(&viewport_shared);
+		let sig = Arc::clone(&render_signal);
 		let st = Rc::clone(&ui_state);
-		let atq = app_tasks.clone();
-		events.register("ChangePalette", move |idx: i32, _label: String| {
-			let dark = {
-				let mut s = st.borrow_mut();
-				s.palette_idx = idx;
-				s.is_dark
+		let apply_theme = apply_theme_selection;
+		let tq_menu = tasks.clone();
+		let nc_menu = Rc::clone(&nodes_cell);
+		events.register("OnMenuAction", move |action: String, _menu: String| {
+			match action.as_str() {
+				"ToggleCompactBar" => {
+					let bar_id = nc_menu.get().zen_topbar;
+					tq_menu.push_tree(move |tree| {
+						if let Some(id) = bar_id
+							&& let Some(bar) = tree.get_widget_mut::<ZenAutoHideBar>(id)
+						{
+							let next = !bar.pinned;
+							bar.set_pinned(next);
+							tree.needs_layout = true;
+							tree.needs_redraw = true;
+						}
+					});
+				}
+				"TogglePause" => tx.send(PhysicsCommand::TogglePause),
+				"SingleStep" => tx.send(PhysicsCommand::SingleStep),
+				"ResetScene" => tx.send(PhysicsCommand::ResetScene),
+				"SaveSnapshot" => tx.send(PhysicsCommand::SaveSnapshot),
+				"LoadSnapshot" => tx.send(PhysicsCommand::LoadSnapshot),
+				"DropBox" => tx.send(PhysicsCommand::DropBox),
+				"DropSphere" => tx.send(PhysicsCommand::DropSphere),
+				"SliceBodies" => tx.send(PhysicsCommand::SliceBodies),
+				"FractureBodies" => tx.send(PhysicsCommand::FractureBodies),
+				"FireBullet" => tx.send(PhysicsCommand::FireBullet),
+				"ResetCamera" => {
+					if let Ok(mut vp) = vp_cam.lock() {
+						vp.camera.reset();
+					}
+					sig.notify();
+				}
+				"ThemeModeAuto" | "ThemeModeDark" | "ThemeModeLight" => {
+					let mode = match action.as_str() {
+						"ThemeModeDark" => 1,
+						"ThemeModeLight" => 2,
+						_ => 0,
+					};
+					let pal = {
+						let mut s = st.borrow_mut();
+						s.theme_mode = mode;
+						s.palette_idx
+					};
+					apply_theme(pal, mode);
+				}
+				"ThemePalAuto" | "ThemePalOcean" | "ThemePalAmber" | "ThemePalForest" | "ThemePalRose" => {
+					let pal = match action.as_str() {
+						"ThemePalOcean" => 1,
+						"ThemePalAmber" => 2,
+						"ThemePalForest" => 3,
+						"ThemePalRose" => 4,
+						_ => 0,
+					};
+					let mode = {
+						let mut s = st.borrow_mut();
+						s.palette_idx = pal;
+						s.theme_mode
+					};
+					apply_theme(pal, mode);
+				}
+				_ => {}
+			}
+		});
+	}
+	{
+		let vp = Arc::clone(&viewport_shared);
+		let sig = Arc::clone(&render_signal);
+		let tq = tasks.clone();
+		let nc = Rc::clone(&nodes_cell);
+		events.register("GizmoCameraSnap", move |preset: String| {
+			let (yaw, pitch) = match preset.as_str() {
+				"Right" => CameraViewPreset::Right.orbit_angles(),
+				"Left" => CameraViewPreset::Left.orbit_angles(),
+				"Top" => CameraViewPreset::Top.orbit_angles(),
+				"Bottom" => CameraViewPreset::Bottom.orbit_angles(),
+				"Back" => CameraViewPreset::Back.orbit_angles(),
+				_ => CameraViewPreset::Front.orbit_angles(),
 			};
-			atq.push_theme(move |theme| {
-				theme.monet = make_monet(idx, dark);
+			if let Ok(mut shared) = vp.lock() {
+				shared.camera.yaw = yaw;
+				shared.camera.pitch = pitch.clamp(-1.45, 1.45);
+			}
+			sig.notify();
+			let gizmo_id = nc.get().viewport_gizmo;
+			tq.push_tree(move |tree| {
+				if let Some(id) = gizmo_id
+					&& let Some(orient) = tree.get_widget_mut::<OrientationGizmo>(id)
+				{
+					let cam = GizmoCamera::from_orbit(
+						GizmoVec3::ZERO,
+						5.0,
+						yaw,
+						pitch.clamp(-1.45, 1.45),
+						Rad::new(std::f32::consts::FRAC_PI_4),
+						1.0,
+					);
+					orient.animate_camera(cam);
+				}
 			});
 		});
 	}
 	{
-		let st = Rc::clone(&ui_state);
 		let vp = Arc::clone(&viewport_shared);
 		let sig = Arc::clone(&render_signal);
-		events.register("ChangeThemeMode", move |idx: i32, _label: String| {
-			let dark = idx == 0;
-			let pal = {
-				let mut s = st.borrow_mut();
-				s.is_dark = dark;
-				s.palette_idx
+		let tq = tasks;
+		let nc = Rc::clone(&nodes_cell);
+		events.register("GizmoCameraOrbit", move |dyaw: f32, dpitch: f32| {
+			let (yaw, pitch) = if let Ok(mut shared) = vp.lock() {
+				shared.camera.yaw += dyaw;
+				shared.camera.pitch = (shared.camera.pitch + dpitch).clamp(-1.45, 1.45);
+				(shared.camera.yaw, shared.camera.pitch)
+			} else {
+				return;
 			};
-			if let Ok(mut shared) = vp.lock() {
-				shared.is_dark = dark;
-			}
 			sig.notify();
-			app_tasks.push_theme(move |theme| {
-				theme.monet = make_monet(pal, dark);
+			let gizmo_id = nc.get().viewport_gizmo;
+			tq.push_tree(move |tree| {
+				if let Some(id) = gizmo_id
+					&& let Some(orient) = tree.get_widget_mut::<OrientationGizmo>(id)
+				{
+					let cam = GizmoCamera::from_orbit(
+						GizmoVec3::ZERO,
+						5.0,
+						yaw,
+						pitch,
+						Rad::new(std::f32::consts::FRAC_PI_4),
+						1.0,
+					);
+					orient.set_camera(cam);
+				}
 			});
 		});
 	}
@@ -700,7 +866,9 @@ fn main() {
 	.expect("Failed to load observer.qdl");
 
 	let nodes = UiNodes {
+		zen_topbar: scene.named_nodes.get("zen_topbar").copied(),
 		viewport: scene.named_nodes.get("physics_viewport").copied(),
+		viewport_gizmo: scene.named_nodes.get("viewport_gizmo").copied(),
 		status_badge: scene.named_nodes.get("status_badge").copied(),
 		btn_play_pause: scene.named_nodes.get("btn_play_pause").copied(),
 		scene_desc: scene.named_nodes.get("scene_desc").copied(),
@@ -739,8 +907,28 @@ fn main() {
 	nodes_cell.set(nodes);
 
 	let mut last_ui_sim_gen = 0_u64;
+	let mut last_gizmo_angles: Option<(f32, f32)> = None;
 
 	app.set_on_pre_render(move |device, cmd_manager, window| {
+		if let Some(bar_id) = nodes.zen_topbar {
+			let mut is_hovering_bar = false;
+			let mut cur = window.tree().hovered_node;
+			while let Some(id) = cur {
+				if id == bar_id {
+					is_hovering_bar = true;
+					break;
+				}
+				cur = window.tree().parent(id);
+			}
+			if let Some(bar) = window.tree_mut().get_widget_mut::<ZenAutoHideBar>(bar_id) {
+				let prev_anim = bar.is_animating();
+				bar.set_hovered(is_hovering_bar);
+				if prev_anim || bar.is_animating() {
+					window.tree_mut().needs_layout = true;
+					window.tree_mut().needs_redraw = true;
+				}
+			}
+		}
 		while let Ok(notice) = ui_rx.try_recv() {
 			match notice {
 				UiNotice::SyncSettings { settings, scene } => {
@@ -792,6 +980,28 @@ fn main() {
 				Err(err) => {
 					eprintln!("Failed to import Mochi viewport texture: {err}");
 				}
+			}
+		}
+
+		// Sync OrientationGizmo with viewport camera when user orbits the 3D scene.
+		if let Some(gizmo_id) = nodes.viewport_gizmo
+			&& let Ok(shared) = viewport_shared.lock()
+		{
+			let angles = (shared.camera.yaw, shared.camera.pitch);
+			let changed = last_gizmo_angles
+				.map(|(y, p)| (y - angles.0).abs() > 1e-4 || (p - angles.1).abs() > 1e-4)
+				.unwrap_or(true);
+			if changed && let Some(orient) = window.tree_mut().get_widget_mut::<OrientationGizmo>(gizmo_id) {
+				last_gizmo_angles = Some(angles);
+				let cam = GizmoCamera::from_orbit(
+					GizmoVec3::ZERO,
+					5.0,
+					angles.0,
+					angles.1,
+					Rad::new(std::f32::consts::FRAC_PI_4),
+					1.0,
+				);
+				orient.set_camera(cam);
 			}
 		}
 

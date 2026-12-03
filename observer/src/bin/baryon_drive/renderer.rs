@@ -281,14 +281,13 @@ fn spawn_player_car(mochi: &mut MochiGpuContext, frame: &GameRenderFrame) {
 		];
 		let wheel_pose = Pose::new(w.wheel_center, w.wheel_pose.orientation * cyl_align);
 		mochi.spawn_cylinder(&wheel_pose, w.radius, w.width * 0.5, tire_col, true);
-		mochi.debug_draw_mut().line(
-			to_mochi_vec3(w.hardpoint),
-			to_mochi_vec3(w.wheel_center),
-			strut_col,
-		);
+		mochi
+			.debug_draw_mut()
+			.line(to_mochi_vec3(w.hardpoint), to_mochi_vec3(w.wheel_center), strut_col);
 	}
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_drive_mochi(
 	mochi: &mut MochiGpuContext,
 	camera: &mut ChaseCameraState,
