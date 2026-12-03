@@ -400,6 +400,84 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 		}
 	}
 
+	/// Best-first point proximity traversal with dynamic `max_dist_sq` pruning.
+	/// `callback(payload, current_max_dist_sq)` returns the updated (tightened) squared distance limit.
+	pub fn query_point_pruned(&self, point: Vec3, mut max_dist_sq: f32, mut callback: impl FnMut(T, f32) -> f32) {
+		if !point.is_finite() || max_dist_sq.is_nan() || max_dist_sq < 0.0 {
+			return;
+		}
+		let Some(root) = self.root else {
+			return;
+		};
+		let nodes = &self.nodes;
+		let root_d2 = nodes[root as usize].aabb.distance_squared_to_point(point);
+		if root_d2 > max_dist_sq {
+			return;
+		}
+
+		let mut stack = [(0u32, 0.0_f32); 32];
+		let mut sp = 1usize;
+		stack[0] = (root, root_d2);
+		let mut overflow: Vec<(u32, f32)> = Vec::new();
+
+		macro_rules! push_node {
+			($item:expr) => {
+				if sp < 32 {
+					stack[sp] = $item;
+					sp += 1;
+				} else {
+					overflow.push($item);
+				}
+			};
+		}
+
+		while sp > 0 || !overflow.is_empty() {
+			let (idx, node_d2) = if let Some(top) = overflow.pop() {
+				top
+			} else {
+				sp -= 1;
+				stack[sp]
+			};
+			if node_d2 > max_dist_sq {
+				continue;
+			}
+			let node = &nodes[idx as usize];
+			let l = node.left;
+			if l == NONE {
+				if let Some(payload) = node.payload {
+					let next_max = callback(payload, max_dist_sq);
+					if !next_max.is_nan() && next_max >= 0.0 && next_max < max_dist_sq {
+						max_dist_sq = next_max;
+					}
+				}
+			} else {
+				let r = node.right;
+				let d2_l = nodes[l as usize].aabb.distance_squared_to_point(point);
+				let d2_r = if r == NONE {
+					f32::INFINITY
+				} else {
+					nodes[r as usize].aabb.distance_squared_to_point(point)
+				};
+				let hit_l = d2_l <= max_dist_sq;
+				let hit_r = r != NONE && d2_r <= max_dist_sq;
+				match (hit_l, hit_r) {
+					(true, true) => {
+						if d2_l <= d2_r {
+							push_node!((r, d2_r));
+							push_node!((l, d2_l));
+						} else {
+							push_node!((l, d2_l));
+							push_node!((r, d2_r));
+						}
+					}
+					(true, false) => push_node!((l, d2_l)),
+					(false, true) => push_node!((r, d2_r)),
+					(false, false) => {}
+				}
+			}
+		}
+	}
+
 	fn insert_leaf_into_tree(&mut self, leaf_idx: u32) {
 		let Some(mut search_idx) = self.root else {
 			self.root = Some(leaf_idx);

@@ -161,7 +161,9 @@ root qstd::vbox {
           "Bullet vs Glass Pane",
           "Buoyancy Pool & Righting Torque",
           "Buoyant River Current & Shards",
-          "Force Fields (Zero-G, Wind, Blast)"
+          "Force Fields (Zero-G, Wind, Blast)",
+          "Raycast Vehicle — Test Track & Obstacles",
+          "Raycast Vehicle — Terrain & Hills"
         ]
         selected: 0
         on_changed: "SelectScene"
@@ -309,6 +311,87 @@ root qstd::vbox {
           checked: true
           on_changed: "ToggleJoints"
         }
+
+        node qstd::check "chk_vehicle_debug" {
+          text: "Vehicle Wheels"
+          checked: true
+          on_changed: "ToggleVehicleDebug"
+        }
+      }
+
+      node qstd::vbox {
+        spacing: 8
+        paddings: 10
+        anchor: "top-fill"
+        color: "monet(SurfaceContainerHigh)"
+        corner_radius: 12
+
+        node qstd::text {
+          style: "section_title"
+          text: "Vehicle Test Rig"
+          color: "monet(Secondary)"
+        }
+
+        node qstd::choice "veh_drive_mode" {
+          tabs: ["Autopilot", "Manual"]
+          tab_id: 0
+          on_changed: "SetVehicleDriveMode"
+        }
+
+        node qstd::choice "veh_cast_mode" {
+          tabs: ["Raycast", "SphereSweep"]
+          tab_id: 0
+          on_changed: "SetVehicleCastMode"
+        }
+
+        node qstd::text "veh_throttle_label" {
+          style: "subtle_text"
+          text: "Throttle: 0.00"
+          color: "monet(OnSurface)"
+        }
+
+        node qstd::slider "veh_throttle" {
+          value: 0.0
+          min: -1.0
+          max: 1.0
+          anchor: "fill"
+          on_changed: "SetVehicleThrottle"
+        }
+
+        node qstd::text "veh_steer_label" {
+          style: "subtle_text"
+          text: "Steer: 0.00"
+          color: "monet(OnSurface)"
+        }
+
+        node qstd::slider "veh_steer" {
+          value: 0.0
+          min: -1.0
+          max: 1.0
+          anchor: "fill"
+          on_changed: "SetVehicleSteer"
+        }
+
+        node qstd::switch "sw_veh_brake" {
+          text: "Brake"
+          anchor: "fill"
+          checked: false
+          on_changed: "ToggleVehicleBrake"
+        }
+
+        node qstd::switch "sw_veh_handbrake" {
+          text: "Handbrake (Drift)"
+          anchor: "fill"
+          checked: false
+          on_changed: "ToggleVehicleHandbrake"
+        }
+
+        node qstd::switch "sw_follow_cam" {
+          text: "Follow Vehicle Cam"
+          anchor: "fill"
+          checked: true
+          on_changed: "ToggleFollowCam"
+        }
       }
     }
 
@@ -397,6 +480,37 @@ root qstd::vbox {
         node qstd::text "prof_solver" {
           style: "metric_text"
           text: "Isl:   0.000 ms | Solv: 0.000 ms"
+          color: "monet(OnSurfaceVariant)"
+        }
+      }
+
+      node qstd::vbox {
+        spacing: 4
+        paddings: 10
+        color: "monet(SurfaceContainerHigh)"
+        corner_radius: 12
+
+        node qstd::text {
+          style: "section_title"
+          text: "Vehicle Telemetry"
+          color: "monet(Secondary)"
+        }
+
+        node qstd::text "veh_speed" {
+          style: "metric_text"
+          text: "Speed: -- km/h (-- m/s)"
+          color: "monet(Primary)"
+        }
+
+        node qstd::text "veh_state" {
+          style: "subtle_text"
+          text: "Wheels: -/- | Steer: -- deg"
+          color: "monet(OnSurface)"
+        }
+
+        node qstd::text "veh_susp" {
+          style: "subtle_text"
+          text: "Comp: [--, --, --, --] | Skid: --"
           color: "monet(OnSurfaceVariant)"
         }
       }

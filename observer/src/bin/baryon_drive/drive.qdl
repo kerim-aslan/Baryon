@@ -1,0 +1,181 @@
+styles {
+  hud_big {
+    font_size: 18
+  }
+  hud_med {
+    font_size: 14
+  }
+  hud_small {
+    font_size: 12
+  }
+}
+
+root qstd::vbox {
+  spacing: 8
+  paddings: 10
+  color: "monet(SurfaceContainerLowest)"
+
+  node qstd::hbox {
+    anchor: "top-fill"
+    spacing: 10
+    paddings: 10
+    color: "monet(SurfaceContainer)"
+    corner_radius: 14
+    scrollable: true
+
+    node qstd::text {
+      text: "BARYON DRIVE"
+      color: "monet(Primary)"
+      font_size: 19
+    }
+
+    node qstd::combobox "track_selector" {
+      title: "Arena / Track"
+      items: [
+        "Baryon Chaos Arena — Destruction & Physics",
+        "Neon Circuit — Time Trial & Drift",
+        "Stunt Arena — Ramps, Seesaw & Ice",
+        "Canyon Hills — Offroad Rally"
+      ]
+      selected: 0
+      on_changed: "SelectTrack"
+    }
+
+    node qstd::button "btn_cannon" {
+      text: "Cannon (E)"
+      variant: "filled"
+      on_click: "FireCannon"
+    }
+
+    node qstd::button "btn_blast" {
+      text: "Blast (X)"
+      variant: "filled"
+      on_click: "TriggerShockwave"
+    }
+
+    node qstd::button "btn_slowmo" {
+      text: "Slow-Mo (T)"
+      variant: "tonal"
+      on_click: "ToggleSlowMo"
+    }
+
+    node qstd::button "btn_camera" {
+      text: "Cam: Chase"
+      variant: "tonal"
+      on_click: "CycleCamera"
+    }
+
+    node qstd::choice "cast_mode" {
+      tabs: ["SphereSweep", "Raycast"]
+      tab_id: 0
+      on_changed: "SetCastMode"
+    }
+
+    node qstd::button {
+      text: "Flip (F)"
+      variant: "outlined"
+      on_click: "FlipCar"
+    }
+
+    node qstd::button {
+      text: "Respawn (R)"
+      variant: "outlined"
+      on_click: "ResetCar"
+    }
+
+    node qstd::button {
+      text: "Restart"
+      variant: "outlined"
+      on_click: "RestartTrack"
+    }
+
+    node qstd::button "btn_pause" {
+      text: "Pause"
+      variant: "filled"
+      on_click: "TogglePause"
+    }
+  }
+
+  node baryon_drive::viewport "game_viewport" {
+    anchor: "fill"
+    corner_radius: 14
+    border_width: 1.5
+  }
+
+  node qstd::hbox {
+    anchor: "bottom-fill"
+    spacing: 16
+    paddings: 10
+    color: "monet(SurfaceContainer)"
+    corner_radius: 14
+    scrollable: true
+
+    node qstd::vbox {
+      spacing: 4
+
+      node qstd::text "hud_speed" {
+        style: "hud_big"
+        text: "  0 km/h | GEAR N"
+        color: "monet(Primary)"
+      }
+
+      node qstd::text "hud_wheels" {
+        style: "hud_small"
+        text: "Wheels: 4/4 | SphereSweep | Neon Circuit"
+        color: "monet(OnSurfaceVariant)"
+      }
+    }
+
+    node qstd::vbox {
+      spacing: 4
+
+      node qstd::text "hud_nitro_label" {
+        style: "hud_med"
+        text: "NITRO 100%"
+        color: "monet(Secondary)"
+      }
+
+      node qstd::multiprogressbar "hud_nitro" {
+        height: 14
+      }
+    }
+
+    node qstd::vbox {
+      spacing: 4
+
+      node qstd::text "hud_lap" {
+        style: "hud_med"
+        text: "LAP 1 | CP 0/10 | 00:00.0 | BEST --:--.-"
+        color: "monet(OnSurface)"
+      }
+
+      node qstd::text "hud_drift" {
+        style: "hud_med"
+        text: "DRIFT +0 | SCORE 0"
+        color: "monet(Primary)"
+      }
+    }
+
+    node qstd::vbox {
+      spacing: 4
+
+      node qstd::text "hud_chaos" {
+        style: "hud_big"
+        text: "CHAOS 0 | x1 | SHARDS 0"
+        color: "monet(Primary)"
+      }
+
+      node qstd::text "hud_weapons" {
+        style: "hud_small"
+        text: "Cannon: READY | Blast: READY | Vortex: ON"
+        color: "monet(Secondary)"
+      }
+    }
+
+    node qstd::text {
+      style: "hud_small"
+      text: "WASD: Drive | SPACE: Drift | SHIFT: Nitro | E: Cannon | X: Blast | T: Slow-Mo | G: Vortex | C: Cam | F: Flip | R: Respawn"
+      color: "monet(OnSurfaceVariant)"
+    }
+  }
+}

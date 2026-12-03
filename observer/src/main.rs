@@ -11,7 +11,7 @@ mod scenes;
 mod sim;
 mod viewport;
 
-use baryon::SimulationSettings;
+use baryon::{SimulationSettings, WheelCastMode};
 use nimbus::core::{Application, MethodTable, ObjectID, UiTree, WidgetRegistry, Window};
 use nimbus::math::Color;
 use nimbus::theme::{ElevationTokens, Monet, RadiusTokens, StrokeTokens, Theme};
@@ -89,10 +89,15 @@ struct UiNodes {
 	prof_integrator: Option<ObjectID>,
 	prof_collision: Option<ObjectID>,
 	prof_solver: Option<ObjectID>,
+	veh_throttle_label: Option<ObjectID>,
+	veh_steer_label: Option<ObjectID>,
+	veh_speed: Option<ObjectID>,
+	veh_state: Option<ObjectID>,
+	veh_susp: Option<ObjectID>,
 	event_lines: [Option<ObjectID>; 10],
 }
 
-fn sync_settings_widgets(tree: &mut UiTree, nodes: UiNodes, s: &SimulationSettings, desc: &str) {
+fn sync_settings_widgets(tree: &mut UiTree, nodes: &UiNodes, s: &SimulationSettings, desc: &str) {
 	if let Some(id) = nodes.sw_sleeping
 		&& let Some(sw) = tree.get_widget_mut::<Switch>(id)
 	{
@@ -125,7 +130,7 @@ fn sync_settings_widgets(tree: &mut UiTree, nodes: UiNodes, s: &SimulationSettin
 	}
 }
 
-fn update_ui_readouts(tree: &mut UiTree, nodes: UiNodes, frame: &RenderFrameData) {
+fn update_ui_readouts(tree: &mut UiTree, nodes: &UiNodes, frame: &RenderFrameData) {
 	let p = &frame.profile;
 	if let Some(id) = nodes.status_badge
 		&& let Some(txt) = tree.get_widget_mut::<Text>(id)
@@ -168,6 +173,46 @@ fn update_ui_readouts(tree: &mut UiTree, nodes: UiNodes, frame: &RenderFrameData
 		&& let Some(txt) = tree.get_widget_mut::<Text>(id)
 	{
 		txt.text = format!("Isl:   {:.3} ms | Solv: {:.3} ms", p.island_ms, p.solver_ms);
+	}
+	if let Some(vt) = frame.vehicle_telemetry {
+		if let Some(id) = nodes.veh_speed
+			&& let Some(txt) = tree.get_widget_mut::<Text>(id)
+		{
+			txt.text = format!("Speed: {:5.1} km/h ({:4.1} m/s)", vt.speed_kmh, vt.forward_speed);
+		}
+		if let Some(id) = nodes.veh_state
+			&& let Some(txt) = tree.get_widget_mut::<Text>(id)
+		{
+			let mode = if vt.autopilot { "Auto" } else { "Manual" };
+			txt.text = format!(
+				"W:{}/{} | {:.1} deg | {} ({})",
+				vt.grounded_wheels, vt.total_wheels, vt.steer_deg, vt.cast_mode_label, mode
+			);
+		}
+		if let Some(id) = nodes.veh_susp
+			&& let Some(txt) = tree.get_widget_mut::<Text>(id)
+		{
+			txt.text = format!(
+				"C:[{:.2},{:.2},{:.2},{:.2}] Sk:{:.2}",
+				vt.compressions[0], vt.compressions[1], vt.compressions[2], vt.compressions[3], vt.max_skid
+			);
+		}
+	} else {
+		if let Some(id) = nodes.veh_speed
+			&& let Some(txt) = tree.get_widget_mut::<Text>(id)
+		{
+			txt.text = "Speed: -- km/h (-- m/s)".to_owned();
+		}
+		if let Some(id) = nodes.veh_state
+			&& let Some(txt) = tree.get_widget_mut::<Text>(id)
+		{
+			txt.text = "No active vehicle in scene".to_owned();
+		}
+		if let Some(id) = nodes.veh_susp
+			&& let Some(txt) = tree.get_widget_mut::<Text>(id)
+		{
+			txt.text = "Comp: [--, --, --, --] | Skid: --".to_owned();
+		}
 	}
 	if let Some(id) = nodes.profiler_bar
 		&& let Some(bar) = tree.get_widget_mut::<MultiProgressBar>(id)
@@ -220,6 +265,9 @@ fn main() {
 		bodies: Vec::new(),
 		joints: Vec::new(),
 		contacts: Vec::new(),
+		vehicle_wheels: Vec::new(),
+		vehicle_telemetry: None,
+		follow_target: None,
 		profile: Default::default(),
 		body_count: 0,
 		joint_count: 0,
@@ -307,6 +355,11 @@ fn main() {
 		prof_integrator: None,
 		prof_collision: None,
 		prof_solver: None,
+		veh_throttle_label: None,
+		veh_steer_label: None,
+		veh_speed: None,
+		veh_state: None,
+		veh_susp: None,
 		event_lines: [None; 10],
 	}));
 
@@ -389,7 +442,7 @@ fn main() {
 	}
 	{
 		let tx = cmd_tx.clone();
-		let tq = tasks;
+		let tq = tasks.clone();
 		let nc = Rc::clone(&nodes_cell);
 		events.register("SetBulletSpeed", move |val: f32| {
 			let clamped = val.clamp(5.0, 250.0);
@@ -402,6 +455,79 @@ fn main() {
 					txt.text = format!("Bullet: {:.0} m/s", clamped);
 				}
 			});
+		});
+	}
+	{
+		let tx = cmd_tx.clone();
+		events.register("SetVehicleDriveMode", move |idx: i32, _label: String| {
+			tx.send(PhysicsCommand::SetVehicleAutopilot(idx == 0));
+		});
+	}
+	{
+		let tx = cmd_tx.clone();
+		events.register("SetVehicleCastMode", move |idx: i32, _label: String| {
+			let mode = if idx == 1 {
+				WheelCastMode::SphereSweep
+			} else {
+				WheelCastMode::Raycast
+			};
+			tx.send(PhysicsCommand::SetVehicleCastMode(mode));
+		});
+	}
+	{
+		let tx = cmd_tx.clone();
+		let tq = tasks.clone();
+		let nc = Rc::clone(&nodes_cell);
+		events.register("SetVehicleThrottle", move |val: f32| {
+			let clamped = val.clamp(-1.0, 1.0);
+			tx.send(PhysicsCommand::SetVehicleThrottle(clamped));
+			let lbl_id = nc.get().veh_throttle_label;
+			tq.push_tree(move |tree| {
+				if let Some(id) = lbl_id
+					&& let Some(txt) = tree.get_widget_mut::<Text>(id)
+				{
+					txt.text = format!("Throttle: {:.2}", clamped);
+				}
+			});
+		});
+	}
+	{
+		let tx = cmd_tx.clone();
+		let tq = tasks;
+		let nc = Rc::clone(&nodes_cell);
+		events.register("SetVehicleSteer", move |val: f32| {
+			let clamped = val.clamp(-1.0, 1.0);
+			tx.send(PhysicsCommand::SetVehicleSteer(clamped));
+			let lbl_id = nc.get().veh_steer_label;
+			tq.push_tree(move |tree| {
+				if let Some(id) = lbl_id
+					&& let Some(txt) = tree.get_widget_mut::<Text>(id)
+				{
+					txt.text = format!("Steer: {:.2}", clamped);
+				}
+			});
+		});
+	}
+	{
+		let tx = cmd_tx.clone();
+		events.register("ToggleVehicleBrake", move |checked: bool| {
+			tx.send(PhysicsCommand::SetVehicleBrake(checked));
+		});
+	}
+	{
+		let tx = cmd_tx.clone();
+		events.register("ToggleVehicleHandbrake", move |checked: bool| {
+			tx.send(PhysicsCommand::SetVehicleHandbrake(checked));
+		});
+	}
+	{
+		let vp = Arc::clone(&viewport_shared);
+		let sig = Arc::clone(&render_signal);
+		events.register("ToggleFollowCam", move |checked: bool| {
+			if let Ok(mut shared) = vp.lock() {
+				shared.follow_vehicle = checked;
+			}
+			sig.notify();
 		});
 	}
 	{
@@ -519,6 +645,16 @@ fn main() {
 		});
 	}
 	{
+		let vp = Arc::clone(&viewport_shared);
+		let sig = Arc::clone(&render_signal);
+		events.register("ToggleVehicleDebug", move |v: bool| {
+			if let Ok(mut shared) = vp.lock() {
+				shared.opts.show_vehicle_debug = v;
+			}
+			sig.notify();
+		});
+	}
+	{
 		let st = Rc::clone(&ui_state);
 		let atq = app_tasks.clone();
 		events.register("ChangePalette", move |idx: i32, _label: String| {
@@ -580,6 +716,11 @@ fn main() {
 		prof_integrator: scene.named_nodes.get("prof_integrator").copied(),
 		prof_collision: scene.named_nodes.get("prof_collision").copied(),
 		prof_solver: scene.named_nodes.get("prof_solver").copied(),
+		veh_throttle_label: scene.named_nodes.get("veh_throttle_label").copied(),
+		veh_steer_label: scene.named_nodes.get("veh_steer_label").copied(),
+		veh_speed: scene.named_nodes.get("veh_speed").copied(),
+		veh_state: scene.named_nodes.get("veh_state").copied(),
+		veh_susp: scene.named_nodes.get("veh_susp").copied(),
 		event_lines: [
 			scene.named_nodes.get("ev_0").copied(),
 			scene.named_nodes.get("ev_1").copied(),
@@ -603,7 +744,7 @@ fn main() {
 		while let Ok(notice) = ui_rx.try_recv() {
 			match notice {
 				UiNotice::SyncSettings { settings, scene } => {
-					sync_settings_widgets(window.tree_mut(), nodes, &settings, scene.description());
+					sync_settings_widgets(window.tree_mut(), &nodes, &settings, scene.description());
 				}
 				UiNotice::PauseChanged(paused) => {
 					if let Some(id) = nodes.btn_play_pause
@@ -657,7 +798,7 @@ fn main() {
 					let frame = Arc::clone(&guard);
 					drop(guard);
 					last_ui_sim_gen = cur_sim_gen;
-					update_ui_readouts(window.tree_mut(), nodes, &frame);
+					update_ui_readouts(window.tree_mut(), &nodes, &frame);
 				}
 				Err(TryLockError::WouldBlock) => {
 					window.tree.needs_redraw = true;

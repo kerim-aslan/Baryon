@@ -1,9 +1,11 @@
 // Copyright (C) 2025-2026 Kerim Aslan
 // SPDX-License-Identifier: GPL-3.0-only
 
-use baryon::collision::{CompoundChild, StaticMeshData};
+use baryon::collision::{CompoundChild, HeightfieldData, StaticMeshData};
 use baryon::math::{Pose, Quat, Vec3};
-use baryon::{BodyDesc, BodyType, JointDesc, LockAxis, PhysicsWorld, Shape};
+use baryon::{
+	BodyDesc, BodyType, JointDesc, LockAxis, PhysicsWorld, RaycastVehicle, RaycastVehicleDesc, Shape, WheelCastMode,
+};
 use std::f32::consts::FRAC_PI_4;
 use std::sync::Arc;
 
@@ -34,10 +36,12 @@ pub enum SceneKind {
 	BuoyancyPool,
 	BuoyancyRiverCurrent,
 	ForceFieldsShowcase,
+	VehicleTestTrack,
+	VehicleTerrainSlope,
 }
 
 impl SceneKind {
-	pub const ALL: [Self; 25] = [
+	pub const ALL: [Self; 27] = [
 		Self::BoxStacking,
 		Self::TunnelingCcd,
 		Self::Ccd850Mps,
@@ -63,6 +67,8 @@ impl SceneKind {
 		Self::BuoyancyPool,
 		Self::BuoyancyRiverCurrent,
 		Self::ForceFieldsShowcase,
+		Self::VehicleTestTrack,
+		Self::VehicleTerrainSlope,
 	];
 
 	#[must_use]
@@ -93,6 +99,8 @@ impl SceneKind {
 			Self::BuoyancyPool => "Buoyancy Pool & Righting Torque",
 			Self::BuoyancyRiverCurrent => "Buoyant River Current & Shards",
 			Self::ForceFieldsShowcase => "Force Fields (Zero-G, Wind, Blast)",
+			Self::VehicleTestTrack => "Raycast Vehicle — Test Track & Obstacles",
+			Self::VehicleTerrainSlope => "Raycast Vehicle — Terrain & Hills",
 		}
 	}
 
@@ -160,6 +168,12 @@ impl SceneKind {
 			Self::ForceFieldsShowcase => {
 				"Zero-G zone (left), turbulent wind tunnel (center), radial attractor & periodic occluded blast (right)."
 			}
+			Self::VehicleTestTrack => {
+				"4-wheel Raycast/SphereSweep vehicle over speed bumps, ramp, slalom crates, seesaw bridge, and ice patch."
+			}
+			Self::VehicleTerrainSlope => {
+				"SphereSweep suspension traversing rolling HeightfieldData hills and valleys with dynamic crates."
+			}
 		}
 	}
 }
@@ -177,13 +191,23 @@ fn add_ground(world: &mut PhysicsWorld, half_w: f32) {
 	});
 }
 
+fn terrain_height(wx: f32, wz: f32) -> f32 {
+	(wz * 0.10).cos().mul_add(0.55, (wx * 0.11).sin() * 0.85)
+}
+
+#[cfg(test)]
 pub fn load_scene(world: &mut PhysicsWorld, kind: SceneKind) {
+	let _ = load_scene_with_vehicle(world, kind);
+}
+
+pub fn load_scene_with_vehicle(world: &mut PhysicsWorld, kind: SceneKind) -> Option<RaycastVehicle> {
 	world.clear();
 	let mut settings = *world.settings();
 	settings.set_gyroscopic_torque(false);
 	settings.set_sleeping(true);
 	world.set_settings(settings);
 	world.set_acceleration_field(Vec3::new(0.0, -9.81, 0.0));
+	let mut spawned_vehicle: Option<RaycastVehicle> = None;
 
 	match kind {
 		SceneKind::BoxStacking => {
@@ -309,7 +333,7 @@ pub fn load_scene(world: &mut PhysicsWorld, kind: SceneKind) {
 				body_type: BodyType::Static,
 				..Default::default()
 			}) else {
-				return;
+				return None;
 			};
 			let mut prev = anchor;
 			let mut prev_pos = Vec3::new(0.0, 9.0, 0.0);
@@ -351,7 +375,7 @@ pub fn load_scene(world: &mut PhysicsWorld, kind: SceneKind) {
 				body_type: BodyType::Static,
 				..Default::default()
 			}) else {
-				return;
+				return None;
 			};
 			if let Ok(beam) = world.create_body(BodyDesc {
 				pose: Pose::from_position(Vec3::new(1.5, 6.0, 0.0)),
@@ -1277,5 +1301,159 @@ pub fn load_scene(world: &mut PhysicsWorld, kind: SceneKind) {
 				..Default::default()
 			});
 		}
+		SceneKind::VehicleTestTrack => {
+			// Large tarmac floor (y = 0 surface).
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(25.0, -0.5, 0.0)),
+				shape: Shape::Box {
+					half_extents: Vec3::new(90.0, 0.5, 90.0),
+				},
+				body_type: BodyType::Static,
+				friction: 0.85,
+				restitution: 0.0,
+				..Default::default()
+			});
+
+			// Vehicle chassis.
+			if let Ok(chassis) = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(0.0, 1.0, 0.0)),
+				shape: Shape::Box {
+					half_extents: Vec3::new(2.0, 0.35, 0.9),
+				},
+				mass: 1300.0,
+				friction: 0.4,
+				linear_damping: 0.02,
+				angular_damping: 0.05,
+				..Default::default()
+			}) {
+				spawned_vehicle = RaycastVehicle::new(RaycastVehicleDesc::four_wheel_car(chassis)).ok();
+			}
+
+			// 5 speed bumps along x = 12..28.
+			for (i, bx) in [12.0_f32, 16.0, 20.0, 24.0, 28.0].into_iter().enumerate() {
+				let h = (i as f32).mul_add(0.012, 0.11);
+				let _ = world.create_body(BodyDesc {
+					pose: Pose::from_position(Vec3::new(bx, h * 0.5, 0.0)),
+					shape: Shape::Box {
+						half_extents: Vec3::new(0.28, h * 0.5, 3.2),
+					},
+					body_type: BodyType::Static,
+					friction: 0.85,
+					..Default::default()
+				});
+			}
+
+			// Launch ramp at x = 42, z = 0 (~13 deg around Z).
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::new(Vec3::new(42.0, 0.55, 0.0), Quat::from_rotation_z(0.225)),
+				shape: Shape::Box {
+					half_extents: Vec3::new(3.2, 0.2, 2.8),
+				},
+				body_type: BodyType::Static,
+				friction: 0.85,
+				..Default::default()
+			});
+
+			// Dynamic slalom crates along x = 58..74.
+			for i in 0..5 {
+				let x = (i as f32).mul_add(4.0, 58.0);
+				let z = if i % 2 == 0 { -2.4 } else { 2.4 };
+				let _ = world.create_body(BodyDesc {
+					pose: Pose::from_position(Vec3::new(x, 0.45, z)),
+					shape: Shape::Box {
+						half_extents: Vec3::splat(0.45),
+					},
+					mass: 12.0,
+					friction: 0.55,
+					..Default::default()
+				});
+			}
+
+			// Dynamic seesaw plank bridge at (20, y, 9.0) testing 3rd-law reaction on dynamic ground.
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(20.0, 0.25, 9.0)),
+				shape: Shape::Box {
+					half_extents: Vec3::new(0.4, 0.25, 2.2),
+				},
+				body_type: BodyType::Static,
+				friction: 0.7,
+				..Default::default()
+			});
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(20.0, 0.65, 9.0)),
+				shape: Shape::Box {
+					half_extents: Vec3::new(5.5, 0.15, 2.0),
+				},
+				mass: 450.0,
+				friction: 0.85,
+				..Default::default()
+			});
+
+			// Low-friction ice patch at (22, 0, -9.0).
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(22.0, 0.02, -9.0)),
+				shape: Shape::Box {
+					half_extents: Vec3::new(12.0, 0.02, 5.5),
+				},
+				body_type: BodyType::Static,
+				friction: 0.06,
+				..Default::default()
+			});
+		}
+		SceneKind::VehicleTerrainSlope => {
+			let nx = 25_usize;
+			let nz = 25_usize;
+			let cell = 3.0_f32;
+			let mut heights = Vec::with_capacity(nx * nz);
+			let half_span = ((nx - 1) as f32) * cell * 0.5;
+			for iz in 0..nz {
+				let wz = (iz as f32).mul_add(cell, -half_span);
+				for ix in 0..nx {
+					let wx = (ix as f32).mul_add(cell, -half_span);
+					heights.push(terrain_height(wx, wz));
+				}
+			}
+			let hf = HeightfieldData::new(nx, nz, cell, heights, true);
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::IDENTITY,
+				shape: Shape::Heightfield(Arc::new(hf)),
+				body_type: BodyType::Static,
+				friction: 0.8,
+				..Default::default()
+			});
+
+			let spawn_x = -18.0_f32;
+			let spawn_z = 0.0_f32;
+			let spawn_h = terrain_height(spawn_x, spawn_z);
+			if let Ok(chassis) = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(spawn_x, spawn_h + 1.2, spawn_z)),
+				shape: Shape::Box {
+					half_extents: Vec3::new(2.0, 0.35, 0.9),
+				},
+				mass: 1300.0,
+				friction: 0.4,
+				linear_damping: 0.02,
+				angular_damping: 0.05,
+				..Default::default()
+			}) && let Ok(mut veh) = RaycastVehicle::new(RaycastVehicleDesc::four_wheel_car(chassis))
+			{
+				veh.set_wheel_cast_mode(WheelCastMode::SphereSweep);
+				spawned_vehicle = Some(veh);
+			}
+
+			for (wx, wz) in [(-4.0_f32, -2.5_f32), (6.0, 3.0), (14.0, -3.5), (20.0, 2.0)] {
+				let h = terrain_height(wx, wz);
+				let _ = world.create_body(BodyDesc {
+					pose: Pose::from_position(Vec3::new(wx, h + 0.55, wz)),
+					shape: Shape::Box {
+						half_extents: Vec3::splat(0.42),
+					},
+					mass: 10.0,
+					friction: 0.55,
+					..Default::default()
+				});
+			}
+		}
 	}
+	spawned_vehicle
 }

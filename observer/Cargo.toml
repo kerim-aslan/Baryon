@@ -4,6 +4,7 @@ description = "Interactive 3D visual debugger and telemetry observer for the Bar
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
+default-run = "observer"
 
 [workspace]
 
@@ -13,7 +14,7 @@ nimbus = { git = "https://github.com/Jixoid/Nimbus" }
 nimbus_rhi_vk = { git = "https://github.com/Jixoid/Nimbus" }
 
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 
 [lints.clippy]
 perf = { level = "warn", priority = -1 }

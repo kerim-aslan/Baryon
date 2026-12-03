@@ -28,7 +28,8 @@ fn box_submerged_volume_half_full_above_and_tilted() {
 	assert!((sub_half.center_of_buoyancy - Vec3::new(0.0, -0.25, 0.0)).length() < 1e-4);
 
 	// Completely submerged below y = 0.
-	let sub_full = compute_submerged_volume(&box_shape, &Pose::from_position(Vec3::new(0.0, -2.0, 0.0)), water).unwrap();
+	let sub_full =
+		compute_submerged_volume(&box_shape, &Pose::from_position(Vec3::new(0.0, -2.0, 0.0)), water).unwrap();
 	assert!((sub_full.volume - full_vol).abs() < 1e-4);
 	assert!((sub_full.submerged_fraction - 1.0).abs() < 1e-4);
 	assert!((sub_full.center_of_buoyancy - Vec3::new(0.0, -2.0, 0.0)).length() < 1e-4);
@@ -164,13 +165,7 @@ fn non_volumetric_shapes_return_none_and_queries_are_deterministic() {
 	let mesh = Shape::StaticMesh(std::sync::Arc::new(
 		StaticMeshData::new(&[Vec3::ZERO, Vec3::X, Vec3::Z], &[0, 1, 2]).unwrap(),
 	));
-	let hf = Shape::Heightfield(std::sync::Arc::new(HeightfieldData::new(
-		2,
-		2,
-		1.0,
-		vec![0.0; 4],
-		true,
-	)));
+	let hf = Shape::Heightfield(std::sync::Arc::new(HeightfieldData::new(2, 2, 1.0, vec![0.0; 4], true)));
 
 	assert!(compute_submerged_volume_local(&tri, water).is_none());
 	assert!(compute_submerged_volume_local(&mesh, water).is_none());

@@ -3,6 +3,8 @@
 
 mod analytic;
 mod clipping;
+mod closest_point;
+mod depenetration;
 mod gjk_epa;
 mod overlap;
 mod raycast;

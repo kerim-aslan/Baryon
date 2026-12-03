@@ -465,8 +465,14 @@ fn validation_errors_and_bit_exact_determinism() {
 
 	let (p1a, v1a, p2a, v2a) = run_sim();
 	let (p1b, v1b, p2b, v2b) = run_sim();
-	assert_eq!(p1a.position.to_array().map(f32::to_bits), p1b.position.to_array().map(f32::to_bits));
+	assert_eq!(
+		p1a.position.to_array().map(f32::to_bits),
+		p1b.position.to_array().map(f32::to_bits)
+	);
 	assert_eq!(v1a.to_array().map(f32::to_bits), v1b.to_array().map(f32::to_bits));
-	assert_eq!(p2a.position.to_array().map(f32::to_bits), p2b.position.to_array().map(f32::to_bits));
+	assert_eq!(
+		p2a.position.to_array().map(f32::to_bits),
+		p2b.position.to_array().map(f32::to_bits)
+	);
 	assert_eq!(v2a.to_array().map(f32::to_bits), v2b.to_array().map(f32::to_bits));
 }

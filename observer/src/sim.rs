@@ -3,12 +3,12 @@
 
 use crate::render_worker::RenderSignal;
 use crate::renderer::{RenderFrameData, SlicedMeshMap};
-use crate::scenes::{SceneKind, load_scene};
+use crate::scenes::{SceneKind, load_scene_with_vehicle};
 use baryon::math::{Aabb, Plane, Pose, Quat, Vec3};
 use baryon::{
 	BodyDesc, BodyHandle, BodyType, BuoyancyFluid, CollisionEvent, ExplosionDesc, FieldRegion, ForceFalloff,
-	FractureOptions, GravityZoneDesc, PhysicsWorld, RadialForceFieldDesc, Shape, SimulationSettings, SliceOptions,
-	VoronoiPattern, WindFieldDesc, WorldSnapshot,
+	FractureOptions, GravityZoneDesc, PhysicsWorld, RadialForceFieldDesc, RaycastVehicle, Shape, SimulationSettings,
+	SliceOptions, VehicleControl, VoronoiPattern, WheelCastMode, WindFieldDesc, WorldSnapshot,
 };
 use nimbus::ui::ToastKind;
 use std::collections::VecDeque;
@@ -53,6 +53,12 @@ pub enum PhysicsCommand {
 	SetGyro(bool),
 	SetVelIters(usize),
 	SetThreads(usize),
+	SetVehicleAutopilot(bool),
+	SetVehicleThrottle(f32),
+	SetVehicleSteer(f32),
+	SetVehicleBrake(bool),
+	SetVehicleHandbrake(bool),
+	SetVehicleCastMode(WheelCastMode),
 	Shutdown,
 }
 
@@ -152,8 +158,7 @@ pub(crate) fn apply_scene_pre_step(
 					falloff: ForceFalloff::Linear,
 					layer_mask: u32::MAX,
 					occlusion_mask: u32::MAX,
-				})
-			{
+				}) {
 				push_event_log(
 					event_log,
 					format!("[#{}] EXPLOSION hit {} bodies", step_counter, affected.len()),
@@ -164,9 +169,78 @@ pub(crate) fn apply_scene_pre_step(
 	}
 }
 
+pub(crate) fn compute_vehicle_autopilot(
+	scene: SceneKind,
+	step_counter: u64,
+	vehicle: &RaycastVehicle,
+) -> VehicleControl {
+	let speed = vehicle.forward_speed();
+	match scene {
+		SceneKind::VehicleTestTrack => {
+			// Phase 0: settle briefly; Phase 1: drive straight over speed bumps & ramp;
+			// Phase 2: slalom weave; Phase 3: brake & handbrake turn; Phase 4: cruise back.
+			let phase = step_counter % 780;
+			if phase < 25 {
+				VehicleControl::default()
+			} else if phase < 230 {
+				let throttle = if speed < 18.0 { 0.85 } else { 0.35 };
+				VehicleControl {
+					throttle,
+					steer: 0.0,
+					..Default::default()
+				}
+			} else if phase < 410 {
+				let weave = ((phase - 230) as f32 * 0.065).sin() * 0.52;
+				VehicleControl {
+					throttle: if speed < 15.0 { 0.7 } else { 0.25 },
+					steer: weave,
+					..Default::default()
+				}
+			} else if phase < 470 {
+				VehicleControl {
+					brake: 0.9,
+					..Default::default()
+				}
+			} else if phase < 560 {
+				VehicleControl {
+					throttle: 0.55,
+					steer: 0.85,
+					handbrake: if phase < 515 { 0.7 } else { 0.0 },
+					..Default::default()
+				}
+			} else {
+				VehicleControl {
+					throttle: if speed < 16.0 { 0.75 } else { 0.3 },
+					steer: ((phase - 560) as f32 * 0.03).sin() * 0.35,
+					..Default::default()
+				}
+			}
+		}
+		SceneKind::VehicleTerrainSlope => {
+			if step_counter < 20 {
+				VehicleControl::default()
+			} else {
+				let t = (step_counter - 20) as f32 * 0.028;
+				let steer = t.sin() * 0.42;
+				let throttle = if speed < 14.0 { 0.75 } else { 0.35 };
+				VehicleControl {
+					throttle,
+					steer,
+					..Default::default()
+				}
+			}
+		}
+		_ => VehicleControl::default(),
+	}
+}
+
+#[allow(clippy::too_many_arguments)]
 fn step_physics_world(
 	world: &mut PhysicsWorld,
 	current_scene: SceneKind,
+	active_vehicle: &mut Option<RaycastVehicle>,
+	vehicle_autopilot: bool,
+	manual_control: VehicleControl,
 	sliced_meshes: &mut SlicedMeshMap,
 	step_counter: &mut u64,
 	pre_step_accum: &mut f32,
@@ -175,7 +249,11 @@ fn step_physics_world(
 ) {
 	if matches!(
 		current_scene,
-		SceneKind::BuoyancyPool | SceneKind::BuoyancyRiverCurrent | SceneKind::ForceFieldsShowcase
+		SceneKind::BuoyancyPool
+			| SceneKind::BuoyancyRiverCurrent
+			| SceneKind::ForceFieldsShowcase
+			| SceneKind::VehicleTestTrack
+			| SceneKind::VehicleTerrainSlope
 	) {
 		*pre_step_accum += dt;
 		let fixed_dt = world.settings().fixed_time_step;
@@ -184,6 +262,15 @@ fn step_physics_world(
 			sub_left -= 1;
 			*pre_step_accum -= fixed_dt;
 			apply_scene_pre_step(world, current_scene, *step_counter, event_log);
+			if let Some(veh) = active_vehicle.as_mut() {
+				let ctrl = if vehicle_autopilot {
+					compute_vehicle_autopilot(current_scene, *step_counter, veh)
+				} else {
+					manual_control
+				};
+				veh.set_control(ctrl);
+				let _ = veh.step(world, fixed_dt);
+			}
 			world.step(fixed_dt);
 			*step_counter += 1;
 		}
@@ -319,7 +406,9 @@ pub fn spawn_physics_thread(
 		.spawn(move || {
 			let mut world = PhysicsWorld::new();
 			let mut current_scene = SceneKind::BoxStacking;
-			load_scene(&mut world, current_scene);
+			let mut active_vehicle = load_scene_with_vehicle(&mut world, current_scene);
+			let mut vehicle_autopilot = true;
+			let mut manual_vehicle_control = VehicleControl::default();
 
 			let mut paused = false;
 			let mut sim_speed = 1.0_f32;
@@ -338,27 +427,42 @@ pub fn spawn_physics_thread(
 				wake_ui();
 			};
 
-			let publish =
-				|w: &PhysicsWorld, meshes: &SlicedMeshMap, sc: u64, is_paused: bool, log: &VecDeque<String>| {
-					let snap = Arc::new(RenderFrameData::from_world(
-						w,
-						meshes,
-						sc,
-						is_paused,
-						log.iter().cloned().collect(),
-					));
-					if let Ok(mut guard) = latest_frame.lock() {
-						*guard = snap;
-					}
-					sim_gen.fetch_add(1, Ordering::Release);
-					render_signal.notify();
-				};
+			let publish = |w: &PhysicsWorld,
+			               meshes: &SlicedMeshMap,
+			               sc: u64,
+			               is_paused: bool,
+			               log: &VecDeque<String>,
+			               veh: Option<&RaycastVehicle>,
+			               autopilot: bool| {
+				let snap = Arc::new(RenderFrameData::from_world_with_vehicle(
+					w,
+					meshes,
+					sc,
+					is_paused,
+					log.iter().cloned().collect(),
+					veh,
+					autopilot,
+				));
+				if let Ok(mut guard) = latest_frame.lock() {
+					*guard = snap;
+				}
+				sim_gen.fetch_add(1, Ordering::Release);
+				render_signal.notify();
+			};
 
 			send_notice(UiNotice::SyncSettings {
 				settings: *world.settings(),
 				scene: current_scene,
 			});
-			publish(&world, &sliced_meshes, step_counter, paused, &event_log);
+			publish(
+				&world,
+				&sliced_meshes,
+				step_counter,
+				paused,
+				&event_log,
+				active_vehicle.as_ref(),
+				vehicle_autopilot,
+			);
 
 			let mut last_tick = Instant::now();
 			let target_frame = Duration::from_micros(16_667);
@@ -410,6 +514,9 @@ pub fn spawn_physics_thread(
 							step_physics_world(
 								&mut world,
 								current_scene,
+								&mut active_vehicle,
+								vehicle_autopilot,
+								manual_vehicle_control,
 								&mut sliced_meshes,
 								&mut step_counter,
 								&mut pre_step_accum,
@@ -419,7 +526,7 @@ pub fn spawn_physics_thread(
 							state_mutated = true;
 						}
 						PhysicsCommand::ResetScene => {
-							load_scene(&mut world, current_scene);
+							active_vehicle = load_scene_with_vehicle(&mut world, current_scene);
 							apply_initial_bullet_speed(&mut world, current_scene, bullet_speed);
 							event_log.clear();
 							sliced_meshes.clear();
@@ -443,7 +550,7 @@ pub fn spawn_physics_thread(
 						}
 						PhysicsCommand::SelectScene(scene) => {
 							current_scene = scene;
-							load_scene(&mut world, current_scene);
+							active_vehicle = load_scene_with_vehicle(&mut world, current_scene);
 							apply_initial_bullet_speed(&mut world, current_scene, bullet_speed);
 							event_log.clear();
 							sliced_meshes.clear();
@@ -688,6 +795,37 @@ pub fn spawn_physics_thread(
 							cfg.thread_count = v.clamp(1, 8);
 							world.set_settings(cfg);
 						}
+						PhysicsCommand::SetVehicleAutopilot(enabled) => {
+							vehicle_autopilot = enabled;
+							push_event_log(
+								&mut event_log,
+								format!("Vehicle mode: {}", if enabled { "Autopilot" } else { "Manual" }),
+							);
+							state_mutated = true;
+						}
+						PhysicsCommand::SetVehicleThrottle(v) => {
+							manual_vehicle_control.throttle = v.clamp(-1.0, 1.0);
+							state_mutated = true;
+						}
+						PhysicsCommand::SetVehicleSteer(v) => {
+							manual_vehicle_control.steer = v.clamp(-1.0, 1.0);
+							state_mutated = true;
+						}
+						PhysicsCommand::SetVehicleBrake(pressed) => {
+							manual_vehicle_control.brake = if pressed { 1.0 } else { 0.0 };
+							state_mutated = true;
+						}
+						PhysicsCommand::SetVehicleHandbrake(pressed) => {
+							manual_vehicle_control.handbrake = if pressed { 1.0 } else { 0.0 };
+							state_mutated = true;
+						}
+						PhysicsCommand::SetVehicleCastMode(mode) => {
+							if let Some(veh) = active_vehicle.as_mut() {
+								veh.set_wheel_cast_mode(mode);
+								push_event_log(&mut event_log, format!("Wheel cast: {mode:?}"));
+								state_mutated = true;
+							}
+						}
 						PhysicsCommand::Shutdown => {
 							should_exit = true;
 						}
@@ -708,6 +846,9 @@ pub fn spawn_physics_thread(
 							step_physics_world(
 								&mut world,
 								current_scene,
+								&mut active_vehicle,
+								vehicle_autopilot,
+								manual_vehicle_control,
 								&mut sliced_meshes,
 								&mut step_counter,
 								&mut pre_step_accum,
@@ -720,7 +861,15 @@ pub fn spawn_physics_thread(
 				}
 
 				if state_mutated {
-					publish(&world, &sliced_meshes, step_counter, paused, &event_log);
+					publish(
+						&world,
+						&sliced_meshes,
+						step_counter,
+						paused,
+						&event_log,
+						active_vehicle.as_ref(),
+						vehicle_autopilot,
+					);
 				}
 
 				if !paused {

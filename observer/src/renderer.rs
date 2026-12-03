@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use baryon::math::{Aabb, Mat4, Pose, Vec3, Vec4};
-use baryon::{BodyHandle, BodyType, PhysicsWorld, Shape, StepProfile};
+use baryon::{BodyHandle, BodyType, PhysicsWorld, RaycastVehicle, Shape, StepProfile, WheelCastMode};
 use std::collections::BTreeMap;
 use std::f32::consts::TAU;
 use std::sync::Arc;
@@ -35,11 +35,45 @@ pub struct RenderContact {
 	pub normal: Vec3,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct RenderWheel {
+	pub hardpoint: Vec3,
+	pub wheel_center: Vec3,
+	pub contact_point: Vec3,
+	pub contact_normal: Vec3,
+	pub wheel_pose: Pose,
+	pub wheel_forward: Vec3,
+	pub wheel_right: Vec3,
+	pub radius: f32,
+	pub width: f32,
+	pub is_grounded: bool,
+	pub compression_ratio: f32,
+	pub skid_intensity: f32,
+	pub longitudinal_force: f32,
+	pub lateral_force: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct VehicleTelemetry {
+	pub speed_kmh: f32,
+	pub forward_speed: f32,
+	pub grounded_wheels: usize,
+	pub total_wheels: usize,
+	pub steer_deg: f32,
+	pub cast_mode_label: &'static str,
+	pub autopilot: bool,
+	pub compressions: [f32; 4],
+	pub max_skid: f32,
+}
+
 #[derive(Debug, Clone)]
 pub struct RenderFrameData {
 	pub bodies: Vec<RenderBody>,
 	pub joints: Vec<RenderJoint>,
 	pub contacts: Vec<RenderContact>,
+	pub vehicle_wheels: Vec<RenderWheel>,
+	pub vehicle_telemetry: Option<VehicleTelemetry>,
+	pub follow_target: Option<Vec3>,
 	pub profile: StepProfile,
 	pub body_count: usize,
 	pub joint_count: usize,
@@ -49,6 +83,7 @@ pub struct RenderFrameData {
 }
 
 impl RenderFrameData {
+	#[cfg(test)]
 	#[must_use]
 	pub fn from_world(
 		world: &PhysicsWorld,
@@ -56,6 +91,19 @@ impl RenderFrameData {
 		step_counter: u64,
 		paused: bool,
 		event_lines: Vec<String>,
+	) -> Self {
+		Self::from_world_with_vehicle(world, sliced_meshes, step_counter, paused, event_lines, None, false)
+	}
+
+	#[must_use]
+	pub fn from_world_with_vehicle(
+		world: &PhysicsWorld,
+		sliced_meshes: &SlicedMeshMap,
+		step_counter: u64,
+		paused: bool,
+		event_lines: Vec<String>,
+		vehicle: Option<&RaycastVehicle>,
+		autopilot: bool,
 	) -> Self {
 		let mut bodies = Vec::with_capacity(world.body_count());
 		for view in world.iter_bodies() {
@@ -98,10 +146,67 @@ impl RenderFrameData {
 			}
 		}
 
+		let mut vehicle_wheels = Vec::new();
+		let mut vehicle_telemetry = None;
+		let mut follow_target = None;
+		if let Some(veh) = vehicle {
+			if let Ok(ch) = world.body(veh.chassis()) {
+				follow_target = Some(ch.pose.position);
+			}
+			let mut compressions = [0.0_f32; 4];
+			let mut max_skid = 0.0_f32;
+			for (idx, (wd, ws)) in veh.wheels().iter().zip(veh.wheel_states().iter()).enumerate() {
+				if idx < 4 {
+					compressions[idx] = ws.compression_ratio;
+				}
+				max_skid = max_skid.max(ws.skid_intensity);
+				vehicle_wheels.push(RenderWheel {
+					hardpoint: ws.hardpoint_world,
+					wheel_center: ws.wheel_center_world,
+					contact_point: ws.contact_point,
+					contact_normal: ws.contact_normal,
+					wheel_pose: ws.wheel_pose,
+					wheel_forward: ws.wheel_forward_world,
+					wheel_right: ws.wheel_right_world,
+					radius: wd.radius,
+					width: wd.width,
+					is_grounded: ws.is_grounded,
+					compression_ratio: ws.compression_ratio,
+					skid_intensity: ws.skid_intensity,
+					longitudinal_force: ws.longitudinal_force,
+					lateral_force: ws.lateral_force,
+				});
+			}
+			let cast_mode_label = match veh.wheels().first().map(|w| w.cast_mode) {
+				Some(WheelCastMode::SphereSweep) => "SphereSweep",
+				_ => "Raycast",
+			};
+			let steer_deg = veh
+				.wheel_states()
+				.iter()
+				.zip(veh.wheels().iter())
+				.find(|(_, wd)| wd.is_steerable)
+				.map_or(0.0, |(ws, _)| ws.steer_angle.to_degrees());
+			vehicle_telemetry = Some(VehicleTelemetry {
+				speed_kmh: veh.speed_kmh(),
+				forward_speed: veh.forward_speed(),
+				grounded_wheels: veh.grounded_wheels(),
+				total_wheels: veh.wheels().len(),
+				steer_deg,
+				cast_mode_label,
+				autopilot,
+				compressions,
+				max_skid,
+			});
+		}
+
 		Self {
 			bodies,
 			joints,
 			contacts,
+			vehicle_wheels,
+			vehicle_telemetry,
+			follow_target,
 			profile: *world.last_step_profile(),
 			body_count: world.body_count(),
 			joint_count: world.joint_count(),
@@ -128,6 +233,7 @@ pub struct DebugRenderOptions {
 	pub show_contacts: bool,
 	pub show_velocities: bool,
 	pub show_joints: bool,
+	pub show_vehicle_debug: bool,
 	pub color_mode: ColorMode,
 }
 
@@ -141,6 +247,7 @@ impl Default for DebugRenderOptions {
 			show_contacts: true,
 			show_velocities: true,
 			show_joints: true,
+			show_vehicle_debug: true,
 			color_mode: ColorMode::Default,
 		}
 	}
@@ -802,6 +909,71 @@ pub fn render_frame_to_fb(
 			);
 		}
 	}
+
+	if opts.show_vehicle_debug {
+		draw_vehicle_wheels(fb, vp, &frame.vehicle_wheels);
+	}
+}
+
+fn draw_vehicle_wheels(fb: &mut SoftFramebuffer, vp: Mat4, wheels: &[RenderWheel]) {
+	for w in wheels {
+		let comp = w.compression_ratio.clamp(0.0, 1.0);
+		let strut_col = Rgba::rgb(
+			(175.0_f32.mul_add(comp, 70.0)) as u8,
+			((-130.0_f32).mul_add(comp, 225.0)) as u8,
+			((-160.0_f32).mul_add(comp, 210.0)) as u8,
+		);
+		fb.draw_line_3d(vp, w.hardpoint, w.wheel_center, strut_col, true);
+
+		let axle = w.wheel_pose.orientation * Vec3::Z;
+		let u = w.wheel_pose.orientation * Vec3::X;
+		let v = w.wheel_pose.orientation * Vec3::Y;
+		let half_w = w.width * 0.5;
+		let rim_left = w.wheel_center - axle * half_w;
+		let rim_right = w.wheel_center + axle * half_w;
+
+		let skid = w.skid_intensity.clamp(0.0, 1.0);
+		let tire_col = Rgba::rgb(
+			(195.0_f32.mul_add(skid, 55.0)) as u8,
+			((-60.0_f32).mul_add(skid, 195.0)) as u8,
+			((-150.0_f32).mul_add(skid, 215.0)) as u8,
+		);
+		draw_wire_circle(fb, vp, rim_left, (u, v), w.radius, tire_col);
+		draw_wire_circle(fb, vp, rim_right, (u, v), w.radius, tire_col);
+
+		for s in 0..6 {
+			let ang = (s as f32 / 6.0) * TAU;
+			let dir = u * ang.cos() + v * ang.sin();
+			let rim_pt_l = rim_left + dir * w.radius;
+			let rim_pt_r = rim_right + dir * w.radius;
+			fb.draw_line_3d(vp, rim_left, rim_pt_l, tire_col, false);
+			fb.draw_line_3d(vp, rim_right, rim_pt_r, tire_col, false);
+			fb.draw_line_3d(vp, rim_pt_l, rim_pt_r, tire_col, false);
+		}
+
+		if w.is_grounded {
+			if let Some(p) = fb.project(vp, w.contact_point) {
+				fb.fill_circle_2d(p[0], p[1], 3, Rgba::rgb(100, 240, 150));
+			}
+			fb.draw_line_3d(
+				vp,
+				w.contact_point,
+				w.contact_point + w.contact_normal * 0.55,
+				Rgba::rgb(120, 245, 165),
+				true,
+			);
+			let f_vec = (w.wheel_forward * w.longitudinal_force + w.wheel_right * w.lateral_force) * (1.0 / 3500.0);
+			if f_vec.length_squared() > 1e-4 {
+				fb.draw_line_3d(
+					vp,
+					w.contact_point,
+					w.contact_point + f_vec,
+					Rgba::rgb(255, 200, 75),
+					true,
+				);
+			}
+		}
+	}
 }
 
 #[cfg(test)]
@@ -1299,6 +1471,130 @@ mod tests {
 			fov_y: 45.0_f32.to_radians(),
 		};
 		let frame = RenderFrameData::from_world(&world, &SlicedMeshMap::new(), 90, false, Vec::new());
+		render_frame_to_fb(
+			&mut fb,
+			&cam,
+			&frame,
+			DebugRenderOptions::default(),
+			[15, 19, 28],
+			[24, 30, 44],
+		);
+		let png = encode_rgba_png(fb.width, fb.height, &fb.pixels);
+		assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+	}
+
+	#[test]
+	fn vehicle_test_track_simulates_and_renders_wheels_headlessly() {
+		use crate::scenes::load_scene_with_vehicle;
+		use crate::sim::compute_vehicle_autopilot;
+
+		let mut world = PhysicsWorld::new();
+		let mut vehicle = load_scene_with_vehicle(&mut world, SceneKind::VehicleTestTrack)
+			.expect("VehicleTestTrack must spawn a RaycastVehicle");
+
+		let dt = 1.0 / 60.0;
+		for step in 0..240_u64 {
+			let ctrl = compute_vehicle_autopilot(SceneKind::VehicleTestTrack, step, &vehicle);
+			vehicle.set_control(ctrl);
+			vehicle.step(&mut world, dt).unwrap();
+			world.step(dt);
+		}
+
+		let chassis = world.body(vehicle.chassis()).unwrap();
+		assert!(
+			chassis.pose.position.x > 18.0,
+			"vehicle must drive across speed bumps along +X, got x={}",
+			chassis.pose.position.x
+		);
+		assert!(vehicle.grounded_wheels() >= 2);
+		assert!(vehicle.wheel_states().iter().any(|w| w.spin_angle > 0.1));
+
+		let mut fb = SoftFramebuffer::new(320, 180);
+		let cam = OrbitCamera {
+			target: chassis.pose.position,
+			distance: 11.0,
+			yaw: 0.7,
+			pitch: 0.35,
+			fov_y: 45.0_f32.to_radians(),
+		};
+		let frame = RenderFrameData::from_world_with_vehicle(
+			&world,
+			&SlicedMeshMap::new(),
+			240,
+			false,
+			Vec::new(),
+			Some(&vehicle),
+			true,
+		);
+		assert_eq!(frame.vehicle_wheels.len(), 4);
+		assert!(frame.vehicle_telemetry.is_some());
+
+		render_frame_to_fb(
+			&mut fb,
+			&cam,
+			&frame,
+			DebugRenderOptions::default(),
+			[15, 19, 28],
+			[24, 30, 44],
+		);
+		let png = encode_rgba_png(fb.width, fb.height, &fb.pixels);
+		assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+		let first_px = [fb.pixels[0], fb.pixels[1], fb.pixels[2]];
+		let non_bg = fb
+			.pixels
+			.as_chunks::<4>()
+			.0
+			.iter()
+			.filter(|px| px[0].abs_diff(first_px[0]) > 20 || px[1].abs_diff(first_px[1]) > 20)
+			.count();
+		assert!(non_bg > 500, "vehicle chassis and wheels should be visible in render");
+	}
+
+	#[test]
+	fn vehicle_terrain_slope_simulates_sphere_sweep_and_renders_headlessly() {
+		use crate::scenes::load_scene_with_vehicle;
+		use crate::sim::compute_vehicle_autopilot;
+
+		let mut world = PhysicsWorld::new();
+		let mut vehicle = load_scene_with_vehicle(&mut world, SceneKind::VehicleTerrainSlope)
+			.expect("VehicleTerrainSlope must spawn a RaycastVehicle");
+		assert_eq!(vehicle.wheels()[0].cast_mode, WheelCastMode::SphereSweep);
+
+		let dt = 1.0 / 60.0;
+		for step in 0..180_u64 {
+			let ctrl = compute_vehicle_autopilot(SceneKind::VehicleTerrainSlope, step, &vehicle);
+			vehicle.set_control(ctrl);
+			vehicle.step(&mut world, dt).unwrap();
+			world.step(dt);
+		}
+
+		let chassis = world.body(vehicle.chassis()).unwrap();
+		let up = chassis.pose.transform_vector(Vec3::Y);
+		assert!(
+			chassis.pose.position.x > -8.0,
+			"vehicle must traverse heightfield hills, got x={}",
+			chassis.pose.position.x
+		);
+		assert!(up.y > 0.7, "vehicle must stay upright on terrain, got up={up:?}");
+
+		let mut fb = SoftFramebuffer::new(320, 180);
+		let cam = OrbitCamera {
+			target: chassis.pose.position,
+			distance: 12.0,
+			yaw: 0.7,
+			pitch: 0.35,
+			fov_y: 45.0_f32.to_radians(),
+		};
+		let frame = RenderFrameData::from_world_with_vehicle(
+			&world,
+			&SlicedMeshMap::new(),
+			180,
+			false,
+			Vec::new(),
+			Some(&vehicle),
+			true,
+		);
 		render_frame_to_fb(
 			&mut fb,
 			&cam,

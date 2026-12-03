@@ -96,6 +96,20 @@ impl Aabb {
 			&& p.z <= self.max.z
 	}
 
+	/// Clamps `p` to the closest point inside or on the boundary of `self`.
+	#[inline]
+	#[must_use]
+	pub fn closest_point(&self, p: Vec3) -> Vec3 {
+		p.clamp(self.min, self.max)
+	}
+
+	/// Returns the squared Euclidean distance from `p` to `self` (`0.0` if inside).
+	#[inline]
+	#[must_use]
+	pub fn distance_squared_to_point(&self, p: Vec3) -> f32 {
+		(p - self.closest_point(p)).length_squared()
+	}
+
 	/// Expands `self` in-place to enclose `other`.
 	#[inline]
 	pub fn merge(&mut self, other: &Self) {

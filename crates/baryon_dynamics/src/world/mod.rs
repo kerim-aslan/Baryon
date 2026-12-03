@@ -12,16 +12,20 @@ mod slice;
 #[cfg(feature = "serde")]
 mod snapshot_io;
 mod step;
+mod vehicle;
 
 pub use body_mut::BodyMut;
 pub use buoyancy::{BuoyancyFluid, BuoyancySample};
-pub use force_fields::{
-	ExplosionDesc, FieldRegion, ForceFalloff, GravityZoneDesc, RadialForceFieldDesc, WindFieldDesc,
-};
+pub use force_fields::{ExplosionDesc, FieldRegion, ForceFalloff, GravityZoneDesc, RadialForceFieldDesc, WindFieldDesc};
 pub use fracture::{FractureOptions, FracturePiece, FractureResult};
 pub use hooks::{ContactFilter, ContactFilterContext, ContactModify, ContactModifyContext};
 pub use joint_mut::JointMut;
+pub use queries::QueryFilter;
 pub use slice::{SliceJointPolicy, SliceOptions, SliceResult};
+pub use vehicle::{
+	AntiRollBarDesc, RaycastVehicle, RaycastVehicleDesc, TireModel, VehicleControl, WheelCastMode, WheelDesc,
+	WheelState,
+};
 
 use crate::body::{BodyDesc, BodyRecord, BodyView};
 use crate::collision_system::{BroadphaseWorkspace, ManifoldStore};

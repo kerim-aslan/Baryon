@@ -222,6 +222,105 @@ impl StaticMeshData {
 		}
 	}
 
+	/// Finds the closest point on the mesh surface to `local_point` within `max_dist_sq`.
+	///
+	/// Returns `(closest_local_point, outward_unit_normal, euclidean_distance)`.
+	#[must_use]
+	pub fn closest_point(&self, local_point: Vec3, max_dist_sq: f32) -> Option<(Vec3, Vec3, f32)> {
+		if self.nodes.is_empty() || !local_point.is_finite() || max_dist_sq.is_nan() || max_dist_sq < 0.0 {
+			return None;
+		}
+		let root_d2 = self.nodes[0].bounds.distance_squared_to_point(local_point);
+		if root_d2 > max_dist_sq {
+			return None;
+		}
+
+		let mut best_d2 = max_dist_sq;
+		let mut best_pt = Vec3::ZERO;
+		let mut best_tri_normal = Vec3::Y;
+		let mut found = false;
+
+		let mut stack = [(0u32, 0.0_f32); 128];
+		let mut sp = 1usize;
+		stack[0] = (0u32, root_d2);
+		let mut overflow: Vec<(u32, f32)> = Vec::new();
+
+		while sp > 0 || !overflow.is_empty() {
+			let (node_idx, node_d2) = if let Some(top) = overflow.pop() {
+				top
+			} else {
+				sp -= 1;
+				stack[sp]
+			};
+			if node_d2 > best_d2 {
+				continue;
+			}
+			let node = &self.nodes[node_idx as usize];
+			if node.tri_count > 0 {
+				let start = node.left_first as usize;
+				let end = start + node.tri_count as usize;
+				for td in &self.triangles[start..end] {
+					if td.bounds.distance_squared_to_point(local_point) > best_d2 {
+						continue;
+					}
+					let q = td.tri.closest_point(local_point);
+					let d2 = (local_point - q).length_squared();
+					if (!found && d2 <= max_dist_sq) || d2 < best_d2 {
+						best_d2 = d2;
+						best_pt = q;
+						best_tri_normal =
+							try_normalize_vec3((td.tri.v1 - td.tri.v0).cross(td.tri.v2 - td.tri.v0)).unwrap_or(Vec3::Y);
+						found = true;
+					}
+				}
+			} else {
+				let left = node.left_first as usize;
+				let right = left + 1;
+				let d2_l = self.nodes[left].bounds.distance_squared_to_point(local_point);
+				let d2_r = self.nodes[right].bounds.distance_squared_to_point(local_point);
+				let push_l = d2_l <= best_d2;
+				let push_r = d2_r <= best_d2;
+				let mut push_pair = |idx: u32, d2: f32| {
+					if sp < stack.len() && overflow.is_empty() {
+						stack[sp] = (idx, d2);
+						sp += 1;
+					} else {
+						overflow.push((idx, d2));
+					}
+				};
+				match (push_l, push_r) {
+					(true, true) => {
+						if d2_l <= d2_r {
+							push_pair(right as u32, d2_r);
+							push_pair(left as u32, d2_l);
+						} else {
+							push_pair(left as u32, d2_l);
+							push_pair(right as u32, d2_r);
+						}
+					}
+					(true, false) => push_pair(left as u32, d2_l),
+					(false, true) => push_pair(right as u32, d2_r),
+					(false, false) => {}
+				}
+			}
+		}
+
+		if !found {
+			return None;
+		}
+		let normal = if best_d2 > 1e-12 {
+			let n = try_normalize_vec3(local_point - best_pt).unwrap_or(best_tri_normal);
+			if n.dot(best_tri_normal) < 0.0 && best_d2 < 1e-6 {
+				best_tri_normal
+			} else {
+				n
+			}
+		} else {
+			best_tri_normal
+		};
+		Some((best_pt, normal, best_d2.sqrt()))
+	}
+
 	fn update_node_bounds(&mut self, node_idx: usize) {
 		let first = self.nodes[node_idx].left_first as usize;
 		let count = self.nodes[node_idx].tri_count as usize;

@@ -26,6 +26,7 @@ pub struct ViewportShared {
 	pub height: u32,
 	pub opts: DebugRenderOptions,
 	pub is_dark: bool,
+	pub follow_vehicle: bool,
 }
 
 impl Default for ViewportShared {
@@ -36,6 +37,7 @@ impl Default for ViewportShared {
 			height: 640,
 			opts: DebugRenderOptions::default(),
 			is_dark: true,
+			follow_vehicle: true,
 		}
 	}
 }

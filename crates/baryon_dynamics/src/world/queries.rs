@@ -2,15 +2,177 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::PhysicsWorld;
-use baryon_collision::{ContactManifold, NarrowPhase, RaycastHit, Shape, SweepHit};
-use baryon_core::BodyHandle;
+use baryon_collision::{
+	ClosestPointHit, ContactManifold, DepenetrationHit, DepenetrationResult, NarrowPhase, RaycastHit, Shape, SweepHit,
+};
+use baryon_core::{BodyHandle, BodyType};
 use baryon_math::{Pose, Quat, Ray, Vec3, try_normalize_vec3};
+
+/// Spatial query filter controlling layer mask, body exclusion, trigger visibility, and body types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct QueryFilter {
+	/// Bitmask matched against each body's collision `layer` (`(layer & layer_mask) != 0`).
+	pub layer_mask: u32,
+	/// Optional body handle ignored by the query (e.g., vehicle chassis or character body).
+	pub exclude_body: Option<BodyHandle>,
+	/// Whether trigger/sensor colliders are considered by the query.
+	pub include_triggers: bool,
+	/// Whether [`BodyType::Static`] bodies are considered by the query.
+	pub include_static: bool,
+	/// Whether [`BodyType::Dynamic`] bodies are considered by the query.
+	pub include_dynamic: bool,
+	/// Whether [`BodyType::Kinematic`] bodies are considered by the query.
+	pub include_kinematic: bool,
+}
+
+impl QueryFilter {
+	/// Matches all layers, all body types, and triggers, with no excluded body.
+	pub const ALL: Self = Self {
+		layer_mask: u32::MAX,
+		exclude_body: None,
+		include_triggers: true,
+		include_static: true,
+		include_dynamic: true,
+		include_kinematic: true,
+	};
+
+	/// Creates a filter matching only `layer_mask`, including all body types and triggers.
+	#[inline]
+	#[must_use]
+	pub const fn from_layer_mask(layer_mask: u32) -> Self {
+		Self {
+			layer_mask,
+			..Self::ALL
+		}
+	}
+
+	/// Creates a filter matching all layers and body types while ignoring triggers.
+	#[inline]
+	#[must_use]
+	pub const fn solid_only() -> Self {
+		Self {
+			include_triggers: false,
+			..Self::ALL
+		}
+	}
+
+	/// Creates a filter matching all layers, body types, and triggers while excluding `body`.
+	#[inline]
+	#[must_use]
+	pub const fn exclude(body: BodyHandle) -> Self {
+		Self {
+			exclude_body: Some(body),
+			..Self::ALL
+		}
+	}
+
+	/// Replaces `layer_mask` on this filter.
+	#[inline]
+	#[must_use]
+	pub const fn with_layer_mask(mut self, layer_mask: u32) -> Self {
+		self.layer_mask = layer_mask;
+		self
+	}
+
+	/// Sets `exclude_body` on this filter.
+	#[inline]
+	#[must_use]
+	pub const fn with_exclude_body(mut self, body: BodyHandle) -> Self {
+		self.exclude_body = Some(body);
+		self
+	}
+
+	/// Controls whether trigger colliders match this filter.
+	#[inline]
+	#[must_use]
+	pub const fn with_triggers(mut self, include: bool) -> Self {
+		self.include_triggers = include;
+		self
+	}
+
+	/// Controls whether static bodies match this filter.
+	#[inline]
+	#[must_use]
+	pub const fn with_static(mut self, include: bool) -> Self {
+		self.include_static = include;
+		self
+	}
+
+	/// Controls whether dynamic bodies match this filter.
+	#[inline]
+	#[must_use]
+	pub const fn with_dynamic(mut self, include: bool) -> Self {
+		self.include_dynamic = include;
+		self
+	}
+
+	/// Controls whether kinematic bodies match this filter.
+	#[inline]
+	#[must_use]
+	pub const fn with_kinematic(mut self, include: bool) -> Self {
+		self.include_kinematic = include;
+		self
+	}
+
+	/// Returns `true` if a body with the given attributes satisfies this filter.
+	#[inline]
+	#[must_use]
+	pub fn matches_body(self, handle: BodyHandle, body_type: BodyType, layer: u32, is_trigger: bool) -> bool {
+		if self.exclude_body == Some(handle) {
+			return false;
+		}
+		if (layer & self.layer_mask) == 0 {
+			return false;
+		}
+		if !self.include_triggers && is_trigger {
+			return false;
+		}
+		match body_type {
+			BodyType::Static => self.include_static,
+			BodyType::Dynamic => self.include_dynamic,
+			BodyType::Kinematic => self.include_kinematic,
+		}
+	}
+}
+
+impl Default for QueryFilter {
+	#[inline]
+	fn default() -> Self {
+		Self::ALL
+	}
+}
 
 impl PhysicsWorld {
 	/// Casts a ray through the world and returns the closest hit matching `layer_mask`.
 	#[must_use]
 	pub fn raycast(&self, origin: Vec3, direction: Vec3, max_dist: f32, layer_mask: u32) -> Option<RaycastHit> {
-		if layer_mask == 0 {
+		self.raycast_filtered(origin, direction, max_dist, QueryFilter::from_layer_mask(layer_mask))
+	}
+
+	/// Casts a ray through the world and returns the closest hit matching `filter`.
+	#[must_use]
+	pub fn raycast_filtered(
+		&self,
+		origin: Vec3,
+		direction: Vec3,
+		max_dist: f32,
+		filter: QueryFilter,
+	) -> Option<RaycastHit> {
+		self.raycast_with_predicate(origin, direction, max_dist, filter, |_| true)
+	}
+
+	/// Casts a ray through the world and returns the closest hit matching `filter` and `predicate`.
+	#[must_use]
+	pub fn raycast_with_predicate(
+		&self,
+		origin: Vec3,
+		direction: Vec3,
+		max_dist: f32,
+		filter: QueryFilter,
+		mut predicate: impl FnMut(BodyHandle) -> bool,
+	) -> Option<RaycastHit> {
+		if filter.layer_mask == 0 {
 			return None;
 		}
 		let ray = Ray::try_new(origin, direction, max_dist)?;
@@ -20,7 +182,8 @@ impl PhysicsWorld {
 				return cur_t_max;
 			};
 			let col = &self.storage.colliders[d];
-			if (col.filter.layer & layer_mask) == 0 {
+			let body_type = self.storage.states[d].body_type;
+			if !filter.matches_body(handle, body_type, col.filter.layer, col.is_trigger) || !predicate(handle) {
 				return cur_t_max;
 			}
 			let cur_ray = Ray {
@@ -29,7 +192,8 @@ impl PhysicsWorld {
 				max_distance: cur_t_max,
 			};
 			if let Some(mut hit) = NarrowPhase::raycast(&col.shape, &self.storage.poses[d], &cur_ray)
-				&& best.is_none_or(|b| hit.distance < b.distance)
+				&& best
+					.is_none_or(|b| hit.distance < b.distance || (hit.distance == b.distance && Some(handle) < b.body))
 			{
 				let next_t = hit.distance;
 				hit.body = Some(handle);
@@ -44,8 +208,33 @@ impl PhysicsWorld {
 	/// Casts a ray and returns all hits up to `max_dist` sorted deterministically by distance.
 	#[must_use]
 	pub fn raycast_all(&self, origin: Vec3, direction: Vec3, max_dist: f32, layer_mask: u32) -> Vec<RaycastHit> {
+		self.raycast_all_filtered(origin, direction, max_dist, QueryFilter::from_layer_mask(layer_mask))
+	}
+
+	/// Casts a ray and returns all hits matching `filter` up to `max_dist` sorted deterministically by distance.
+	#[must_use]
+	pub fn raycast_all_filtered(
+		&self,
+		origin: Vec3,
+		direction: Vec3,
+		max_dist: f32,
+		filter: QueryFilter,
+	) -> Vec<RaycastHit> {
+		self.raycast_all_with_predicate(origin, direction, max_dist, filter, |_| true)
+	}
+
+	/// Casts a ray and returns all hits matching `filter` and `predicate` sorted deterministically by distance.
+	#[must_use]
+	pub fn raycast_all_with_predicate(
+		&self,
+		origin: Vec3,
+		direction: Vec3,
+		max_dist: f32,
+		filter: QueryFilter,
+		mut predicate: impl FnMut(BodyHandle) -> bool,
+	) -> Vec<RaycastHit> {
 		let mut hits = Vec::new();
-		if layer_mask == 0 {
+		if filter.layer_mask == 0 {
 			return hits;
 		}
 		let Some(ray) = Ray::try_new(origin, direction, max_dist) else {
@@ -56,7 +245,8 @@ impl PhysicsWorld {
 				return;
 			};
 			let col = &self.storage.colliders[d];
-			if (col.filter.layer & layer_mask) == 0 {
+			let body_type = self.storage.states[d].body_type;
+			if !filter.matches_body(handle, body_type, col.filter.layer, col.is_trigger) || !predicate(handle) {
 				return;
 			}
 			if let Some(mut hit) = NarrowPhase::raycast(&col.shape, &self.storage.poses[d], &ray)
@@ -73,8 +263,26 @@ impl PhysicsWorld {
 	/// Returns sorted handles of all bodies overlapping `shape` placed at `pose`.
 	#[must_use]
 	pub fn overlap_shape(&self, shape: &Shape, pose: &Pose, layer_mask: u32) -> Vec<BodyHandle> {
+		self.overlap_shape_filtered(shape, pose, QueryFilter::from_layer_mask(layer_mask))
+	}
+
+	/// Returns sorted handles of all bodies matching `filter` that overlap `shape` placed at `pose`.
+	#[must_use]
+	pub fn overlap_shape_filtered(&self, shape: &Shape, pose: &Pose, filter: QueryFilter) -> Vec<BodyHandle> {
+		self.overlap_shape_with_predicate(shape, pose, filter, |_| true)
+	}
+
+	/// Returns sorted handles of all bodies matching `filter` and `predicate` overlapping `shape` at `pose`.
+	#[must_use]
+	pub fn overlap_shape_with_predicate(
+		&self,
+		shape: &Shape,
+		pose: &Pose,
+		filter: QueryFilter,
+		mut predicate: impl FnMut(BodyHandle) -> bool,
+	) -> Vec<BodyHandle> {
 		let mut out = Vec::new();
-		if layer_mask == 0 {
+		if filter.layer_mask == 0 || !pose.is_finite() {
 			return out;
 		}
 		let query_aabb = shape.compute_local_aabb().transform_by_pose(pose);
@@ -83,7 +291,8 @@ impl PhysicsWorld {
 				return;
 			};
 			let col = &self.storage.colliders[d];
-			if (col.filter.layer & layer_mask) == 0 {
+			let body_type = self.storage.states[d].body_type;
+			if !filter.matches_body(handle, body_type, col.filter.layer, col.is_trigger) || !predicate(handle) {
 				return;
 			}
 			if NarrowPhase::test_overlap(shape, pose, &col.shape, &self.storage.poses[d]) {
@@ -126,7 +335,40 @@ impl PhysicsWorld {
 		max_distance: f32,
 		layer_mask: u32,
 	) -> Option<SweepHit> {
-		if !max_distance.is_finite() || max_distance <= 0.0 || layer_mask == 0 {
+		self.sweep_shape_filtered(
+			shape,
+			start_pose,
+			direction,
+			max_distance,
+			QueryFilter::from_layer_mask(layer_mask),
+		)
+	}
+
+	/// Sweeps `shape` linearly from `start_pose` along `direction`, returning the closest hit matching `filter`.
+	#[must_use]
+	pub fn sweep_shape_filtered(
+		&self,
+		shape: &Shape,
+		start_pose: &Pose,
+		direction: Vec3,
+		max_distance: f32,
+		filter: QueryFilter,
+	) -> Option<SweepHit> {
+		self.sweep_shape_with_predicate(shape, start_pose, direction, max_distance, filter, |_| true)
+	}
+
+	/// Sweeps `shape` linearly from `start_pose` along `direction`, returning the closest hit matching `filter` and `predicate`.
+	#[must_use]
+	pub fn sweep_shape_with_predicate(
+		&self,
+		shape: &Shape,
+		start_pose: &Pose,
+		direction: Vec3,
+		max_distance: f32,
+		filter: QueryFilter,
+		mut predicate: impl FnMut(BodyHandle) -> bool,
+	) -> Option<SweepHit> {
+		if !max_distance.is_finite() || max_distance <= 0.0 || filter.layer_mask == 0 || !start_pose.is_finite() {
 			return None;
 		}
 		let dir = try_normalize_vec3(direction)?;
@@ -144,12 +386,14 @@ impl PhysicsWorld {
 				return;
 			};
 			let col = &self.storage.colliders[d];
-			if (col.filter.layer & layer_mask) == 0 {
+			let body_type = self.storage.states[d].body_type;
+			if !filter.matches_body(handle, body_type, col.filter.layer, col.is_trigger) || !predicate(handle) {
 				return;
 			}
 			if let Some(mut hit) =
 				NarrowPhase::sweep_shape(shape, start_pose, dir, closest_dist, &col.shape, &self.storage.poses[d])
-				&& hit.distance < closest_dist
+				&& best
+					.is_none_or(|b| hit.distance < b.distance || (hit.distance == b.distance && Some(handle) < b.body))
 			{
 				closest_dist = hit.distance;
 				hit.body = Some(handle);
@@ -158,6 +402,84 @@ impl PhysicsWorld {
 			}
 		});
 		best
+	}
+
+	/// Sweeps `shape` linearly and returns all hits up to `max_distance`, sorted deterministically by distance.
+	#[must_use]
+	pub fn sweep_all(
+		&self,
+		shape: &Shape,
+		start_pose: &Pose,
+		direction: Vec3,
+		max_distance: f32,
+		layer_mask: u32,
+	) -> Vec<SweepHit> {
+		self.sweep_all_filtered(
+			shape,
+			start_pose,
+			direction,
+			max_distance,
+			QueryFilter::from_layer_mask(layer_mask),
+		)
+	}
+
+	/// Sweeps `shape` linearly and returns all hits matching `filter` up to `max_distance`, sorted deterministically.
+	#[must_use]
+	pub fn sweep_all_filtered(
+		&self,
+		shape: &Shape,
+		start_pose: &Pose,
+		direction: Vec3,
+		max_distance: f32,
+		filter: QueryFilter,
+	) -> Vec<SweepHit> {
+		self.sweep_all_with_predicate(shape, start_pose, direction, max_distance, filter, |_| true)
+	}
+
+	/// Sweeps `shape` linearly and returns all hits matching `filter` and `predicate`, sorted deterministically.
+	#[must_use]
+	pub fn sweep_all_with_predicate(
+		&self,
+		shape: &Shape,
+		start_pose: &Pose,
+		direction: Vec3,
+		max_distance: f32,
+		filter: QueryFilter,
+		mut predicate: impl FnMut(BodyHandle) -> bool,
+	) -> Vec<SweepHit> {
+		let mut hits = Vec::new();
+		if !max_distance.is_finite() || max_distance <= 0.0 || filter.layer_mask == 0 || !start_pose.is_finite() {
+			return hits;
+		}
+		let Some(dir) = try_normalize_vec3(direction) else {
+			return hits;
+		};
+		let local_aabb = shape.compute_local_aabb();
+		let start_aabb = local_aabb.transform_by_pose(start_pose);
+		let end_pose = Pose::new(start_pose.position + dir * max_distance, start_pose.orientation);
+		let end_aabb = local_aabb.transform_by_pose(&end_pose);
+		let swept_aabb = start_aabb.merged(&end_aabb).expanded(Vec3::splat(0.05));
+
+		self.bvh.query_aabb(&swept_aabb, |handle| {
+			let Some(d) = self.storage.dense_index(handle) else {
+				return;
+			};
+			let col = &self.storage.colliders[d];
+			let body_type = self.storage.states[d].body_type;
+			if !filter.matches_body(handle, body_type, col.filter.layer, col.is_trigger) || !predicate(handle) {
+				return;
+			}
+			if let Some(mut hit) =
+				NarrowPhase::sweep_shape(shape, start_pose, dir, max_distance, &col.shape, &self.storage.poses[d])
+			{
+				hit.body = Some(handle);
+				hit.fraction = (hit.distance / max_distance).clamp(0.0, 1.0);
+				hits.push(hit);
+			}
+		});
+
+		hits.sort_by(|a, b| a.distance.total_cmp(&b.distance).then_with(|| a.body.cmp(&b.body)));
+		hits
 	}
 
 	/// Sweeps a sphere from `center` along `direction`.
@@ -228,6 +550,199 @@ impl PhysicsWorld {
 			max_distance,
 			layer_mask,
 		)
+	}
+
+	/// Computes an iterative minimum translation vector (MTD) to push `shape` at `pose`
+	/// out of all overlapping bodies matching `filter`.
+	#[must_use]
+	pub fn depenetrate_shape(
+		&self,
+		shape: &Shape,
+		pose: &Pose,
+		filter: QueryFilter,
+		max_iterations: usize,
+	) -> DepenetrationResult {
+		self.depenetrate_shape_with_predicate(shape, pose, filter, max_iterations, |_| true)
+	}
+
+	/// Computes an iterative minimum translation vector (MTD) to push `shape` at `pose`
+	/// out of all overlapping bodies matching `filter` and `predicate`.
+	#[must_use]
+	pub fn depenetrate_shape_with_predicate(
+		&self,
+		shape: &Shape,
+		pose: &Pose,
+		filter: QueryFilter,
+		max_iterations: usize,
+		mut predicate: impl FnMut(BodyHandle) -> bool,
+	) -> DepenetrationResult {
+		if filter.layer_mask == 0 {
+			return DepenetrationResult {
+				translation: Vec3::ZERO,
+				hits: Vec::new(),
+				resolved: true,
+			};
+		}
+		if !pose.is_finite() {
+			return DepenetrationResult::default();
+		}
+
+		let iters = max_iterations.clamp(1, 32);
+		let local_aabb = shape.compute_local_aabb();
+		let mut cur_pose = *pose;
+		let mut total_translation = Vec3::ZERO;
+		let mut collected_hits: Vec<DepenetrationHit> = Vec::new();
+		let mut resolved = false;
+		let mut candidates: Vec<BodyHandle> = Vec::new();
+		let mut iter_hits: Vec<DepenetrationHit> = Vec::new();
+
+		for _ in 0..iters {
+			let query_aabb = local_aabb.transform_by_pose(&cur_pose).expanded(Vec3::splat(0.01));
+			candidates.clear();
+			self.bvh.query_aabb(&query_aabb, |handle| candidates.push(handle));
+			candidates.sort_unstable();
+			candidates.dedup();
+
+			iter_hits.clear();
+			for &handle in &candidates {
+				let Some(d) = self.storage.dense_index(handle) else {
+					continue;
+				};
+				let col = &self.storage.colliders[d];
+				let body_type = self.storage.states[d].body_type;
+				if !filter.matches_body(handle, body_type, col.filter.layer, col.is_trigger) || !predicate(handle) {
+					continue;
+				}
+				if let Some(mut hit) =
+					NarrowPhase::compute_penetration(shape, &cur_pose, &col.shape, &self.storage.poses[d])
+					&& hit.depth > 1e-5
+				{
+					hit.body = Some(handle);
+					iter_hits.push(hit);
+					if let Some(existing) = collected_hits.iter_mut().find(|h| h.body == Some(handle)) {
+						if hit.depth > existing.depth {
+							*existing = hit;
+						}
+					} else {
+						collected_hits.push(hit);
+					}
+				}
+			}
+
+			if iter_hits.is_empty() {
+				resolved = true;
+				break;
+			}
+
+			iter_hits.sort_by(|a, b| b.depth.total_cmp(&a.depth).then_with(|| a.body.cmp(&b.body)));
+			let mut step = Vec3::ZERO;
+			for hit in &iter_hits {
+				let rem = hit.depth - step.dot(hit.normal);
+				if rem > 0.0 {
+					step += hit.normal * rem;
+				}
+			}
+			cur_pose.position += step;
+			total_translation += step;
+			if step.length_squared() <= 1e-10 {
+				resolved = true;
+				break;
+			}
+		}
+
+		if !resolved {
+			let query_aabb = local_aabb.transform_by_pose(&cur_pose).expanded(Vec3::splat(0.01));
+			candidates.clear();
+			self.bvh.query_aabb(&query_aabb, |handle| candidates.push(handle));
+			candidates.sort_unstable();
+			candidates.dedup();
+
+			let mut any_remaining = false;
+			for &handle in &candidates {
+				let Some(d) = self.storage.dense_index(handle) else {
+					continue;
+				};
+				let col = &self.storage.colliders[d];
+				let body_type = self.storage.states[d].body_type;
+				if !filter.matches_body(handle, body_type, col.filter.layer, col.is_trigger) || !predicate(handle) {
+					continue;
+				}
+				if let Some(hit) =
+					NarrowPhase::compute_penetration(shape, &cur_pose, &col.shape, &self.storage.poses[d])
+					&& hit.depth > 1e-4
+				{
+					any_remaining = true;
+					break;
+				}
+			}
+			resolved = !any_remaining;
+		}
+
+		collected_hits.sort_by(|a, b| b.depth.total_cmp(&a.depth).then_with(|| a.body.cmp(&b.body)));
+		DepenetrationResult {
+			translation: total_translation,
+			hits: collected_hits,
+			resolved,
+		}
+	}
+
+	/// Finds the closest surface point among all bodies matching `filter` within `max_distance`.
+	#[must_use]
+	pub fn closest_point(&self, point: Vec3, max_distance: f32, filter: QueryFilter) -> Option<ClosestPointHit> {
+		self.closest_point_with_predicate(point, max_distance, filter, |_| true)
+	}
+
+	/// Finds the closest surface point among all bodies matching `filter` and `predicate` within `max_distance`.
+	#[must_use]
+	pub fn closest_point_with_predicate(
+		&self,
+		point: Vec3,
+		max_distance: f32,
+		filter: QueryFilter,
+		mut predicate: impl FnMut(BodyHandle) -> bool,
+	) -> Option<ClosestPointHit> {
+		if !point.is_finite() || max_distance.is_nan() || max_distance < 0.0 || filter.layer_mask == 0 {
+			return None;
+		}
+		let max_dist_sq = if max_distance.is_infinite() {
+			f32::INFINITY
+		} else {
+			max_distance * max_distance
+		};
+		let mut best: Option<ClosestPointHit> = None;
+
+		self.bvh.query_point_pruned(point, max_dist_sq, |handle, cur_max_d2| {
+			let Some(d) = self.storage.dense_index(handle) else {
+				return cur_max_d2;
+			};
+			let col = &self.storage.colliders[d];
+			let body_type = self.storage.states[d].body_type;
+			if !filter.matches_body(handle, body_type, col.filter.layer, col.is_trigger) || !predicate(handle) {
+				return cur_max_d2;
+			}
+			if let Some(mut hit) =
+				NarrowPhase::closest_point_within(&col.shape, &self.storage.poses[d], point, cur_max_d2)
+			{
+				let d2 = hit.distance * hit.distance;
+				let is_better = match best {
+					None => true,
+					Some(b) => {
+						let bd2 = b.distance * b.distance;
+						d2 + 1e-12 < bd2 || ((d2 - bd2).abs() <= 1e-12 && Some(handle) < b.body)
+					}
+				};
+				if is_better {
+					hit.body = Some(handle);
+					best = Some(hit);
+					let next_limit = if d2.is_finite() { d2 + 1e-11 } else { cur_max_d2 };
+					if next_limit < cur_max_d2 {
+						return next_limit;
+					}
+				}
+			}
+			cur_max_d2
+		});
+		best
 	}
 
 	/// Returns references to all active contact manifolds involving `handle`.

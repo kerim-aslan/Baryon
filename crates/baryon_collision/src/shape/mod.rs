@@ -92,6 +92,90 @@ impl Triangle {
 	pub fn bounds(&self) -> Aabb {
 		Aabb::new(self.v0.min(self.v1).min(self.v2), self.v0.max(self.v1).max(self.v2))
 	}
+
+	/// Returns the closest point on this triangle to `p`.
+	#[must_use]
+	pub fn closest_point(&self, p: Vec3) -> Vec3 {
+		let a = self.v0;
+		let b = self.v1;
+		let c = self.v2;
+
+		let ab = b - a;
+		let ac = c - a;
+		let ap = p - a;
+
+		let d1 = ab.dot(ap);
+		let d2 = ac.dot(ap);
+		if d1 <= 0.0 && d2 <= 0.0 {
+			return a;
+		}
+
+		let bp = p - b;
+		let d3 = ab.dot(bp);
+		let d4 = ac.dot(bp);
+		if d3 >= 0.0 && d4 <= d3 {
+			return b;
+		}
+
+		let vc = d1 * d4 - d3 * d2;
+		if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+			let denom = d1 - d3;
+			let v = if denom > 1e-20 { d1 / denom } else { 0.0 };
+			return a + ab * v;
+		}
+
+		let cp = p - c;
+		let d5 = ab.dot(cp);
+		let d6 = ac.dot(cp);
+		if d6 >= 0.0 && d5 <= d6 {
+			return c;
+		}
+
+		let vb = d5 * d2 - d1 * d6;
+		if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+			let denom = d2 - d6;
+			let w = if denom > 1e-20 { d2 / denom } else { 0.0 };
+			return a + ac * w;
+		}
+
+		let va = d3 * d6 - d5 * d4;
+		if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+			let denom = (d4 - d3) + (d5 - d6);
+			let w = if denom > 1e-20 { (d4 - d3) / denom } else { 0.0 };
+			return b + (c - b) * w;
+		}
+
+		let denom_sum = va + vb + vc;
+		if denom_sum.abs() <= 1e-20 {
+			let closest_on_seg = |s0: Vec3, s1: Vec3| -> Vec3 {
+				let d = s1 - s0;
+				let l2 = d.length_squared();
+				if l2 <= 1e-20 {
+					s0
+				} else {
+					s0 + d * ((p - s0).dot(d) / l2).clamp(0.0, 1.0)
+				}
+			};
+			let q0 = closest_on_seg(a, b);
+			let q1 = closest_on_seg(b, c);
+			let q2 = closest_on_seg(c, a);
+			let d0 = (p - q0).length_squared();
+			let d1_sq = (p - q1).length_squared();
+			let d2_sq = (p - q2).length_squared();
+			return if d0 <= d1_sq && d0 <= d2_sq {
+				q0
+			} else if d1_sq <= d2_sq {
+				q1
+			} else {
+				q2
+			};
+		}
+
+		let denom = 1.0 / denom_sum;
+		let v = vb * denom;
+		let w = vc * denom;
+		a + ab * v + ac * w
+	}
 }
 
 /// Determines whether edge `(v_start -> v_end)` of a triangle with outward unit normal `n_self`

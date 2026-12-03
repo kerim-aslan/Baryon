@@ -6,10 +6,10 @@
 
 #![forbid(unsafe_code)]
 
-/// Dynamic AVL-balanced AABB tree for broadphase and spatial queries.
-pub mod bvh;
 /// Exact submerged volume and center-of-buoyancy queries for convex and compound shapes.
 pub mod buoyancy;
+/// Dynamic AVL-balanced AABB tree for broadphase and spatial queries.
+pub mod bvh;
 /// Deterministic 3D Voronoi and multi-plane convex polyhedron fracture.
 pub mod fracture;
 /// Persistent 4-point contact manifolds and warm-start impulse inheritance.
@@ -27,7 +27,7 @@ pub use buoyancy::{SubmergedVolume, compute_submerged_volume, compute_submerged_
 pub use bvh::DynamicBvh;
 pub use manifold::{ContactManifold, ContactPoint};
 pub use narrowphase::{ClippedManifoldQuery, CollisionInfo, NarrowPhase, Simplex, make_surface_contact};
-pub use query::{RaycastHit, SweepHit};
+pub use query::{ClosestPointHit, DepenetrationHit, DepenetrationResult, RaycastHit, SweepHit};
 pub use shape::{
 	ACTIVE_EDGE_01, ACTIVE_EDGE_12, ACTIVE_EDGE_20, ACTIVE_EDGES_ALL, CompoundChild, HeightfieldData,
 	MAX_SUPPORTING_FACE_VERTS, Shape, StaticMeshData, SupportingFace, Triangle,

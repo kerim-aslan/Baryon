@@ -456,11 +456,7 @@ impl PhysicsWorld {
 	///
 	/// Returns [`PhysicsError::InvalidValue`] if `desc` contains invalid or non-finite parameters.
 	pub fn apply_radial_force_field(&mut self, desc: &RadialForceFieldDesc) -> Result<Vec<BodyHandle>, PhysicsError> {
-		if !desc.center.is_finite()
-			|| !desc.radius.is_finite()
-			|| desc.radius <= 0.0
-			|| !desc.strength.is_finite()
-		{
+		if !desc.center.is_finite() || !desc.radius.is_finite() || desc.radius <= 0.0 || !desc.strength.is_finite() {
 			return Err(PhysicsError::InvalidValue("invalid radial force field descriptor"));
 		}
 		if desc.layer_mask == 0 || desc.strength == 0.0 {

@@ -1,0 +1,145 @@
+styles {
+  hud_big {
+    font_size: 17
+  }
+  hud_med {
+    font_size: 14
+  }
+  hud_small {
+    font_size: 12
+  }
+}
+
+root qstd::vbox {
+  spacing: 8
+  paddings: 10
+  color: "monet(SurfaceContainerLowest)"
+
+  node qstd::hbox {
+    anchor: "top-fill"
+    spacing: 10
+    paddings: 10
+    color: "monet(SurfaceContainer)"
+    corner_radius: 14
+    scrollable: true
+
+    node qstd::text {
+      text: "BARYON CITY"
+      color: "monet(Primary)"
+      font_size: 19
+    }
+
+    node qstd::text "hud_cash" {
+      style: "hud_big"
+      text: "$0"
+      color: "monet(Primary)"
+    }
+
+    node qstd::text "hud_wanted" {
+      style: "hud_med"
+      text: "WANTED: -----"
+      color: "monet(Secondary)"
+    }
+
+    node qstd::text "hud_hp" {
+      style: "hud_med"
+      text: "HP: 100"
+      color: "monet(OnSurface)"
+    }
+
+    node qstd::choice "weapon_select" {
+      tabs: ["1: Pistol", "2: SMG", "3: RPG"]
+      tab_id: 0
+      on_changed: "SelectWeapon"
+    }
+
+    node qstd::button {
+      text: "Car (F)"
+      variant: "filled"
+      on_click: "ToggleVehicle"
+    }
+
+    node qstd::button {
+      text: "Mission (E)"
+      variant: "tonal"
+      on_click: "Interact"
+    }
+
+    node qstd::button "btn_slowmo" {
+      text: "Slow-Mo (T)"
+      variant: "outlined"
+      on_click: "ToggleSlowMo"
+    }
+
+    node qstd::button "btn_camera" {
+      text: "Cam: 3rd Person"
+      variant: "outlined"
+      on_click: "CycleCamera"
+    }
+
+    node qstd::button {
+      text: "Restart"
+      variant: "outlined"
+      on_click: "RestartCity"
+    }
+
+    node qstd::button "btn_pause" {
+      text: "Pause"
+      variant: "filled"
+      on_click: "TogglePause"
+    }
+  }
+
+  node baryon_city::viewport "city_viewport" {
+    anchor: "fill"
+    corner_radius: 14
+    border_width: 1.5
+  }
+
+  node qstd::hbox {
+    anchor: "bottom-fill"
+    spacing: 16
+    paddings: 10
+    color: "monet(SurfaceContainer)"
+    corner_radius: 14
+    scrollable: true
+
+    node qstd::vbox {
+      spacing: 4
+
+      node qstd::text "hud_mode" {
+        style: "hud_big"
+        text: "YAYA | 0 km/h | Pistol"
+        color: "monet(Primary)"
+      }
+
+      node qstd::text "hud_hint" {
+        style: "hud_small"
+        text: "[WASD] Yuru | [Sol Tik / G] Ates | [1/2/3] Silah | [F] Arac | [E] Patron"
+        color: "monet(OnSurfaceVariant)"
+      }
+    }
+
+    node qstd::vbox {
+      spacing: 4
+
+      node qstd::text "hud_mission_title" {
+        style: "hud_med"
+        text: "GOREV: Gorev Yok"
+        color: "monet(Secondary)"
+      }
+
+      node qstd::text "hud_mission_detail" {
+        style: "hud_small"
+        text: "Patron'a (M) git ve [E]'ye bas"
+        color: "monet(OnSurface)"
+      }
+    }
+
+    node qstd::text {
+      style: "hud_small"
+      text: "Sag Tik Surukle veya Q/X: Bak | Space: Zipla/Drift | Shift: Kos/Nitro | R: Respawn"
+      color: "monet(OnSurfaceVariant)"
+    }
+  }
+}

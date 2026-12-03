@@ -123,7 +123,13 @@ pub fn spawn_render_thread(
 					([225, 232, 242], [206, 216, 230])
 				};
 
-				render_frame_to_fb(&mut back_fb, &vp.camera, &frame, vp.opts, bg_top, bg_bottom);
+				let mut cam = vp.camera;
+				if vp.follow_vehicle
+					&& let Some(target) = frame.follow_target
+				{
+					cam.target = target;
+				}
+				render_frame_to_fb(&mut back_fb, &cam, &frame, vp.opts, bg_top, bg_bottom);
 
 				produced_gen = produced_gen.wrapping_add(1);
 				if let Ok(mut ready) = ready_fb.lock() {
@@ -151,6 +157,9 @@ mod tests {
 			bodies: Vec::new(),
 			joints: Vec::new(),
 			contacts: Vec::new(),
+			vehicle_wheels: Vec::new(),
+			vehicle_telemetry: None,
+			follow_target: None,
 			profile: Default::default(),
 			body_count: 0,
 			joint_count: 0,

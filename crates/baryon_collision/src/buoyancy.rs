@@ -180,11 +180,7 @@ pub fn compute_submerged_volume_local(shape: &Shape, local_surface: Plane) -> Op
 			let target_full_vol = match shape {
 				Shape::Cylinder { .. } | Shape::Capsule { .. } | Shape::Cone { .. } => {
 					let est = shape.volume_estimate();
-					if est.is_finite() && est > 1e-12 {
-						est
-					} else {
-						poly_vol
-					}
+					if est.is_finite() && est > 1e-12 { est } else { poly_vol }
 				}
 				_ => poly_vol,
 			};

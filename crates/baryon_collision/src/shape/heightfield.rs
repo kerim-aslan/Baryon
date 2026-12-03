@@ -223,4 +223,115 @@ impl HeightfieldData {
 			}
 		}
 	}
+
+	/// Finds the closest point on the heightfield surface to `local_point` within `max_dist_sq`.
+	///
+	/// Returns `(closest_local_point, outward_unit_normal, euclidean_distance)`.
+	#[must_use]
+	pub fn closest_point(&self, local_point: Vec3, max_dist_sq: f32) -> Option<(Vec3, Vec3, f32)> {
+		if !local_point.is_finite() || max_dist_sq.is_nan() || max_dist_sq < 0.0 {
+			return None;
+		}
+		if self.bounds.distance_squared_to_point(local_point) > max_dist_sq {
+			return None;
+		}
+
+		let total_w = (self.width_samples - 1) as f32 * self.cell_size;
+		let total_l = (self.length_samples - 1) as f32 * self.cell_size;
+		let offset_x = if self.centered { total_w * 0.5 } else { 0.0 };
+		let offset_z = if self.centered { total_l * 0.5 } else { 0.0 };
+
+		let max_i = (self.width_samples - 2) as isize;
+		let max_j = (self.length_samples - 2) as isize;
+
+		let ci = (((local_point.x + offset_x) / self.cell_size).floor() as isize).clamp(0, max_i) as usize;
+		let cj = (((local_point.z + offset_z) / self.cell_size).floor() as isize).clamp(0, max_j) as usize;
+
+		let mut best_d2 = max_dist_sq;
+		let mut best_pt = Vec3::ZERO;
+		let mut best_tri_normal = Vec3::Y;
+		let mut found = false;
+
+		// Seed best_d2 from the cell directly beneath/nearest to local_point so the search radius is tight.
+		self.test_cell_closest(
+			local_point,
+			ci,
+			cj,
+			max_dist_sq,
+			&mut best_d2,
+			&mut best_pt,
+			&mut best_tri_normal,
+			&mut found,
+		);
+
+		let (i0, i1, j0, j1) = if best_d2.is_finite() {
+			let r = best_d2.sqrt();
+			let i0 = (((local_point.x - r + offset_x) / self.cell_size).floor() as isize).clamp(0, max_i) as usize;
+			let i1 = (((local_point.x + r + offset_x) / self.cell_size).floor() as isize).clamp(0, max_i) as usize;
+			let j0 = (((local_point.z - r + offset_z) / self.cell_size).floor() as isize).clamp(0, max_j) as usize;
+			let j1 = (((local_point.z + r + offset_z) / self.cell_size).floor() as isize).clamp(0, max_j) as usize;
+			(i0, i1, j0, j1)
+		} else {
+			(0usize, max_i as usize, 0usize, max_j as usize)
+		};
+
+		for j in j0..=j1 {
+			for i in i0..=i1 {
+				if i == ci && j == cj {
+					continue;
+				}
+				self.test_cell_closest(
+					local_point,
+					i,
+					j,
+					max_dist_sq,
+					&mut best_d2,
+					&mut best_pt,
+					&mut best_tri_normal,
+					&mut found,
+				);
+			}
+		}
+
+		if !found {
+			return None;
+		}
+		let normal = if best_d2 > 1e-12 {
+			try_normalize_vec3(local_point - best_pt).unwrap_or(best_tri_normal)
+		} else {
+			best_tri_normal
+		};
+		Some((best_pt, normal, best_d2.sqrt()))
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	fn test_cell_closest(
+		&self,
+		local_point: Vec3,
+		i: usize,
+		j: usize,
+		max_dist_sq: f32,
+		best_d2: &mut f32,
+		best_pt: &mut Vec3,
+		best_tri_normal: &mut Vec3,
+		found: &mut bool,
+	) {
+		let p00 = self.get_vertex(i, j);
+		let p10 = self.get_vertex(i + 1, j);
+		let p01 = self.get_vertex(i, j + 1);
+		let p11 = self.get_vertex(i + 1, j + 1);
+		for tri in [Triangle::new(p00, p01, p11), Triangle::new(p00, p11, p10)] {
+			if tri.bounds().distance_squared_to_point(local_point) > *best_d2 {
+				continue;
+			}
+			let q = tri.closest_point(local_point);
+			let d2 = (local_point - q).length_squared();
+			if (!*found && d2 <= max_dist_sq) || d2 < *best_d2 {
+				*best_d2 = d2;
+				*best_pt = q;
+				*best_tri_normal = try_normalize_vec3((tri.v1 - tri.v0).cross(tri.v2 - tri.v0)).unwrap_or(Vec3::Y);
+				*found = true;
+			}
+		}
+	}
 }

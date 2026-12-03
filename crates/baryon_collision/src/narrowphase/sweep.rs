@@ -74,6 +74,10 @@ impl NarrowPhase {
 			return None;
 		}
 
+		if let Shape::Sphere { radius } = shape_a {
+			return sweep_sphere_against_shape(*radius, start_pose_a.position, dir, max_distance, shape_b, pose_b);
+		}
+
 		if Self::test_overlap(shape_a, start_pose_a, shape_b, pose_b) {
 			return Some(SweepHit {
 				point: start_pose_a.position,
@@ -170,4 +174,195 @@ fn sweep_against_triangles(
 	};
 	query_fn(&qaabb, &mut cb);
 	best
+}
+
+fn sweep_sphere_against_shape(
+	radius: f32,
+	start_center: Vec3,
+	dir: Vec3,
+	max_distance: f32,
+	shape_b: &Shape,
+	pose_b: &Pose,
+) -> Option<SweepHit> {
+	// 1. Check initial overlap analytically via closest_point.
+	let cp0 = NarrowPhase::closest_point(shape_b, pose_b, start_center);
+	if cp0.is_inside || cp0.distance <= radius {
+		let normal = if cp0.is_inside {
+			cp0.normal
+		} else {
+			try_normalize_vec3(start_center - cp0.point).unwrap_or(-dir)
+		};
+		return Some(SweepHit {
+			point: cp0.point,
+			normal,
+			distance: 0.0,
+			fraction: 0.0,
+			body: None,
+		});
+	}
+
+	// 2. Exact analytical fast-paths for common ground primitives (Box, Sphere, Triangle).
+	match shape_b {
+		Shape::Sphere { radius: rb } => {
+			let sum_r = radius + *rb;
+			let oc = start_center - pose_b.position;
+			let b = oc.dot(dir);
+			let c = oc.length_squared() - sum_r * sum_r;
+			let disc = b * b - c;
+			if disc < 0.0 {
+				return None;
+			}
+			let t = -b - disc.sqrt();
+			if t < 0.0 || t > max_distance {
+				return None;
+			}
+			let hit_center = start_center + dir * t;
+			let normal = try_normalize_vec3(hit_center - pose_b.position).unwrap_or(-dir);
+			return Some(SweepHit {
+				point: pose_b.position + normal * *rb,
+				normal,
+				distance: t,
+				fraction: (t / max_distance).clamp(0.0, 1.0),
+				body: None,
+			});
+		}
+		Shape::Box { half_extents } => {
+			let local_origin = pose_b.inverse_transform_point(start_center);
+			let local_dir = pose_b.inverse_transform_vector(dir);
+			let expanded = *half_extents + Vec3::splat(radius);
+			if let Some((t_box, hit_axis, hit_sign)) = ray_aabb_entry(local_origin, local_dir, expanded, max_distance) {
+				let local_hit_center = local_origin + local_dir * t_box;
+				let mut on_flat_face = true;
+				for axis in 0..3 {
+					if axis != hit_axis && local_hit_center[axis].abs() > (*half_extents)[axis] {
+						on_flat_face = false;
+						break;
+					}
+				}
+				if on_flat_face {
+					let mut local_n = Vec3::ZERO;
+					local_n[hit_axis] = hit_sign;
+					let world_n = pose_b.orientation * local_n;
+					let hit_center = start_center + dir * t_box;
+					return Some(SweepHit {
+						point: hit_center - world_n * radius,
+						normal: world_n,
+						distance: t_box,
+						fraction: (t_box / max_distance).clamp(0.0, 1.0),
+						body: None,
+					});
+				}
+			} else {
+				return None;
+			}
+		}
+		Shape::Triangle(tri) => {
+			let world_v0 = pose_b.transform_point(tri.v0);
+			let world_v1 = pose_b.transform_point(tri.v1);
+			let world_v2 = pose_b.transform_point(tri.v2);
+			let e1 = world_v1 - world_v0;
+			let e2 = world_v2 - world_v0;
+			if let Some(tri_n) = try_normalize_vec3(e1.cross(e2)) {
+				let signed_dist = (start_center - world_v0).dot(tri_n);
+				let n = if signed_dist >= 0.0 { tri_n } else { -tri_n };
+				let denom = dir.dot(n);
+				if denom < -1e-6 {
+					let t = (radius - signed_dist.abs()) / denom;
+					if (0.0..=max_distance).contains(&t) {
+						let contact_pt = start_center + dir * t - n * radius;
+						if point_in_triangle(contact_pt, world_v0, world_v1, world_v2, tri_n) {
+							return Some(SweepHit {
+								point: contact_pt,
+								normal: n,
+								distance: t,
+								fraction: (t / max_distance).clamp(0.0, 1.0),
+								body: None,
+							});
+						}
+					}
+				}
+			}
+		}
+		_ => {}
+	}
+
+	// 3. Analytical closest_point conservative advancement (jitter-free normals & tight tolerance).
+	const SPHERE_HIT_TOLERANCE: f32 = 1e-5;
+	const MAX_ITER: usize = 48;
+	let mut t = 0.0_f32;
+	for _ in 0..MAX_ITER {
+		let cur_center = start_center + dir * t;
+		let cp = NarrowPhase::closest_point(shape_b, pose_b, cur_center);
+		let sep = cp.distance - radius;
+		let normal = if cp.is_inside {
+			cp.normal
+		} else {
+			try_normalize_vec3(cur_center - cp.point).unwrap_or(cp.normal)
+		};
+
+		if sep <= SPHERE_HIT_TOLERANCE {
+			return Some(SweepHit {
+				point: cp.point,
+				normal,
+				distance: t,
+				fraction: (t / max_distance).clamp(0.0, 1.0),
+				body: None,
+			});
+		}
+
+		let approach = -dir.dot(normal);
+		if approach <= 1e-5 {
+			break;
+		}
+		t += (sep - 0.5 * SPHERE_HIT_TOLERANCE).max(1e-5) / approach;
+		if t >= max_distance {
+			break;
+		}
+	}
+	None
+}
+
+fn ray_aabb_entry(origin: Vec3, dir: Vec3, half_extents: Vec3, max_dist: f32) -> Option<(f32, usize, f32)> {
+	let mut t_min = 0.0_f32;
+	let mut t_max = max_dist;
+	let mut hit_axis = 0_usize;
+	let mut hit_sign = 1.0_f32;
+
+	for axis in 0..3 {
+		let d = dir[axis];
+		let o = origin[axis];
+		let h = half_extents[axis];
+		if d.abs() < 1e-8 {
+			if o < -h || o > h {
+				return None;
+			}
+		} else {
+			let inv_d = d.recip();
+			let mut t1 = (-h - o) * inv_d;
+			let mut t2 = (h - o) * inv_d;
+			let mut sign = -1.0_f32;
+			if t1 > t2 {
+				core::mem::swap(&mut t1, &mut t2);
+				sign = 1.0;
+			}
+			if t1 > t_min {
+				t_min = t1;
+				hit_axis = axis;
+				hit_sign = sign;
+			}
+			t_max = t_max.min(t2);
+			if t_min > t_max {
+				return None;
+			}
+		}
+	}
+
+	(t_min <= max_dist).then_some((t_min, hit_axis, hit_sign))
+}
+
+fn point_in_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3, n: Vec3) -> bool {
+	let c0 = (b - a).cross(p - a).dot(n);
+	let c1 = (c - b).cross(p - b).dot(n);
+	let c2 = (a - c).cross(p - c).dot(n);
+	c0 >= -1e-5 && c1 >= -1e-5 && c2 >= -1e-5
 }
