@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+mod mochi_bridge;
 mod render_worker;
 mod renderer;
 mod scenes;
@@ -12,19 +13,20 @@ mod sim;
 mod viewport;
 
 use baryon::{SimulationSettings, WheelCastMode};
+use mochi_bridge::MochiRenderEvent;
 use nimbus::core::{Application, MethodTable, ObjectID, UiTree, WidgetRegistry, Window};
 use nimbus::math::Color;
 use nimbus::theme::{ElevationTokens, Monet, RadiusTokens, StrokeTokens, Theme};
 use nimbus::ui::{Button, MultiProgressBar, ProgressSegment, SpinBox, Switch, Text, Toast};
-use render_worker::{ReadyFramebuffer, RenderSignal, spawn_render_thread};
-use renderer::{ColorMode, RenderFrameData, SoftFramebuffer};
+use render_worker::{RenderSignal, spawn_render_thread};
+use renderer::{ColorMode, RenderFrameData};
 use scenes::SceneKind;
 use sim::{CommandSender, PhysicsCommand, UiNotice, spawn_physics_thread};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, TryLockError, mpsc};
-use viewport::{GpuViewportTexture, ObserverViewportWidget, ViewportShared};
+use viewport::{ObserverViewportWidget, ViewportShared};
 
 struct UiLocalState {
 	is_dark: bool,
@@ -278,8 +280,7 @@ fn main() {
 	let latest_frame = Arc::new(Mutex::new(initial_frame));
 	let sim_gen = Arc::new(AtomicU64::new(0));
 	let render_signal = Arc::new(RenderSignal::new());
-	let ready_fb = Arc::new(Mutex::new(ReadyFramebuffer::new(840, 640)));
-	let ready_fb_gen = Arc::new(AtomicU64::new(0));
+	let (mochi_tx, mochi_rx) = mpsc::channel::<MochiRenderEvent>();
 
 	let ui_state = Rc::new(RefCell::new(UiLocalState::default()));
 	let viewport_shared = Arc::new(Mutex::new(ViewportShared::default()));
@@ -315,7 +316,9 @@ fn main() {
 	let wake_ui: Arc<dyn Fn() + Send + Sync> = {
 		let tq = tasks.clone();
 		Arc::new(move || {
-			tq.push_tree(|_| {});
+			tq.push_tree(|tree| {
+				tree.needs_redraw = true;
+			});
 		})
 	};
 
@@ -331,8 +334,7 @@ fn main() {
 		Arc::clone(&render_signal),
 		Arc::clone(&latest_frame),
 		Arc::clone(&viewport_shared),
-		Arc::clone(&ready_fb),
-		Arc::clone(&ready_fb_gen),
+		mochi_tx,
 		wake_ui,
 	);
 
@@ -736,11 +738,9 @@ fn main() {
 	};
 	nodes_cell.set(nodes);
 
-	let mut staging_fb = SoftFramebuffer::new(840, 640);
-	let mut last_uploaded_fb_gen = 0_u64;
 	let mut last_ui_sim_gen = 0_u64;
 
-	app.set_on_pre_render(move |device, _cmd_manager, window| {
+	app.set_on_pre_render(move |device, cmd_manager, window| {
 		while let Ok(notice) = ui_rx.try_recv() {
 			match notice {
 				UiNotice::SyncSettings { settings, scene } => {
@@ -763,30 +763,35 @@ fn main() {
 			}
 		}
 
-		// Upload a new 3D framebuffer only when the background render worker finished one.
-		let cur_fb_gen = ready_fb_gen.load(Ordering::Acquire);
-		if cur_fb_gen != last_uploaded_fb_gen {
-			match ready_fb.try_lock() {
-				Ok(mut ready) => {
-					std::mem::swap(&mut staging_fb, &mut ready.fb);
-					last_uploaded_fb_gen = ready.generation;
-					drop(ready);
-
-					if let Some(vp_id) = nodes.viewport
-						&& let Some(vp) = window.tree_mut().get_widget_mut::<ObserverViewportWidget>(vp_id)
-					{
-						let tex = vp.gpu_tex.get_or_insert_with(|| {
-							GpuViewportTexture::new(device, staging_fb.width, staging_fb.height)
-						});
-						tex.ensure_size(device, staging_fb.width, staging_fb.height);
-						tex.upload(&staging_fb.pixels);
-						vp.texture_id = Some(tex.texture_id);
-					}
+		// Import any newly exported Mochi Vulkan render target (only sent on resize/init).
+		let mut latest_export = None;
+		while let Ok(ev) = mochi_rx.try_recv() {
+			match ev {
+				MochiRenderEvent::ExportedTarget {
+					handle,
+					allocation_size,
+					width,
+					height,
+				} => {
+					latest_export = Some((handle, allocation_size, width, height));
 				}
-				Err(TryLockError::WouldBlock) => {
-					window.tree.needs_redraw = true;
+			}
+		}
+		if let Some((handle, allocation_size, width, height)) = latest_export
+			&& let Some(vp_id) = nodes.viewport
+			&& let Some(vp) = window.tree_mut().get_widget_mut::<ObserverViewportWidget>(vp_id)
+		{
+			match vp
+				.mochi_tex
+				.import_target(device, cmd_manager, handle, allocation_size, width, height)
+			{
+				Ok(tex_id) => {
+					vp.texture_id = Some(tex_id);
+					window.tree_mut().needs_redraw = true;
 				}
-				Err(TryLockError::Poisoned(_)) => {}
+				Err(err) => {
+					eprintln!("Failed to import Mochi viewport texture: {err}");
+				}
 			}
 		}
 

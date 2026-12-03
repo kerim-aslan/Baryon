@@ -10,12 +10,9 @@ use nimbus::core::{
 use nimbus::math::{Color, Rect, Vec2};
 use nimbus::render2d::{Canvas2D, RectShape};
 use nimbus::rhi::{
-	AllocationCreate, AllocationLocation, Allocator, CommandManager, Device, Format, Image2, Image2Builder,
-	ImageTiling, ImageUsage, MsaaSamples, Sampler2, Sampler2Builder, SamplerAddressMode, SamplerFilter, TransferTime,
-	UploadImage2Builder, Uploader, View2, View2Builder,
+	CommandManager, Device, ExternalMemoryHandle, Format, ImportedTexture,
 };
 use nimbus::theme::MonetRole;
-use nimbus_rhi_vk::VkDevice;
 use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 
@@ -42,100 +39,67 @@ impl Default for ViewportShared {
 	}
 }
 
-pub struct GpuViewportTexture {
-	// Drop order matters: sampler & view before image, image before uploader & allocator.
-	sampler: Box<dyn Sampler2>,
-	view: Box<dyn View2>,
-	image: Box<dyn Image2>,
-	uploader: Arc<dyn Uploader>,
-	allocator: Arc<dyn Allocator>,
-	pub texture_id: u32,
+pub struct MochiViewportTexture {
+	imported: Option<Box<dyn ImportedTexture>>,
+	pub texture_id: Option<u32>,
 	pub width: u32,
 	pub height: u32,
 }
 
-impl GpuViewportTexture {
-	#[must_use]
-	pub fn new(device: &dyn Device, width: u32, height: u32) -> Self {
-		let vk_dev = device
-			.as_any()
-			.downcast_ref::<VkDevice>()
-			.expect("Observer requires VkDevice backend");
-		let allocator: Arc<dyn Allocator> = Arc::new(vk_dev.create_allocator());
-		let cmd_mgr: Arc<dyn CommandManager> = Arc::new(
-			vk_dev
-				.create_command_manager()
-				.expect("Failed to create RHI command manager"),
-		);
-		let uploader: Arc<dyn Uploader> = Arc::new(vk_dev.create_uploader(Arc::clone(&allocator), cmd_mgr));
-
-		let (image, view, sampler) = Self::create_resources(allocator.as_ref(), width, height);
-		let texture_id = device.write_texture_descriptor(view.as_ref(), sampler.as_ref());
+impl Default for MochiViewportTexture {
+	fn default() -> Self {
 		Self {
-			sampler,
-			view,
-			image,
-			uploader,
-			allocator,
-			texture_id,
-			width: width.max(1),
-			height: height.max(1),
+			imported: None,
+			texture_id: None,
+			width: 0,
+			height: 0,
 		}
-	}
-
-	fn create_resources(
-		allocator: &dyn Allocator,
-		width: u32,
-		height: u32,
-	) -> (Box<dyn Image2>, Box<dyn View2>, Box<dyn Sampler2>) {
-		let w = width.max(1);
-		let h = height.max(1);
-		let image = Image2Builder::new(w, h, Format::RGBA8_UNORM)
-			.usage(ImageUsage::Sampled | ImageUsage::TransferDst)
-			.tiling(ImageTiling::Optimal)
-			.create(AllocationCreate::empty())
-			.location(AllocationLocation::PreferDevice)
-			.samples(MsaaSamples::Off)
-			.build(allocator);
-		let view = View2Builder::new(image.as_ref(), Format::RGBA8_UNORM).build(allocator);
-		let sampler = Sampler2Builder::new(
-			[SamplerAddressMode::ClampToEdge; 3],
-			SamplerFilter::Linear,
-			SamplerFilter::Linear,
-		)
-		.build(allocator);
-		(image, view, sampler)
-	}
-
-	pub fn ensure_size(&mut self, device: &dyn Device, width: u32, height: u32) -> bool {
-		let w = width.max(1);
-		let h = height.max(1);
-		if self.width == w && self.height == h {
-			return false;
-		}
-		device.wait_idle();
-		let (image, view, sampler) = Self::create_resources(self.allocator.as_ref(), w, h);
-		device.update_texture_descriptor(self.texture_id, view.as_ref(), sampler.as_ref());
-		self.sampler = sampler;
-		self.view = view;
-		self.image = image;
-		self.width = w;
-		self.height = h;
-		true
-	}
-
-	pub fn upload(&mut self, pixels: &[u8]) {
-		UploadImage2Builder::new(self.image.as_mut(), pixels)
-			.time(TransferTime::Now)
-			.upload(self.uploader.as_ref());
 	}
 }
 
-/// Custom Nimbus widget hosting the 3D GPU-backed physics framebuffer with LMB/RMB/MMB/Scroll camera control.
+impl MochiViewportTexture {
+	pub fn import_target(
+		&mut self,
+		device: &dyn Device,
+		cmd_mgr: &dyn CommandManager,
+		handle: ExternalMemoryHandle,
+		allocation_size: u64,
+		width: u32,
+		height: u32,
+	) -> Result<u32, String> {
+		device.wait_idle();
+		let existing_tex_id = self.imported.as_ref().map(|t| t.texture_id());
+		self.imported = None;
+
+		let imported = device
+			.import_external_texture(
+				handle,
+				allocation_size,
+				width,
+				height,
+				Format::V4Norm8U,
+				existing_tex_id,
+			)
+			.map_err(|e| format!("Failed to import Mochi external texture: {e}"))?;
+
+		imported
+			.transition_to_shader_read(cmd_mgr)
+			.map_err(|e| format!("Failed to transition Mochi texture to shader read: {e}"))?;
+
+		let tex_id = imported.texture_id();
+		self.imported = Some(imported);
+		self.texture_id = Some(tex_id);
+		self.width = width;
+		self.height = height;
+		Ok(tex_id)
+	}
+}
+
+/// Custom Nimbus widget hosting the 3D Mochi-rendered GPU viewport with LMB/RMB/MMB/Scroll camera control.
 pub struct ObserverViewportWidget {
 	viewport_shared: Arc<Mutex<ViewportShared>>,
 	render_signal: Arc<RenderSignal>,
-	pub gpu_tex: Option<GpuViewportTexture>,
+	pub mochi_tex: MochiViewportTexture,
 	pub texture_id: Option<u32>,
 	corner_radius: f32,
 	border_width: f32,
@@ -151,7 +115,7 @@ impl ObserverViewportWidget {
 		Self {
 			viewport_shared,
 			render_signal,
-			gpu_tex: None,
+			mochi_tex: MochiViewportTexture::default(),
 			texture_id: None,
 			corner_radius: 16.0,
 			border_width: 1.5,
@@ -176,8 +140,8 @@ impl Widget for ObserverViewportWidget {
 			480.0
 		};
 		let size = constraints.constrain(Vec2::new(w.max(64.0), h.max(64.0)));
-		let target_w = (size.x as u32).clamp(160, 1280);
-		let target_h = (size.y as u32).clamp(120, 960);
+		let target_w = (size.x as u32).clamp(160, 2560);
+		let target_h = (size.y as u32).clamp(120, 1440);
 		let mut resized = false;
 		if let Ok(mut vp) = self.viewport_shared.lock()
 			&& (vp.width != target_w || vp.height != target_h)

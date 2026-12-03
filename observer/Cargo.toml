@@ -12,6 +12,13 @@ default-run = "observer"
 baryon = { path = "..", features = ["serde"] }
 nimbus = { git = "https://github.com/Jixoid/Nimbus" }
 nimbus_rhi_vk = { git = "https://github.com/Jixoid/Nimbus" }
+mochi_except = { git = "https://github.com/Jixoid/Mochi" }
+mochi_material = { git = "https://github.com/Jixoid/Mochi" }
+mochi_math = { git = "https://github.com/Jixoid/Mochi" }
+mochi_rendering = { git = "https://github.com/Jixoid/Mochi" }
+mochi_rhi = { git = "https://github.com/Jixoid/Mochi" }
+mochi_rhi_vk = { git = "https://github.com/Jixoid/Mochi" }
+mochi_scene = { git = "https://github.com/Jixoid/Mochi" }
 
 [lints.rust]
 unsafe_code = "deny"

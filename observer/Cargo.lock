@@ -879,6 +879,15 @@ dependencies = [
 
 [[package]]
 name = "hashbrown"
+version = "0.14.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e5274423e17b7c9fc20b6e7e208532f9b19825d82dfd615708b70edd83df41f1"
+dependencies = [
+ "ahash",
+]
+
+[[package]]
+name = "hashbrown"
 version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
@@ -893,6 +902,16 @@ name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
+
+[[package]]
+name = "hecs"
+version = "0.10.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1cbc675ee8d97b4d206a985137f8ad59666538f56f906474f554467a63c776d"
+dependencies = [
+ "hashbrown 0.14.5",
+ "spin",
+]
 
 [[package]]
 name = "hermit-abi"
@@ -1215,6 +1234,101 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "mochi_display"
+version = "0.1.0"
+source = "git+https://github.com/Jixoid/Mochi#3cafd7df2f22e2da86b7078dad5694ccd8530201"
+dependencies = [
+ "mochi_except",
+ "mochi_rhi",
+ "winit",
+]
+
+[[package]]
+name = "mochi_except"
+version = "0.1.0"
+source = "git+https://github.com/Jixoid/Mochi#3cafd7df2f22e2da86b7078dad5694ccd8530201"
+dependencies = [
+ "owo-colors",
+]
+
+[[package]]
+name = "mochi_material"
+version = "0.1.0"
+source = "git+https://github.com/Jixoid/Mochi#3cafd7df2f22e2da86b7078dad5694ccd8530201"
+dependencies = [
+ "mochi_except",
+ "mochi_math",
+ "mochi_rhi",
+]
+
+[[package]]
+name = "mochi_math"
+version = "0.1.0"
+source = "git+https://github.com/Jixoid/Mochi#3cafd7df2f22e2da86b7078dad5694ccd8530201"
+
+[[package]]
+name = "mochi_phi"
+version = "0.1.0"
+source = "git+https://github.com/Jixoid/Mochi#3cafd7df2f22e2da86b7078dad5694ccd8530201"
+dependencies = [
+ "bitflags 2.13.2",
+ "mochi_math",
+]
+
+[[package]]
+name = "mochi_rendering"
+version = "0.1.0"
+source = "git+https://github.com/Jixoid/Mochi#3cafd7df2f22e2da86b7078dad5694ccd8530201"
+dependencies = [
+ "hecs",
+ "mochi_display",
+ "mochi_except",
+ "mochi_material",
+ "mochi_math",
+ "mochi_rhi",
+ "mochi_scene",
+]
+
+[[package]]
+name = "mochi_rhi"
+version = "0.1.0"
+source = "git+https://github.com/Jixoid/Mochi#3cafd7df2f22e2da86b7078dad5694ccd8530201"
+dependencies = [
+ "bitflags 2.13.2",
+ "bytemuck",
+ "mochi_math",
+ "raw-window-handle",
+]
+
+[[package]]
+name = "mochi_rhi_vk"
+version = "0.1.0"
+source = "git+https://github.com/Jixoid/Mochi#3cafd7df2f22e2da86b7078dad5694ccd8530201"
+dependencies = [
+ "ash",
+ "ash-window",
+ "bitflags 2.13.2",
+ "gpu-allocator",
+ "mochi_except",
+ "mochi_math",
+ "mochi_rhi",
+ "raw-window-handle",
+]
+
+[[package]]
+name = "mochi_scene"
+version = "0.1.0"
+source = "git+https://github.com/Jixoid/Mochi#3cafd7df2f22e2da86b7078dad5694ccd8530201"
+dependencies = [
+ "hecs",
+ "mochi_except",
+ "mochi_material",
+ "mochi_math",
+ "mochi_phi",
+ "mochi_rhi",
 ]
 
 [[package]]
@@ -1845,6 +1959,13 @@ name = "observer"
 version = "0.1.0"
 dependencies = [
  "baryon",
+ "mochi_except",
+ "mochi_material",
+ "mochi_math",
+ "mochi_rendering",
+ "mochi_rhi",
+ "mochi_rhi_vk",
+ "mochi_scene",
  "nimbus",
  "nimbus_rhi_vk",
 ]
@@ -2365,6 +2486,12 @@ dependencies = [
  "libc",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "spin"
+version = "0.9.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 
 [[package]]
 name = "stable_deref_trait"

@@ -1,9 +1,12 @@
 // Copyright (C) 2025-2026 Kerim Aslan
 // SPDX-License-Identifier: GPL-3.0-only
 
-use baryon::math::{Aabb, Mat4, Pose, Vec3, Vec4};
+use baryon::math::{Aabb, Pose, Vec3};
+#[cfg(test)]
+use baryon::math::{Mat4, Vec4};
 use baryon::{BodyHandle, BodyType, PhysicsWorld, RaycastVehicle, Shape, StepProfile, WheelCastMode};
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::f32::consts::TAU;
 use std::sync::Arc;
 
@@ -286,6 +289,7 @@ impl OrbitCamera {
 		self.target + offset
 	}
 
+	#[cfg(test)]
 	#[must_use]
 	pub fn view_proj(&self, aspect: f32) -> Mat4 {
 		let view = Mat4::look_at_rh(self.eye(), self.target, Vec3::Y);
@@ -331,6 +335,7 @@ impl Rgba {
 }
 
 /// CPU Z-buffered software 3D framebuffer rendered to an RGBA8 byte slice for GPU upload.
+#[cfg(test)]
 pub struct SoftFramebuffer {
 	pub width: u32,
 	pub height: u32,
@@ -338,6 +343,7 @@ pub struct SoftFramebuffer {
 	depth: Vec<f32>,
 }
 
+#[cfg(test)]
 impl SoftFramebuffer {
 	#[must_use]
 	pub fn new(width: u32, height: u32) -> Self {
@@ -515,6 +521,12 @@ impl SoftFramebuffer {
 	}
 }
 
+#[must_use]
+pub fn body_color_rgba(rec: &RenderBody, mode: ColorMode) -> [u8; 4] {
+	let c = body_color(rec, mode);
+	[c.0, c.1, c.2, c.3]
+}
+
 fn body_color(rec: &RenderBody, mode: ColorMode) -> Rgba {
 	if rec.is_trigger {
 		return Rgba::rgba(80, 225, 145, 75);
@@ -557,6 +569,7 @@ fn body_color(rec: &RenderBody, mode: ColorMode) -> Rgba {
 	}
 }
 
+#[cfg(test)]
 fn draw_box_solid(fb: &mut SoftFramebuffer, vp: Mat4, eye: Vec3, pose: &Pose, he: Vec3, base_color: Rgba) {
 	let corners = [
 		Vec3::new(-he.x, -he.y, -he.z),
@@ -611,6 +624,7 @@ fn draw_box_solid(fb: &mut SoftFramebuffer, vp: Mat4, eye: Vec3, pose: &Pose, he
 	}
 }
 
+#[cfg(test)]
 fn draw_wire_circle(fb: &mut SoftFramebuffer, vp: Mat4, center: Vec3, axes: (Vec3, Vec3), radius: f32, col: Rgba) {
 	const SEGS: usize = 20;
 	let (axis_u, axis_v) = axes;
@@ -626,6 +640,7 @@ fn draw_wire_circle(fb: &mut SoftFramebuffer, vp: Mat4, center: Vec3, axes: (Vec
 	}
 }
 
+#[cfg(test)]
 fn draw_mesh_solid(
 	fb: &mut SoftFramebuffer,
 	vp: Mat4,
@@ -670,6 +685,7 @@ fn draw_mesh_solid(
 	}
 }
 
+#[cfg(test)]
 fn draw_shape(fb: &mut SoftFramebuffer, vp: Mat4, eye: Vec3, shape: &Shape, pose: &Pose, color: Rgba) {
 	match shape {
 		Shape::Box { half_extents } => {
@@ -776,6 +792,7 @@ fn draw_shape(fb: &mut SoftFramebuffer, vp: Mat4, eye: Vec3, shape: &Shape, pose
 	}
 }
 
+#[cfg(test)]
 pub fn render_frame_to_fb(
 	fb: &mut SoftFramebuffer,
 	camera: &OrbitCamera,
@@ -915,6 +932,7 @@ pub fn render_frame_to_fb(
 	}
 }
 
+#[cfg(test)]
 fn draw_vehicle_wheels(fb: &mut SoftFramebuffer, vp: Mat4, wheels: &[RenderWheel]) {
 	for w in wheels {
 		let comp = w.compression_ratio.clamp(0.0, 1.0);

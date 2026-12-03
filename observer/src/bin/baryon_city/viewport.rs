@@ -1,22 +1,18 @@
 // Copyright (C) 2025-2026 Kerim Aslan
 // SPDX-License-Identifier: GPL-3.0-only
 
+use crate::city::CarStyle;
 use crate::game::{CameraMode, CityCommand, CommandSender, InputKeys, WeaponKind};
 use crate::mouse_lock::MouseLocker;
-use crate::renderer::RenderSignal;
+use crate::renderer::{CityRenderFrame, RenderSignal};
 use nimbus::core::{
 	BoxConstraints, ButtonState, Cursor, DrawCtx, EventCtx, EventResponse, InputEvent, LayoutCtx, MouseButton,
 	PropertyCtx, PropertyError, PropertyValue, Widget,
 };
 use nimbus::math::{Color, Rect, Vec2};
 use nimbus::render2d::{Canvas2D, RectShape};
-use nimbus::rhi::{
-	AllocationCreate, AllocationLocation, Allocator, CommandManager, Device, Format, Image2, Image2Builder,
-	ImageTiling, ImageUsage, MsaaSamples, Sampler2, Sampler2Builder, SamplerAddressMode, SamplerFilter, TransferTime,
-	UploadImage2Builder, Uploader, View2, View2Builder,
-};
 use nimbus::theme::MonetRole;
-use nimbus_rhi_vk::VkDevice;
+use observer::mochi_engine::MochiViewportTexture;
 use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 
@@ -37,102 +33,15 @@ impl Default for CityViewportShared {
 	}
 }
 
-pub struct GpuViewportTexture {
-	sampler: Box<dyn Sampler2>,
-	view: Box<dyn View2>,
-	image: Box<dyn Image2>,
-	uploader: Arc<dyn Uploader>,
-	allocator: Arc<dyn Allocator>,
-	pub texture_id: u32,
-	pub width: u32,
-	pub height: u32,
-}
-
-impl GpuViewportTexture {
-	#[must_use]
-	pub fn new(device: &dyn Device, width: u32, height: u32) -> Self {
-		let vk_dev = device
-			.as_any()
-			.downcast_ref::<VkDevice>()
-			.expect("baryon_city requires VkDevice backend");
-		let allocator: Arc<dyn Allocator> = Arc::new(vk_dev.create_allocator());
-		let cmd_mgr: Arc<dyn CommandManager> = Arc::new(
-			vk_dev
-				.create_command_manager()
-				.expect("Failed to create RHI command manager"),
-		);
-		let uploader: Arc<dyn Uploader> = Arc::new(vk_dev.create_uploader(Arc::clone(&allocator), cmd_mgr));
-
-		let (image, view, sampler) = Self::create_resources(allocator.as_ref(), width, height);
-		let texture_id = device.write_texture_descriptor(view.as_ref(), sampler.as_ref());
-		Self {
-			sampler,
-			view,
-			image,
-			uploader,
-			allocator,
-			texture_id,
-			width: width.max(1),
-			height: height.max(1),
-		}
-	}
-
-	fn create_resources(
-		allocator: &dyn Allocator,
-		width: u32,
-		height: u32,
-	) -> (Box<dyn Image2>, Box<dyn View2>, Box<dyn Sampler2>) {
-		let w = width.max(1);
-		let h = height.max(1);
-		let image = Image2Builder::new(w, h, Format::RGBA8_UNORM)
-			.usage(ImageUsage::Sampled | ImageUsage::TransferDst)
-			.tiling(ImageTiling::Optimal)
-			.create(AllocationCreate::empty())
-			.location(AllocationLocation::PreferDevice)
-			.samples(MsaaSamples::Off)
-			.build(allocator);
-		let view = View2Builder::new(image.as_ref(), Format::RGBA8_UNORM).build(allocator);
-		let sampler = Sampler2Builder::new(
-			[SamplerAddressMode::ClampToEdge; 3],
-			SamplerFilter::Linear,
-			SamplerFilter::Linear,
-		)
-		.build(allocator);
-		(image, view, sampler)
-	}
-
-	pub fn ensure_size(&mut self, device: &dyn Device, width: u32, height: u32) -> bool {
-		let w = width.max(1);
-		let h = height.max(1);
-		if self.width == w && self.height == h {
-			return false;
-		}
-		device.wait_idle();
-		let (image, view, sampler) = Self::create_resources(self.allocator.as_ref(), w, h);
-		device.update_texture_descriptor(self.texture_id, view.as_ref(), sampler.as_ref());
-		self.sampler = sampler;
-		self.view = view;
-		self.image = image;
-		self.width = w;
-		self.height = h;
-		true
-	}
-
-	pub fn upload(&mut self, pixels: &[u8]) {
-		UploadImage2Builder::new(self.image.as_mut(), pixels)
-			.time(TransferTime::Now)
-			.upload(self.uploader.as_ref());
-	}
-}
-
 pub struct CityViewportWidget {
 	input_keys: Arc<Mutex<InputKeys>>,
 	cmd_tx: CommandSender,
 	viewport_shared: Arc<Mutex<CityViewportShared>>,
 	render_signal: Arc<RenderSignal>,
 	on_cycle_camera: Arc<dyn Fn(CameraMode) + Send + Sync>,
-	pub gpu_tex: Option<GpuViewportTexture>,
+	pub mochi_tex: MochiViewportTexture,
 	pub texture_id: Option<u32>,
+	pub hud_frame: Option<Arc<CityRenderFrame>>,
 	corner_radius: f32,
 	border_width: f32,
 	mouse_locker: MouseLocker,
@@ -157,8 +66,9 @@ impl CityViewportWidget {
 			viewport_shared,
 			render_signal,
 			on_cycle_camera,
-			gpu_tex: None,
+			mochi_tex: MochiViewportTexture::default(),
 			texture_id: None,
+			hud_frame: None,
 			corner_radius: 14.0,
 			border_width: 1.5,
 			mouse_locker: MouseLocker::new(),
@@ -200,8 +110,8 @@ impl Widget for CityViewportWidget {
 			600.0
 		};
 		let size = constraints.constrain(Vec2::new(w.max(64.0), h.max(64.0)));
-		let target_w = (size.x as u32).clamp(160, 960);
-		let target_h = (size.y as u32).clamp(120, 600);
+		let target_w = (size.x as u32).clamp(160, 2560);
+		let target_h = (size.y as u32).clamp(120, 1440);
 		let mut resized = false;
 		if let Ok(mut vp) = self.viewport_shared.lock()
 			&& (vp.width != target_w || vp.height != target_h)
@@ -237,6 +147,66 @@ impl Widget for CityViewportWidget {
 				.radius(self.corner_radius)
 				.border(border_col, self.border_width);
 			canvas.draw(shape);
+		}
+
+		if let Some(frame) = &self.hud_frame {
+			// Crosshair when on foot
+			if !frame.hud.in_vehicle {
+				let cx = ctx.bounds.x() + ctx.bounds.width() * 0.5;
+				let cy = ctx.bounds.y() + ctx.bounds.height() * 0.5;
+				let ch_col = Color::new(0.96, 0.98, 1.0, 0.92);
+				canvas.draw(RectShape::new(Rect::new(cx - 8.0, cy - 1.0, 5.0, 2.0), ch_col));
+				canvas.draw(RectShape::new(Rect::new(cx + 3.0, cy - 1.0, 5.0, 2.0), ch_col));
+				canvas.draw(RectShape::new(Rect::new(cx - 1.0, cy - 8.0, 2.0, 5.0), ch_col));
+				canvas.draw(RectShape::new(Rect::new(cx - 1.0, cy + 3.0, 2.0, 5.0), ch_col));
+			}
+
+			// Radar minimap in top-right
+			if ctx.bounds.width() >= 220.0 && ctx.bounds.height() >= 160.0 {
+				let size = 122.0_f32;
+				let margin = 12.0_f32;
+				let x0 = ctx.bounds.x() + ctx.bounds.width() - size - margin;
+				let y0 = ctx.bounds.y() + margin;
+				canvas.draw(
+					RectShape::new(Rect::new(x0, y0, size, size), Color::new(0.055, 0.07, 0.11, 0.78))
+						.radius(8.0)
+						.border(Color::new(0.35, 0.42, 0.55, 0.6), 1.0),
+				);
+
+				let (bmin, bmax) = frame.world_bounds;
+				let span_x = (bmax.x - bmin.x).max(1.0);
+				let span_z = (bmax.z - bmin.z).max(1.0);
+				let map_pt = |p: baryon::math::Vec3| -> (f32, f32) {
+					let nx = ((p.x - bmin.x) / span_x).clamp(0.05, 0.95);
+					let nz = ((p.z - bmin.z) / span_z).clamp(0.05, 0.95);
+					(nx.mul_add(size - 12.0, x0 + 6.0), nz.mul_add(size - 12.0, y0 + 6.0))
+				};
+				let draw_dot = |canvas: &mut Canvas2D, x: f32, y: f32, r: f32, col: Color| {
+					canvas.draw(RectShape::new(Rect::new(x - r, y - r, r * 2.0, r * 2.0), col).radius(r));
+				};
+
+				for &(pos, style) in &frame.car_positions {
+					let (x, y) = map_pt(pos);
+					let col = match style {
+						CarStyle::PoliceSuv => Color::new(0.35, 0.65, 1.0, 1.0),
+						CarStyle::GoldMuscle => Color::new(0.96, 0.78, 0.25, 1.0),
+						CarStyle::SportsCoupe => Color::new(0.86, 0.43, 0.43, 1.0),
+					};
+					draw_dot(canvas, x, y, 2.5, col);
+				}
+				for &ep in &frame.enemies {
+					let (x, y) = map_pt(ep);
+					draw_dot(canvas, x, y, 2.5, Color::new(1.0, 0.24, 0.25, 1.0));
+				}
+				let (px, py) = map_pt(frame.patron_pos);
+				draw_dot(canvas, px, py, 3.5, Color::new(0.43, 0.92, 1.0, 1.0));
+				if let Some(wp) = frame.waypoint {
+					let (wx, wy) = map_pt(wp);
+					draw_dot(canvas, wx, wy, 4.5, Color::new(1.0, 0.86, 0.22, 1.0));
+				}
+				let (cx, cy) = map_pt(frame.focus_pos);
+				draw_dot(canvas, cx, cy, 3.5, Color::new(0.39, 0.98, 0.57, 1.0));
+			}
 		}
 	}
 

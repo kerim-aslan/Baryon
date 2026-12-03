@@ -18,13 +18,14 @@ use nimbus::core::{Application, MethodTable, ObjectID, UiTree, WidgetRegistry, W
 use nimbus::math::Color;
 use nimbus::theme::{ElevationTokens, Monet, RadiusTokens, StrokeTokens, Theme};
 use nimbus::ui::{Button, MultiProgressBar, ProgressSegment, Text, Toast};
-use renderer::{GameRenderFrame, ReadyFramebuffer, RenderSignal, SoftFramebuffer, spawn_render_thread};
+use observer::mochi_engine::MochiRenderEvent;
+use renderer::{GameRenderFrame, RenderSignal, spawn_render_thread};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, TryLockError, mpsc};
 use tracks::TrackKind;
-use viewport::{DriveViewportShared, DriveViewportWidget, GpuViewportTexture};
+use viewport::{DriveViewportShared, DriveViewportWidget};
 
 #[derive(Clone, Copy)]
 struct HudNodes {
@@ -195,8 +196,7 @@ fn main() {
 	let latest_frame = Arc::new(Mutex::new(initial_frame));
 	let sim_gen = Arc::new(AtomicU64::new(0));
 	let render_signal = Arc::new(RenderSignal::new());
-	let ready_fb = Arc::new(Mutex::new(ReadyFramebuffer::new(960, 600)));
-	let ready_fb_gen = Arc::new(AtomicU64::new(0));
+	let (mochi_tx, mochi_rx) = mpsc::channel::<MochiRenderEvent>();
 	let viewport_shared = Arc::new(Mutex::new(DriveViewportShared::default()));
 
 	let monet = Monet::from_system().unwrap_or_else(|| {
@@ -223,7 +223,9 @@ fn main() {
 	let wake_ui: Arc<dyn Fn() + Send + Sync> = {
 		let tq = tasks.clone();
 		Arc::new(move || {
-			tq.push_tree(|_| {});
+			tq.push_tree(|tree| {
+				tree.needs_redraw = true;
+			});
 		})
 	};
 
@@ -280,8 +282,7 @@ fn main() {
 		Arc::clone(&render_signal),
 		Arc::clone(&latest_frame),
 		Arc::clone(&viewport_shared),
-		Arc::clone(&ready_fb),
-		Arc::clone(&ready_fb_gen),
+		mochi_tx,
 		wake_ui,
 	);
 
@@ -427,11 +428,9 @@ fn main() {
 	nodes_cell.set(nodes);
 	focus_viewport(main_window.tree_mut(), nodes.viewport);
 
-	let mut staging_fb = SoftFramebuffer::new(960, 600);
-	let mut last_uploaded_fb_gen = 0_u64;
 	let mut last_ui_sim_gen = 0_u64;
 
-	app.set_on_pre_render(move |device, _cmd_manager, window| {
+	app.set_on_pre_render(move |device, cmd_manager, window| {
 		while let Ok(notice) = ui_rx.try_recv() {
 			match notice {
 				GameNotice::Toast { title, message, kind } => {
@@ -468,29 +467,34 @@ fn main() {
 			}
 		}
 
-		let cur_fb_gen = ready_fb_gen.load(Ordering::Acquire);
-		if cur_fb_gen != last_uploaded_fb_gen {
-			match ready_fb.try_lock() {
-				Ok(mut ready) => {
-					std::mem::swap(&mut staging_fb, &mut ready.fb);
-					last_uploaded_fb_gen = ready.generation;
-					drop(ready);
-
-					if let Some(vp_id) = nodes.viewport
-						&& let Some(vp) = window.tree_mut().get_widget_mut::<DriveViewportWidget>(vp_id)
-					{
-						let tex = vp.gpu_tex.get_or_insert_with(|| {
-							GpuViewportTexture::new(device, staging_fb.width, staging_fb.height)
-						});
-						tex.ensure_size(device, staging_fb.width, staging_fb.height);
-						tex.upload(&staging_fb.pixels);
-						vp.texture_id = Some(tex.texture_id);
-					}
+		let mut latest_export = None;
+		while let Ok(ev) = mochi_rx.try_recv() {
+			match ev {
+				MochiRenderEvent::ExportedTarget {
+					handle,
+					allocation_size,
+					width,
+					height,
+				} => {
+					latest_export = Some((handle, allocation_size, width, height));
 				}
-				Err(TryLockError::WouldBlock) => {
-					window.tree.needs_redraw = true;
+			}
+		}
+		if let Some((handle, allocation_size, width, height)) = latest_export
+			&& let Some(vp_id) = nodes.viewport
+			&& let Some(vp) = window.tree_mut().get_widget_mut::<DriveViewportWidget>(vp_id)
+		{
+			match vp
+				.mochi_tex
+				.import_target(device, cmd_manager, handle, allocation_size, width, height)
+			{
+				Ok(tex_id) => {
+					vp.texture_id = Some(tex_id);
+					window.tree_mut().needs_redraw = true;
 				}
-				Err(TryLockError::Poisoned(_)) => {}
+				Err(err) => {
+					eprintln!("Failed to import Mochi Drive texture: {err}");
+				}
 			}
 		}
 
@@ -502,6 +506,11 @@ fn main() {
 					drop(guard);
 					last_ui_sim_gen = cur_sim_gen;
 					update_hud(window.tree_mut(), &nodes, &frame.hud);
+					if let Some(vp_id) = nodes.viewport
+						&& let Some(vp) = window.tree_mut().get_widget_mut::<DriveViewportWidget>(vp_id)
+					{
+						vp.hud_frame = Some(frame);
+					}
 				}
 				Err(TryLockError::WouldBlock) => {
 					window.tree.needs_redraw = true;

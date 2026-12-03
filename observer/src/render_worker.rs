@@ -1,11 +1,13 @@
 // Copyright (C) 2025-2026 Kerim Aslan
 // SPDX-License-Identifier: GPL-3.0-only
 
-use crate::renderer::{RenderFrameData, SoftFramebuffer, render_frame_to_fb};
+use crate::mochi_bridge::{MochiGpuContext, MochiRenderEvent};
+use crate::renderer::RenderFrameData;
 use crate::viewport::ViewportShared;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::Instant;
 
 struct SignalState {
 	generation: u64,
@@ -61,44 +63,33 @@ impl Default for RenderSignal {
 	}
 }
 
-/// Double-buffered pixel exchange slot between the 3D render worker and the Nimbus UI thread.
+/// Spawns the dedicated Mochi Vulkan 3D render thread (`baryon-observer-mochi`).
 ///
-/// The mutex is only ever held for an O(1) `std::mem::swap` of `SoftFramebuffer`, so neither
-/// thread blocks the other during rasterization or GPU upload.
-pub struct ReadyFramebuffer {
-	pub fb: SoftFramebuffer,
-	pub generation: u64,
-}
-
-impl ReadyFramebuffer {
-	#[must_use]
-	pub fn new(width: u32, height: u32) -> Self {
-		Self {
-			fb: SoftFramebuffer::new(width, height),
-			generation: 0,
-		}
-	}
-}
-
-/// Spawns the dedicated 3D software rasterization thread (`baryon-observer-render`).
-///
-/// Keeps CPU 3D rendering completely off the Nimbus UI thread and off the Baryon physics thread.
+/// Keeps Mochi 3D rendering completely off the Nimbus UI thread and off the Baryon physics thread.
 /// Automatically coalesces intermediate physics/camera updates so the worker always renders the
 /// latest state without falling behind in a queue.
 pub fn spawn_render_thread(
 	signal: Arc<RenderSignal>,
 	latest_frame: Arc<Mutex<Arc<RenderFrameData>>>,
 	viewport_shared: Arc<Mutex<ViewportShared>>,
-	ready_fb: Arc<Mutex<ReadyFramebuffer>>,
-	ready_fb_gen: Arc<AtomicU64>,
+	event_tx: Sender<MochiRenderEvent>,
 	wake_ui: Arc<dyn Fn() + Send + Sync>,
 ) -> thread::JoinHandle<()> {
 	thread::Builder::new()
-		.name("baryon-observer-render".to_owned())
+		.name("baryon-observer-mochi".to_owned())
 		.spawn(move || {
-			let mut back_fb = SoftFramebuffer::new(840, 640);
+			let mut mochi = match MochiGpuContext::new() {
+				Ok(ctx) => ctx,
+				Err(err) => {
+					eprintln!("Failed to initialize Mochi graphics engine: {err}");
+					return;
+				}
+			};
+
+			let mut current_size: (u32, u32) = (0, 0);
 			let mut last_seen_gen = 0_u64;
-			let mut produced_gen = 0_u64;
+			let start_time = Instant::now();
+			let mut last_frame_time = start_time;
 
 			while let Some(next_gen) = signal.wait_for_change(last_seen_gen) {
 				last_seen_gen = next_gen;
@@ -115,13 +106,24 @@ pub fn spawn_render_thread(
 
 				let vw = vp.width.max(160);
 				let vh = vp.height.max(120);
-				back_fb.resize(vw, vh);
 
-				let (bg_top, bg_bottom) = if vp.is_dark {
-					([17, 21, 30], [26, 31, 43])
-				} else {
-					([225, 232, 242], [206, 216, 230])
-				};
+				if (vw, vh) != current_size {
+					match mochi.recreate_export_target(vw, vh) {
+						Ok((handle, allocation_size)) => {
+							current_size = (vw, vh);
+							let _ = event_tx.send(MochiRenderEvent::ExportedTarget {
+								handle,
+								allocation_size,
+								width: vw,
+								height: vh,
+							});
+						}
+						Err(err) => {
+							eprintln!("Mochi failed to recreate exportable target ({vw}x{vh}): {err}");
+							continue;
+						}
+					}
+				}
 
 				let mut cam = vp.camera;
 				if vp.follow_vehicle
@@ -129,80 +131,36 @@ pub fn spawn_render_thread(
 				{
 					cam.target = target;
 				}
-				render_frame_to_fb(&mut back_fb, &cam, &frame, vp.opts, bg_top, bg_bottom);
 
-				produced_gen = produced_gen.wrapping_add(1);
-				if let Ok(mut ready) = ready_fb.lock() {
-					std::mem::swap(&mut ready.fb, &mut back_fb);
-					ready.generation = produced_gen;
-					ready_fb_gen.store(produced_gen, Ordering::Release);
+				let now = Instant::now();
+				let time = (now - start_time).as_secs_f32();
+				let dt = (now - last_frame_time).as_secs_f32().clamp(0.001, 0.1);
+				last_frame_time = now;
+
+				if let Err(err) = mochi.render_frame(&cam, &frame, vp.opts, vp.is_dark, vw, vh, time, dt) {
+					eprintln!("Mochi render_frame error: {err}");
+					continue;
 				}
 
 				wake_ui();
 			}
+
+			drop(mochi);
 		})
-		.expect("Failed to spawn baryon-observer-render thread")
+		.expect("Failed to spawn baryon-observer-mochi thread")
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use std::sync::atomic::AtomicUsize;
-	use std::time::{Duration, Instant};
 
 	#[test]
-	fn render_worker_produces_frame_and_shuts_down() {
-		let signal = Arc::new(RenderSignal::new());
-		let latest_frame = Arc::new(Mutex::new(Arc::new(RenderFrameData {
-			bodies: Vec::new(),
-			joints: Vec::new(),
-			contacts: Vec::new(),
-			vehicle_wheels: Vec::new(),
-			vehicle_telemetry: None,
-			follow_target: None,
-			profile: Default::default(),
-			body_count: 0,
-			joint_count: 0,
-			step_counter: 1,
-			paused: false,
-			event_lines: Vec::new(),
-		})));
-		let viewport_shared = Arc::new(Mutex::new(ViewportShared {
-			width: 320,
-			height: 240,
-			..ViewportShared::default()
-		}));
-		let ready_fb = Arc::new(Mutex::new(ReadyFramebuffer::new(320, 240)));
-		let ready_fb_gen = Arc::new(AtomicU64::new(0));
-		let wake_count = Arc::new(AtomicUsize::new(0));
-		let wake_count_cb = Arc::clone(&wake_count);
-
-		let handle = spawn_render_thread(
-			Arc::clone(&signal),
-			latest_frame,
-			viewport_shared,
-			Arc::clone(&ready_fb),
-			Arc::clone(&ready_fb_gen),
-			Arc::new(move || {
-				wake_count_cb.fetch_add(1, Ordering::Relaxed);
-			}),
-		);
-
-		let deadline = Instant::now() + Duration::from_secs(3);
-		while ready_fb_gen.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
-			thread::sleep(Duration::from_millis(5));
-		}
-
-		assert!(ready_fb_gen.load(Ordering::Acquire) >= 1);
-		assert!(wake_count.load(Ordering::Relaxed) >= 1);
-		{
-			let ready = ready_fb.lock().unwrap();
-			assert_eq!(ready.fb.width, 320);
-			assert_eq!(ready.fb.height, 240);
-			assert_eq!(ready.fb.pixels.len(), 320 * 240 * 4);
-		}
-
+	fn render_signal_notifies_and_shuts_down() {
+		let signal = RenderSignal::new();
+		assert_eq!(signal.wait_for_change(0), Some(1));
+		signal.notify();
+		assert_eq!(signal.wait_for_change(1), Some(2));
 		signal.shutdown();
-		handle.join().expect("render worker thread should exit cleanly");
+		assert_eq!(signal.wait_for_change(2), None);
 	}
 }
