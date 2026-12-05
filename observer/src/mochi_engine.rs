@@ -145,6 +145,7 @@ enum CachedMeshKey {
 pub struct MochiGpuContext {
 	mesh_cache: HashMap<CachedMeshKey, Arc<Mesh>>,
 	material_cache: HashMap<([u8; 4], bool), Arc<MaterialInstance>>,
+	pbr_material_cache: HashMap<(u64, bool), Arc<MaterialInstance>>,
 	depth_view: Option<Box<dyn mochi_rhi::View2>>,
 	depth_image: Option<Box<dyn mochi_rhi::Image2>>,
 	export_image: Option<Box<dyn ExportableTarget>>,
@@ -192,6 +193,7 @@ impl MochiGpuContext {
 		Ok(Self {
 			mesh_cache: HashMap::new(),
 			material_cache: HashMap::new(),
+			pbr_material_cache: HashMap::new(),
 			depth_view: None,
 			depth_image: None,
 			export_image: None,
@@ -301,6 +303,39 @@ impl MochiGpuContext {
 		};
 		let mat = MaterialInstance::new(template, props);
 		self.material_cache.insert(key, Arc::clone(&mat));
+		Some(mat)
+	}
+
+	pub fn load_raw_rgba8_texture(&mut self, width: u32, height: u32, data: &[u8]) -> Option<u32> {
+		let tm = self.rendering.texture_manager_mut()?;
+		Some(tm.load_raw_rgba8(
+			self.device.as_ref(),
+			self.alloc.as_ref(),
+			self.uploader.as_ref(),
+			width,
+			height,
+			MochiFormat::V4Norm8U,
+			data,
+		))
+	}
+
+	pub fn get_or_create_pbr_material(
+		&mut self,
+		key: u64,
+		props: PbrProperties,
+		is_translucent: bool,
+	) -> Option<Arc<MaterialInstance>> {
+		let cache_key = (key, is_translucent);
+		if let Some(mat) = self.pbr_material_cache.get(&cache_key) {
+			return Some(Arc::clone(mat));
+		}
+		let template = if is_translucent {
+			self.rendering.transparent_template()?
+		} else {
+			self.rendering.default_template()?
+		};
+		let mat = MaterialInstance::new(template, props);
+		self.pbr_material_cache.insert(cache_key, Arc::clone(&mat));
 		Some(mat)
 	}
 
@@ -416,6 +451,17 @@ impl MochiGpuContext {
 		let Some(material) = self.get_or_create_material(rgba, is_translucent) else {
 			return;
 		};
+		self.spawn_baryon_shape_with_mat(shape, pose, material, rgba, cast_shadows);
+	}
+
+	pub fn spawn_baryon_shape_with_material(
+		&mut self,
+		shape: &Shape,
+		pose: &Pose,
+		material: Arc<MaterialInstance>,
+		rgba: [u8; 4],
+		cast_shadows: bool,
+	) {
 		self.spawn_baryon_shape_with_mat(shape, pose, material, rgba, cast_shadows);
 	}
 

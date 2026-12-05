@@ -149,6 +149,60 @@ pub(super) fn warm_start_linear(
 				-r_a.cross(imp),
 			);
 		}
+		JointKind::Rope {
+			max_length,
+			stiffness,
+			damping,
+			gamma,
+			bias_factor,
+			accumulated_impulse,
+		} => {
+			if dt > 0.0 && *stiffness > 0.0 {
+				let k = stiffness.max(0.0);
+				let c = damping.max(0.0);
+				let denom = dt * fma(dt, k, c);
+				if denom > 1e-12 {
+					*gamma = denom.recip();
+					*bias_factor = (dt * k) / fma(dt, k, c);
+				} else {
+					*gamma = 0.0;
+					*bias_factor = 0.0;
+				}
+			} else {
+				*gamma = 0.0;
+				*bias_factor = 0.0;
+			}
+			let delta = (ctx.pose_b.position + r_b) - (ctx.pose_a.position + r_a);
+			let dist = delta.length();
+			if dist < *max_length || dist < 1e-6 {
+				*accumulated_impulse = 0.0;
+				return;
+			}
+			*accumulated_impulse = (*accumulated_impulse * WARM_START_JOINT_FACTOR).min(0.0);
+			if accumulated_impulse.abs() < 1e-6 {
+				return;
+			}
+			let u = delta / dist;
+			let imp = u * *accumulated_impulse;
+			apply_vel_raw(
+				ctx.vb,
+				ctx.wb,
+				ctx.inv_mass_b,
+				ctx.inv_i_b,
+				ctx.dyn_b,
+				imp,
+				r_b.cross(imp),
+			);
+			apply_vel_raw(
+				ctx.va,
+				ctx.wa,
+				ctx.inv_mass_a,
+				ctx.inv_i_a,
+				ctx.dyn_a,
+				-imp,
+				-r_a.cross(imp),
+			);
+		}
 		_ => {}
 	}
 }
@@ -348,6 +402,71 @@ pub(super) fn solve_velocity_linear(
 				-r_a.cross(imp),
 			);
 		}
+		JointKind::Rope {
+			max_length,
+			stiffness,
+			gamma,
+			bias_factor,
+			accumulated_impulse,
+			..
+		} => {
+			let delta = (ctx.pose_b.position + r_b) - (ctx.pose_a.position + r_a);
+			let dist = delta.length();
+			if dist < *max_length || dist < 1e-6 {
+				return;
+			}
+			let u = delta / dist;
+			let va_p = *ctx.va + ctx.wa.cross(r_a);
+			let vb_p = *ctx.vb + ctx.wb.cross(r_b);
+			let rel_speed = (vb_p - va_p).dot(u);
+			let pos_err = dist - *max_length;
+			let r_a_u = r_a.cross(u);
+			let r_b_u = r_b.cross(u);
+			let inv_sum = dir_inv_mass(ctx.inv_mass_a, u)
+				+ dir_inv_mass(ctx.inv_mass_b, u)
+				+ (ctx.inv_i_a * r_a_u).dot(r_a_u)
+				+ (ctx.inv_i_b * r_b_u).dot(r_b_u);
+			let raw_d_lam = if *stiffness > 0.0 {
+				let eff_mass = inv_sum + *gamma;
+				if eff_mass < 1e-12 {
+					return;
+				}
+				let bias = (*bias_factor / dt) * pos_err;
+				-fma(*gamma, *accumulated_impulse, rel_speed + bias) / eff_mass
+			} else {
+				if inv_sum < 1e-12 {
+					return;
+				}
+				let bias = (0.2 / dt) * pos_err;
+				-(rel_speed + bias) / inv_sum
+			};
+			let old = *accumulated_impulse;
+			let new = (old + raw_d_lam).min(0.0);
+			let d_lam = new - old;
+			*accumulated_impulse = new;
+			if d_lam.abs() < 1e-9 {
+				return;
+			}
+			let imp = u * d_lam;
+			apply_vel_raw(
+				ctx.vb,
+				ctx.wb,
+				ctx.inv_mass_b,
+				ctx.inv_i_b,
+				ctx.dyn_b,
+				imp,
+				r_b.cross(imp),
+			);
+			apply_vel_raw(
+				ctx.va,
+				ctx.wa,
+				ctx.inv_mass_a,
+				ctx.inv_i_a,
+				ctx.dyn_a,
+				-imp,
+				-r_a.cross(imp),
+			);
+		}
 		_ => {}
 	}
 }
@@ -486,6 +605,50 @@ pub(super) fn solve_position_ngs_linear(kind: &JointKind, anchor_a: Vec3, anchor
 				ctx.dyn_b,
 				Vec3::ZERO,
 				imp_ang,
+			);
+		}
+		JointKind::Rope {
+			max_length, stiffness, ..
+		} => {
+			if *stiffness > 0.0 {
+				return;
+			}
+			let delta = (ctx.pose_b.position + r_b) - (ctx.pose_a.position + r_a);
+			let dist = delta.length();
+			if dist <= *max_length + 1e-5 || dist < 1e-6 {
+				return;
+			}
+			let pos_err = dist - *max_length;
+			let u = delta / dist;
+			let r_a_u = r_a.cross(u);
+			let r_b_u = r_b.cross(u);
+			let inv_sum = dir_inv_mass(ctx.inv_mass_a, u)
+				+ dir_inv_mass(ctx.inv_mass_b, u)
+				+ (*ctx.inv_i_a * r_a_u).dot(r_a_u)
+				+ (*ctx.inv_i_b * r_b_u).dot(r_b_u);
+			if inv_sum < 1e-12 {
+				return;
+			}
+			let imp = u * ((-pos_err * 0.85) / inv_sum);
+			apply_ngs_raw(
+				ctx.pose_b,
+				ctx.inv_i_b,
+				ctx.inv_mass_b,
+				ctx.mp_b,
+				ctx.locked_b,
+				ctx.dyn_b,
+				imp,
+				r_b.cross(imp),
+			);
+			apply_ngs_raw(
+				ctx.pose_a,
+				ctx.inv_i_a,
+				ctx.inv_mass_a,
+				ctx.mp_a,
+				ctx.locked_a,
+				ctx.dyn_a,
+				-imp,
+				-r_a.cross(imp),
 			);
 		}
 		_ => {}

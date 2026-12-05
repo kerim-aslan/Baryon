@@ -5,7 +5,7 @@
 
 use baryon_collision::Shape;
 use baryon_core::BodyType;
-use baryon_dynamics::{BodyDesc, JointDesc, PhysicsWorld};
+use baryon_dynamics::{BodyDesc, JointDesc, JointKind, PhysicsWorld};
 use baryon_math::{Pose, Quat, Vec3};
 use core::f32::consts::PI;
 
@@ -421,4 +421,335 @@ fn spring_equilibrium_and_conetwist_limits_and_cleanup() {
 	world.destroy_body(bob).unwrap();
 	assert_eq!(world.joint_count(), 1);
 	assert!(world.joint(j_sp).is_err());
+}
+
+#[test]
+fn rope_slack_applies_zero_force_and_preserves_free_fall() {
+	let mut world = PhysicsWorld::new();
+	world.set_acceleration_field(Vec3::new(0.0, -9.81, 0.0));
+	let mut s = *world.settings();
+	s.set_sleeping(false);
+	world.set_settings(s);
+
+	let anchor = world
+		.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(0.0, 10.0, 0.0)),
+			shape: Shape::Sphere { radius: 0.1 },
+			body_type: BodyType::Static,
+			..Default::default()
+		})
+		.unwrap();
+	let bob = world
+		.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(0.0, 8.0, 0.0)),
+			shape: Shape::Sphere { radius: 0.2 },
+			mass: 2.0,
+			linear_damping: 0.0,
+			..Default::default()
+		})
+		.unwrap();
+	let free_twin = world
+		.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(5.0, 8.0, 0.0)),
+			shape: Shape::Sphere { radius: 0.2 },
+			mass: 2.0,
+			linear_damping: 0.0,
+			..Default::default()
+		})
+		.unwrap();
+
+	let jh = world
+		.create_joint(JointDesc::rope(anchor, bob, 5.0).with_collide_connected(false))
+		.unwrap();
+
+	for _ in 0..30 {
+		world.step(1.0 / 60.0);
+		assert_eq!(
+			world.joint(jh).unwrap().common.applied_impulse_linear,
+			0.0,
+			"slack rope must apply zero impulse"
+		);
+	}
+
+	let bob_y = world.body(bob).unwrap().pose.position.y;
+	let twin_y = world.body(free_twin).unwrap().pose.position.y;
+	assert!(
+		(bob_y - twin_y).abs() < 1e-5,
+		"slack rope disturbed free fall: bob_y={bob_y}, twin_y={twin_y}"
+	);
+}
+
+#[test]
+fn rope_rigid_pendulum_enforces_max_length_unilaterally() {
+	let mut world = PhysicsWorld::new();
+	world.set_acceleration_field(Vec3::new(0.0, -9.81, 0.0));
+	let mut s = *world.settings();
+	s.set_sleeping(false);
+	world.set_settings(s);
+
+	let l = 3.0_f32;
+	let anchor = world
+		.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(0.0, 10.0, 0.0)),
+			shape: Shape::Sphere { radius: 0.1 },
+			body_type: BodyType::Static,
+			..Default::default()
+		})
+		.unwrap();
+	let bob = world
+		.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(l, 10.0, 0.0)),
+			shape: Shape::Sphere { radius: 0.2 },
+			mass: 2.0,
+			linear_damping: 0.0,
+			angular_damping: 0.0,
+			..Default::default()
+		})
+		.unwrap();
+
+	let jh = world
+		.create_joint(JointDesc::rope(anchor, bob, l).with_collide_connected(false))
+		.unwrap();
+
+	let mut max_dist = 0.0_f32;
+	let mut min_x = l;
+	for _ in 0..360 {
+		world.step(1.0 / 120.0);
+		let p = world.body(bob).unwrap().pose.position;
+		let dist = (p - Vec3::new(0.0, 10.0, 0.0)).length();
+		max_dist = max_dist.max(dist);
+		min_x = min_x.min(p.x);
+		if let JointKind::Rope {
+			accumulated_impulse, ..
+		} = world.joint(jh).unwrap().kind
+		{
+			assert!(
+				accumulated_impulse <= 1e-6,
+				"rope produced positive (pushing) impulse: {accumulated_impulse}"
+			);
+		}
+	}
+
+	assert!(
+		max_dist <= l + 1e-3,
+		"rigid rope stretched beyond max_length: max_dist={max_dist} > {l}"
+	);
+	assert!(min_x < -1.0, "pendulum did not swing across vertical: min_x={min_x}");
+}
+
+#[test]
+fn rope_elastic_mode_damps_drop_without_instability() {
+	let mut world = PhysicsWorld::new();
+	let g = 9.81_f32;
+	world.set_acceleration_field(Vec3::new(0.0, -g, 0.0));
+	let mut s = *world.settings();
+	s.set_sleeping(false);
+	world.set_settings(s);
+
+	let anchor = world
+		.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(0.0, 10.0, 0.0)),
+			shape: Shape::Sphere { radius: 0.1 },
+			body_type: BodyType::Static,
+			..Default::default()
+		})
+		.unwrap();
+	let bob = world
+		.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(0.0, 8.5, 0.0)),
+			shape: Shape::Sphere { radius: 0.25 },
+			mass: 2.0,
+			linear_damping: 0.0,
+			..Default::default()
+		})
+		.unwrap();
+
+	let max_len = 3.0_f32;
+	let stiffness = 400.0_f32;
+	let damping = 40.0_f32;
+	let _jh = world
+		.create_joint(
+			JointDesc::rope(anchor, bob, max_len)
+				.with_stiffness_damping(stiffness, damping)
+				.with_collide_connected(false),
+		)
+		.unwrap();
+
+	for _ in 0..360 {
+		world.step(1.0 / 60.0);
+		let b = world.body(bob).unwrap();
+		assert!(b.pose.position.is_finite(), "elastic rope produced non-finite position");
+		assert!(
+			b.motion.linear_velocity.is_finite(),
+			"elastic rope produced non-finite velocity"
+		);
+	}
+
+	let dist = 10.0 - world.body(bob).unwrap().pose.position.y;
+	let expected_eq = max_len + (2.0 * g) / stiffness;
+	assert!(
+		(dist - expected_eq).abs() < 0.05,
+		"elastic rope did not settle near equilibrium {expected_eq:.4}: got {dist:.4}"
+	);
+}
+
+#[test]
+fn rope_set_max_length_wakes_sleeping_body_and_reels_in() {
+	let mut world = PhysicsWorld::new();
+	world.set_acceleration_field(Vec3::new(0.0, -9.81, 0.0));
+
+	let anchor = world
+		.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(0.0, 10.0, 0.0)),
+			shape: Shape::Sphere { radius: 0.1 },
+			body_type: BodyType::Static,
+			..Default::default()
+		})
+		.unwrap();
+	let bob = world
+		.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(0.0, 5.0, 0.0)),
+			shape: Shape::Sphere { radius: 0.2 },
+			mass: 1.5,
+			..Default::default()
+		})
+		.unwrap();
+
+	let jh = world
+		.create_joint(JointDesc::rope(anchor, bob, 5.0).with_collide_connected(false))
+		.unwrap();
+
+	for _ in 0..300 {
+		world.step(1.0 / 60.0);
+		if world.body(bob).unwrap().is_sleeping() {
+			break;
+		}
+	}
+	assert!(
+		world.body(bob).unwrap().is_sleeping(),
+		"hanging rope bob should fall asleep before reel-in"
+	);
+
+	world.joint_mut(jh).unwrap().set_rope_max_length(3.0).unwrap();
+	assert!(
+		!world.body(bob).unwrap().is_sleeping(),
+		"set_rope_max_length must wake sleeping endpoint"
+	);
+
+	for _ in 0..120 {
+		world.step(1.0 / 60.0);
+	}
+	let dist = (Vec3::new(0.0, 10.0, 0.0) - world.body(bob).unwrap().pose.position).length();
+	assert!(dist <= 3.05, "bob was not reeled in to new max_length 3.0: dist={dist}");
+}
+
+#[test]
+fn rope_breakage_emits_event_and_releases_body() {
+	let mut world = PhysicsWorld::new();
+	world.set_acceleration_field(Vec3::new(0.0, -9.81, 0.0));
+	let mut s = *world.settings();
+	s.set_sleeping(false);
+	world.set_settings(s);
+
+	let anchor = world
+		.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(0.0, 10.0, 0.0)),
+			shape: Shape::Sphere { radius: 0.1 },
+			body_type: BodyType::Static,
+			..Default::default()
+		})
+		.unwrap();
+	let heavy_bob = world
+		.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(0.0, 7.0, 0.0)),
+			shape: Shape::Sphere { radius: 0.3 },
+			mass: 20.0,
+			..Default::default()
+		})
+		.unwrap();
+
+	let jh = world
+		.create_joint(
+			JointDesc::rope(anchor, heavy_bob, 3.0)
+				.with_break_force(50.0, 1.0e6)
+				.with_collide_connected(false),
+		)
+		.unwrap();
+
+	let mut broke = false;
+	for _ in 0..60 {
+		world.step(1.0 / 60.0);
+		let events = world.last_joint_break_events();
+		if events.iter().any(|ev| ev.joint == jh) {
+			broke = true;
+			break;
+		}
+	}
+	assert!(broke, "expected JointBreakEvent for overloaded rope");
+	assert!(world.joint(jh).unwrap().common.is_broken);
+
+	let y_at_break = world.body(heavy_bob).unwrap().pose.position.y;
+	for _ in 0..30 {
+		world.step(1.0 / 60.0);
+	}
+	let y_after = world.body(heavy_bob).unwrap().pose.position.y;
+	assert!(
+		y_after < y_at_break - 1.0,
+		"body did not fall freely after rope broke: y_at_break={y_at_break}, y_after={y_after}"
+	);
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn rope_snapshot_roundtrip_preserves_determinism() {
+	use baryon_dynamics::WorldSnapshot;
+
+	let mut world = PhysicsWorld::new();
+	world.set_acceleration_field(Vec3::new(0.0, -9.81, 0.0));
+	let anchor = world
+		.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(0.0, 10.0, 0.0)),
+			shape: Shape::Sphere { radius: 0.1 },
+			body_type: BodyType::Static,
+			..Default::default()
+		})
+		.unwrap();
+	let bob = world
+		.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(2.5, 9.0, 0.0)),
+			shape: Shape::Sphere { radius: 0.25 },
+			mass: 2.0,
+			..Default::default()
+		})
+		.unwrap();
+	let _jh = world
+		.create_joint(
+			JointDesc::rope(anchor, bob, 3.0)
+				.with_stiffness_damping(500.0, 25.0)
+				.with_collide_connected(false),
+		)
+		.unwrap();
+
+	for _ in 0..45 {
+		world.step(1.0 / 60.0);
+	}
+
+	let snap = world.save_snapshot();
+	let json = serde_json::to_string(&snap).unwrap();
+	let decoded: WorldSnapshot = serde_json::from_str(&json).unwrap();
+	let mut restored = PhysicsWorld::new();
+	restored.load_snapshot(&decoded);
+
+	for _ in 0..60 {
+		world.step(1.0 / 60.0);
+		restored.step(1.0 / 60.0);
+	}
+
+	let b_orig = world.body(bob).unwrap();
+	let b_rest = restored.body(bob).unwrap();
+	assert_eq!(b_orig.pose.position.to_array(), b_rest.pose.position.to_array());
+	assert_eq!(
+		b_orig.motion.linear_velocity.to_array(),
+		b_rest.motion.linear_velocity.to_array()
+	);
 }

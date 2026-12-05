@@ -68,6 +68,28 @@ impl<'a> JointMut<'a> {
 		}
 	}
 
+	/// Updates the maximum allowed length (m) on a [`JointKind::Rope`] joint.
+	///
+	/// # Errors
+	///
+	/// Returns [`PhysicsError::InvalidValue`] if the joint is not a rope or `max_length` is non-finite.
+	pub fn set_rope_max_length(&mut self, max_length: f32) -> Result<(), PhysicsError> {
+		if !max_length.is_finite() {
+			return Err(PhysicsError::InvalidValue("non-finite rope max_length"));
+		}
+		let (body_a, body_b) = if let JointKind::Rope {
+			max_length: cur_len, ..
+		} = &mut self.joint.kind
+		{
+			*cur_len = max_length.max(0.0);
+			(self.joint.common.body_a, self.joint.common.body_b)
+		} else {
+			return Err(PhysicsError::InvalidValue("joint is not a rope"));
+		};
+		self.wake_endpoints(body_a, body_b);
+		Ok(())
+	}
+
 	/// Configures stiffness and damping on a spring joint using harmonic frequency and damping ratio.
 	///
 	/// # Errors

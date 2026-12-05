@@ -1,0 +1,123 @@
+styles {
+  hud_big {
+    font_size: 17
+  }
+  hud_med {
+    font_size: 14
+  }
+  hud_small {
+    font_size: 12
+  }
+}
+
+root qstd::vbox {
+  spacing: 8
+  paddings: 10
+  color: "monet(SurfaceContainerLowest)"
+
+  node qstd::hbox {
+    anchor: "top-fill"
+    spacing: 12
+    paddings: 10
+    color: "monet(SurfaceContainer)"
+    corner_radius: 14
+    scrollable: true
+
+    node qstd::text {
+      text: "BARYON SWING"
+      color: "monet(Primary)"
+      font_size: 19
+    }
+
+    node qstd::text "hud_speed" {
+      style: "hud_big"
+      text: "0 km/h"
+      color: "monet(Primary)"
+    }
+
+    node qstd::text "hud_alt" {
+      style: "hud_med"
+      text: "ALT: 0 m"
+      color: "monet(OnSurface)"
+    }
+
+    node qstd::text "hud_rings" {
+      style: "hud_med"
+      text: "HALKA: 0/12"
+      color: "monet(Secondary)"
+    }
+
+    node qstd::text "hud_score" {
+      style: "hud_med"
+      text: "SKOR: 0"
+      color: "monet(OnSurface)"
+    }
+
+    node qstd::button "btn_slowmo" {
+      text: "Slow-Mo (T)"
+      variant: "outlined"
+      on_click: "ToggleSlowMo"
+    }
+
+    node qstd::button "btn_camera" {
+      text: "Cam: Chase"
+      variant: "outlined"
+      on_click: "CycleCamera"
+    }
+
+    node qstd::button {
+      text: "Respawn (R)"
+      variant: "tonal"
+      on_click: "Respawn"
+    }
+
+    node qstd::button {
+      text: "Reset Course"
+      variant: "outlined"
+      on_click: "ResetCourse"
+    }
+
+    node qstd::button "btn_pause" {
+      text: "Pause"
+      variant: "filled"
+      on_click: "TogglePause"
+    }
+  }
+
+  node baryon_swing::viewport "swing_viewport" {
+    anchor: "fill"
+    corner_radius: 14
+    border_width: 1.5
+  }
+
+  node qstd::hbox {
+    anchor: "bottom-fill"
+    spacing: 16
+    paddings: 10
+    color: "monet(SurfaceContainer)"
+    corner_radius: 14
+    scrollable: true
+
+    node qstd::vbox {
+      spacing: 4
+
+      node qstd::text "hud_state" {
+        style: "hud_big"
+        text: "AIR | AG HAZIR"
+        color: "monet(Primary)"
+      }
+
+      node qstd::text {
+        style: "hud_small"
+        text: "[Sol Tik] Agi Cek / Kutuyu Cek & Birakinca Firlat | [Sag Tik] Mentese Salinim (Rope Joint) | [E] Web-Zip | [Space] Takla & Firla"
+        color: "monet(OnSurfaceVariant)"
+      }
+    }
+
+    node qstd::text {
+      style: "hud_small"
+      text: "[WASD] Yon | [Q] Shockwave & Cam Kir | [X] Web-Blade Kes | [G] Web-Vortex | [Z] Tether/Sapan | [C] Dalis | [T] Slow-Mo | [V] Kamera"
+      color: "monet(OnSurfaceVariant)"
+    }
+  }
+}

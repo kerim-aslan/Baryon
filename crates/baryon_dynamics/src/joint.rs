@@ -177,6 +177,21 @@ pub enum JointKind {
 		/// Accumulated scalar axial impulse.
 		accumulated_impulse: f32,
 	},
+	/// Unilateral tension-only rope/cable constraint (slack when `distance < max_length`).
+	Rope {
+		/// Maximum allowed separation distance between anchor points (m).
+		max_length: f32,
+		/// Optional elastic stiffness `k` (N/m); `0.0` = inextensible rigid rope.
+		stiffness: f32,
+		/// Viscous axial damping `c` (N·s/m) when taut.
+		damping: f32,
+		/// Softness regularization parameter computed in pre-step.
+		gamma: f32,
+		/// Baumgarte bias coefficient computed in pre-step.
+		bias_factor: f32,
+		/// Accumulated non-positive tension impulse along `normalize(p_b - p_a)` (`<= 0`).
+		accumulated_impulse: f32,
+	},
 	/// Ragdoll ball-and-socket constraint with cone swing and twist limits.
 	ConeTwist {
 		/// Twist axis in body A's local frame.
@@ -265,6 +280,15 @@ pub enum JointKindDesc {
 		/// Spring stiffness `k` (N/m).
 		stiffness: f32,
 		/// Damping coefficient `c` (N·s/m).
+		damping: f32,
+	},
+	/// Unilateral tension-only rope/cable descriptor.
+	Rope {
+		/// Maximum allowed separation distance (m).
+		max_length: f32,
+		/// Optional elastic stiffness `k` (N/m); `0.0` = inextensible rope.
+		stiffness: f32,
+		/// Axial damping `c` (N·s/m) when taut.
 		damping: f32,
 	},
 	/// Ragdoll cone-twist constraint descriptor.
@@ -401,6 +425,20 @@ impl JointDesc {
 		)
 	}
 
+	/// Creates a unilateral tension-only rope/cable constraint descriptor (slack below `max_length`).
+	#[must_use]
+	pub fn rope(body_a: BodyHandle, body_b: BodyHandle, max_length: f32) -> Self {
+		Self::base(
+			body_a,
+			body_b,
+			JointKindDesc::Rope {
+				max_length,
+				stiffness: 0.0,
+				damping: 0.0,
+			},
+		)
+	}
+
 	/// Creates a cone-twist ragdoll constraint descriptor.
 	#[must_use]
 	pub fn cone_twist(body_a: BodyHandle, body_b: BodyHandle, twist_axis_a: Vec3, twist_axis_b: Vec3) -> Self {
@@ -444,7 +482,10 @@ impl JointDesc {
 				initial_rel_orientation,
 				..
 			} => *initial_rel_orientation = Some(rel),
-			JointKindDesc::Distance { .. } | JointKindDesc::BallSocket | JointKindDesc::Spring { .. } => {}
+			JointKindDesc::Distance { .. }
+			| JointKindDesc::BallSocket
+			| JointKindDesc::Spring { .. }
+			| JointKindDesc::Rope { .. } => {}
 		}
 		self
 	}
@@ -457,7 +498,7 @@ impl JointDesc {
 				*stiffness = stiffness_val;
 				*damping = damping_val;
 			}
-			JointKindDesc::Spring { stiffness, damping, .. } => {
+			JointKindDesc::Spring { stiffness, damping, .. } | JointKindDesc::Rope { stiffness, damping, .. } => {
 				*stiffness = stiffness_val;
 				*damping = damping_val;
 			}
@@ -692,6 +733,23 @@ impl Joint {
 				}
 				JointKind::Spring {
 					rest_length: rest_length.max(0.0),
+					stiffness: stiffness.max(0.0),
+					damping: damping.max(0.0),
+					gamma: 0.0,
+					bias_factor: 0.0,
+					accumulated_impulse: 0.0,
+				}
+			}
+			JointKindDesc::Rope {
+				max_length,
+				stiffness,
+				damping,
+			} => {
+				if !max_length.is_finite() || !stiffness.is_finite() || !damping.is_finite() {
+					return Err(PhysicsError::InvalidValue("non-finite rope parameter"));
+				}
+				JointKind::Rope {
+					max_length: max_length.max(0.0),
 					stiffness: stiffness.max(0.0),
 					damping: damping.max(0.0),
 					gamma: 0.0,

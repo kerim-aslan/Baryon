@@ -94,7 +94,8 @@ fn prepare_and_warm_start_core(joint: &mut Joint, mut ctx: JointVelCtx<'_>, dt: 
 		JointKind::Distance { .. }
 		| JointKind::BallSocket { .. }
 		| JointKind::Fixed { .. }
-		| JointKind::Spring { .. } => {
+		| JointKind::Spring { .. }
+		| JointKind::Rope { .. } => {
 			linear::warm_start_linear(&mut joint.kind, anchor_a, anchor_b, &mut ctx, dt);
 		}
 		JointKind::Revolute { .. } | JointKind::Prismatic { .. } | JointKind::ConeTwist { .. } => {
@@ -172,7 +173,8 @@ fn solve_joint_velocity_core(joint: &mut Joint, mut ctx: JointVelCtx<'_>, dt: f3
 		JointKind::Distance { .. }
 		| JointKind::BallSocket { .. }
 		| JointKind::Fixed { .. }
-		| JointKind::Spring { .. } => {
+		| JointKind::Spring { .. }
+		| JointKind::Rope { .. } => {
 			linear::solve_velocity_linear(&mut joint.kind, anchor_a, anchor_b, &mut ctx, dt);
 		}
 		JointKind::Revolute { .. } | JointKind::Prismatic { .. } | JointKind::ConeTwist { .. } => {
@@ -241,7 +243,8 @@ fn solve_joint_position_ngs_core(joint: &Joint, mut ctx: JointNgsCtx<'_>) {
 		JointKind::Distance { .. }
 		| JointKind::BallSocket { .. }
 		| JointKind::Fixed { .. }
-		| JointKind::Spring { .. } => {
+		| JointKind::Spring { .. }
+		| JointKind::Rope { .. } => {
 			linear::solve_position_ngs_linear(&joint.kind, anchor_a, anchor_b, &mut ctx);
 		}
 		JointKind::Revolute { .. } | JointKind::Prismatic { .. } | JointKind::ConeTwist { .. } => {
@@ -326,6 +329,9 @@ pub(crate) fn evaluate_joint_reactions_and_breakage(
 				accumulated_impulse, ..
 			}
 			| JointKind::Spring {
+				accumulated_impulse, ..
+			}
+			| JointKind::Rope {
 				accumulated_impulse, ..
 			} => {
 				joint.common.applied_impulse_linear = accumulated_impulse.abs();
