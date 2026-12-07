@@ -10,6 +10,7 @@ mod render_worker;
 mod renderer;
 mod scenes;
 mod sim;
+mod soft_body;
 mod viewport;
 mod zen_bar;
 
@@ -267,6 +268,7 @@ fn main() {
 		joints: Vec::new(),
 		contacts: Vec::new(),
 		vehicle_wheels: Vec::new(),
+		soft_bodies: Vec::new(),
 		vehicle_telemetry: None,
 		follow_target: None,
 		profile: Default::default(),
@@ -416,6 +418,42 @@ fn main() {
 	{
 		let tx = cmd_tx.clone();
 		events.register("FireBullet", move || tx.send(PhysicsCommand::FireBullet));
+	}
+	{
+		let tx = cmd_tx.clone();
+		events.register("SoftForward", move || tx.send(PhysicsCommand::SoftNudge(baryon::math::Vec3::new(5.5, 0.0, 0.0))));
+	}
+	{
+		let tx = cmd_tx.clone();
+		events.register("SoftBack", move || tx.send(PhysicsCommand::SoftNudge(baryon::math::Vec3::new(-5.5, 0.0, 0.0))));
+	}
+	{
+		let tx = cmd_tx.clone();
+		events.register("SoftLeft", move || tx.send(PhysicsCommand::SoftNudge(baryon::math::Vec3::new(0.0, 0.0, -5.5))));
+	}
+	{
+		let tx = cmd_tx.clone();
+		events.register("SoftRight", move || tx.send(PhysicsCommand::SoftNudge(baryon::math::Vec3::new(0.0, 0.0, 5.5))));
+	}
+	{
+		let tx = cmd_tx.clone();
+		events.register("SoftHop", move || tx.send(PhysicsCommand::SoftNudge(baryon::math::Vec3::new(0.0, 5.5, 0.0))));
+	}
+	{
+		let tx = cmd_tx.clone();
+		events.register("SetSoftDist", move |val: f32| tx.send(PhysicsCommand::SetSoftDist(val)));
+	}
+	{
+		let tx = cmd_tx.clone();
+		events.register("SetSoftVol", move |val: f32| tx.send(PhysicsCommand::SetSoftVol(val)));
+	}
+	{
+		let tx = cmd_tx.clone();
+		events.register("SetSoftDamping", move |val: f32| tx.send(PhysicsCommand::SetSoftDamping(val)));
+	}
+	{
+		let tx = cmd_tx.clone();
+		events.register("SetSoftFriction", move |val: f32| tx.send(PhysicsCommand::SetSoftFriction(val)));
 	}
 	{
 		let vp_cam = Arc::clone(&viewport_shared);

@@ -11,6 +11,7 @@ Thumbs.db
 
 # Local assets / scratch outputs
 /Asset
+/dist
 /docs
 *.csv
 *.zip

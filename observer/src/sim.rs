@@ -4,6 +4,7 @@
 use crate::render_worker::RenderSignal;
 use crate::renderer::{RenderFrameData, SlicedMeshMap};
 use crate::scenes::{SceneKind, load_scene_with_vehicle};
+use crate::soft_body::SoftBodyXpbd;
 use baryon::math::{Aabb, Plane, Pose, Quat, Vec3};
 use baryon::{
 	BodyDesc, BodyHandle, BodyType, BuoyancyFluid, CollisionEvent, ExplosionDesc, FieldRegion, ForceFalloff,
@@ -59,6 +60,11 @@ pub enum PhysicsCommand {
 	SetVehicleBrake(bool),
 	SetVehicleHandbrake(bool),
 	SetVehicleCastMode(WheelCastMode),
+	SoftNudge(Vec3),
+	SetSoftDist(f32),
+	SetSoftVol(f32),
+	SetSoftDamping(f32),
+	SetSoftFriction(f32),
 	Shutdown,
 }
 
@@ -234,6 +240,37 @@ pub(crate) fn compute_vehicle_autopilot(
 	}
 }
 
+fn spawn_scene_soft_bodies(scene: SceneKind) -> Vec<SoftBodyXpbd> {
+	if scene != SceneKind::AmorphousSoftBody {
+		return Vec::new();
+	}
+	let mut funnel_blob = SoftBodyXpbd::create_blob(
+		Vec3::new(-4.0, 4.4, 0.0),
+		[6, 5, 6],
+		0.26,
+		5.0,
+		0.13,
+		2.2e-2,
+		2.8e-4,
+		[56, 208, 192, 255],
+	);
+	funnel_blob.set_tuning(2.2e-2, 2.8e-4, 0.04, 0.02);
+
+	let mut player_blob = SoftBodyXpbd::create_blob(
+		Vec3::new(0.4, 1.0, 0.0),
+		[6, 5, 6],
+		0.27,
+		5.0,
+		0.14,
+		1.5e-2,
+		2.0e-4,
+		[245, 118, 92, 255],
+	);
+	player_blob.set_tuning(1.5e-2, 2.0e-4, 0.05, 0.04);
+
+	vec![funnel_blob, player_blob]
+}
+
 #[allow(clippy::too_many_arguments)]
 fn step_physics_world(
 	world: &mut PhysicsWorld,
@@ -242,6 +279,7 @@ fn step_physics_world(
 	vehicle_autopilot: bool,
 	manual_control: VehicleControl,
 	sliced_meshes: &mut SlicedMeshMap,
+	soft_bodies: &mut [SoftBodyXpbd],
 	step_counter: &mut u64,
 	pre_step_accum: &mut f32,
 	event_log: &mut VecDeque<String>,
@@ -254,6 +292,7 @@ fn step_physics_world(
 			| SceneKind::ForceFieldsShowcase
 			| SceneKind::VehicleTestTrack
 			| SceneKind::VehicleTerrainSlope
+			| SceneKind::AmorphousSoftBody
 	) {
 		*pre_step_accum += dt;
 		let fixed_dt = world.settings().fixed_time_step;
@@ -271,6 +310,7 @@ fn step_physics_world(
 				veh.set_control(ctrl);
 				let _ = veh.step(world, fixed_dt);
 			}
+			SoftBodyXpbd::step_all(soft_bodies, world, fixed_dt, 6, Vec3::new(0.0, -9.81, 0.0));
 			world.step(fixed_dt);
 			*step_counter += 1;
 		}
@@ -415,6 +455,11 @@ pub fn spawn_physics_thread(
 			let mut bullet_speed = 90.0_f32;
 			let mut saved_snapshot: Option<WorldSnapshot> = None;
 			let mut sliced_meshes = SlicedMeshMap::new();
+			let mut soft_dist = 1.5e-2_f32;
+			let mut soft_vol = 2.0e-4_f32;
+			let mut soft_damping = 0.05_f32;
+			let mut soft_friction = 0.04_f32;
+			let mut soft_bodies = spawn_scene_soft_bodies(current_scene);
 			let mut slice_counter = 0_u64;
 			let mut fracture_counter = 0_u64;
 			let mut event_log: VecDeque<String> = VecDeque::with_capacity(32);
@@ -429,12 +474,13 @@ pub fn spawn_physics_thread(
 
 			let publish = |w: &PhysicsWorld,
 			               meshes: &SlicedMeshMap,
+			               sbs: &[SoftBodyXpbd],
 			               sc: u64,
 			               is_paused: bool,
 			               log: &VecDeque<String>,
 			               veh: Option<&RaycastVehicle>,
 			               autopilot: bool| {
-				let snap = Arc::new(RenderFrameData::from_world_with_vehicle(
+				let mut frame = RenderFrameData::from_world_with_vehicle(
 					w,
 					meshes,
 					sc,
@@ -442,7 +488,9 @@ pub fn spawn_physics_thread(
 					log.iter().cloned().collect(),
 					veh,
 					autopilot,
-				));
+				);
+				frame.soft_bodies = sbs.iter().map(SoftBodyXpbd::to_render).collect();
+				let snap = Arc::new(frame);
 				if let Ok(mut guard) = latest_frame.lock() {
 					*guard = snap;
 				}
@@ -457,6 +505,7 @@ pub fn spawn_physics_thread(
 			publish(
 				&world,
 				&sliced_meshes,
+				&soft_bodies,
 				step_counter,
 				paused,
 				&event_log,
@@ -518,6 +567,7 @@ pub fn spawn_physics_thread(
 								vehicle_autopilot,
 								manual_vehicle_control,
 								&mut sliced_meshes,
+								&mut soft_bodies,
 								&mut step_counter,
 								&mut pre_step_accum,
 								&mut event_log,
@@ -530,6 +580,7 @@ pub fn spawn_physics_thread(
 							apply_initial_bullet_speed(&mut world, current_scene, bullet_speed);
 							event_log.clear();
 							sliced_meshes.clear();
+							soft_bodies = spawn_scene_soft_bodies(current_scene);
 							slice_counter = 0;
 							fracture_counter = 0;
 							step_counter = 0;
@@ -554,6 +605,7 @@ pub fn spawn_physics_thread(
 							apply_initial_bullet_speed(&mut world, current_scene, bullet_speed);
 							event_log.clear();
 							sliced_meshes.clear();
+							soft_bodies = spawn_scene_soft_bodies(current_scene);
 							slice_counter = 0;
 							fracture_counter = 0;
 							step_counter = 0;
@@ -826,6 +878,37 @@ pub fn spawn_physics_thread(
 								state_mutated = true;
 							}
 						}
+						PhysicsCommand::SoftNudge(dv) => {
+							let target_idx = usize::from(soft_bodies.len() > 1);
+							if let Some(sb) = soft_bodies.get_mut(target_idx) {
+								sb.apply_velocity_impulse(dv);
+								state_mutated = true;
+							}
+						}
+						PhysicsCommand::SetSoftDist(v) => {
+							soft_dist = v.clamp(1.0e-4, 0.08);
+							for sb in &mut soft_bodies {
+								sb.set_tuning(soft_dist, soft_vol, soft_damping, soft_friction);
+							}
+						}
+						PhysicsCommand::SetSoftVol(v) => {
+							soft_vol = v.clamp(1.0e-5, 0.005);
+							for sb in &mut soft_bodies {
+								sb.set_tuning(soft_dist, soft_vol, soft_damping, soft_friction);
+							}
+						}
+						PhysicsCommand::SetSoftDamping(v) => {
+							soft_damping = v.clamp(0.0, 1.0);
+							for sb in &mut soft_bodies {
+								sb.set_tuning(soft_dist, soft_vol, soft_damping, soft_friction);
+							}
+						}
+						PhysicsCommand::SetSoftFriction(v) => {
+							soft_friction = v.clamp(0.0, 1.0);
+							for sb in &mut soft_bodies {
+								sb.set_tuning(soft_dist, soft_vol, soft_damping, soft_friction);
+							}
+						}
 						PhysicsCommand::Shutdown => {
 							should_exit = true;
 						}
@@ -850,6 +933,7 @@ pub fn spawn_physics_thread(
 								vehicle_autopilot,
 								manual_vehicle_control,
 								&mut sliced_meshes,
+								&mut soft_bodies,
 								&mut step_counter,
 								&mut pre_step_accum,
 								&mut event_log,
@@ -864,6 +948,7 @@ pub fn spawn_physics_thread(
 					publish(
 						&world,
 						&sliced_meshes,
+						&soft_bodies,
 						step_counter,
 						paused,
 						&event_log,

@@ -203,6 +203,15 @@ impl MochiGpuContext {
 			for rec in &frame.bodies {
 				self.spawn_body(rec, opts.color_mode, &mut debug);
 			}
+			for sb in &frame.soft_bodies {
+				if let Some(material) = self.get_or_create_material(sb.rgba, false) {
+					let (verts, indices) = build_indexed_triangle_mesh(&sb.vertices, &sb.indices);
+					if !indices.is_empty() {
+						let mesh = Mesh::new_with_indices(self.device.as_ref(), self.alloc.as_ref(), &verts, &indices);
+						self.spawn_mesh_entity(&Pose::IDENTITY, Vec3::ONE, mesh, material, true);
+					}
+				}
+			}
 		}
 
 		populate_debug_overlays(frame, opts, &mut debug);

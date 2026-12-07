@@ -38,10 +38,11 @@ pub enum SceneKind {
 	ForceFieldsShowcase,
 	VehicleTestTrack,
 	VehicleTerrainSlope,
+	AmorphousSoftBody,
 }
 
 impl SceneKind {
-	pub const ALL: [Self; 27] = [
+	pub const ALL: [Self; 28] = [
 		Self::BoxStacking,
 		Self::TunnelingCcd,
 		Self::Ccd850Mps,
@@ -69,6 +70,7 @@ impl SceneKind {
 		Self::ForceFieldsShowcase,
 		Self::VehicleTestTrack,
 		Self::VehicleTerrainSlope,
+		Self::AmorphousSoftBody,
 	];
 
 	#[must_use]
@@ -101,6 +103,7 @@ impl SceneKind {
 			Self::ForceFieldsShowcase => "Force Fields (Zero-G, Wind, Blast)",
 			Self::VehicleTestTrack => "Raycast Vehicle — Test Track & Obstacles",
 			Self::VehicleTerrainSlope => "Raycast Vehicle — Terrain & Hills",
+			Self::AmorphousSoftBody => "XPBD Amorphous Soft Body (Experimental)",
 		}
 	}
 
@@ -173,6 +176,9 @@ impl SceneKind {
 			}
 			Self::VehicleTerrainSlope => {
 				"SphereSweep suspension traversing rolling HeightfieldData hills and valleys with dynamic crates."
+			}
+			Self::AmorphousSoftBody => {
+				"SoA XPBD tetrahedral amorphous blobs with volume conservation and two-way rigid-body coupling."
 			}
 		}
 	}
@@ -1450,6 +1456,75 @@ pub fn load_scene_with_vehicle(world: &mut PhysicsWorld, kind: SceneKind) -> Opt
 					},
 					mass: 10.0,
 					friction: 0.55,
+					..Default::default()
+				});
+			}
+		}
+		SceneKind::AmorphousSoftBody => {
+			world.set_acceleration_field(Vec3::new(0.0, -9.81, 0.0));
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(0.0, -0.5, 0.0)),
+				shape: Shape::Box {
+					half_extents: Vec3::new(26.0, 0.5, 26.0),
+				},
+				body_type: BodyType::Static,
+				friction: 0.25,
+				..Default::default()
+			});
+
+			// Zone 1 (Left, x = -4.0): V-Funnel narrowing to a ~0.72m clear gap at y = 1.6
+			for (x_off, rot_z) in [(-1.48_f32, -0.68_f32), (1.48_f32, 0.68_f32)] {
+				let _ = world.create_body(BodyDesc {
+					pose: Pose::new(Vec3::new(-4.0 + x_off, 2.6, 0.0), Quat::from_rotation_z(rot_z)),
+					shape: Shape::Box {
+						half_extents: Vec3::new(1.35, 0.12, 1.5),
+					},
+					body_type: BodyType::Static,
+					friction: 0.02,
+					..Default::default()
+				});
+			}
+
+			// Zone 2 (Right, x = 0.5 -> 8.0): Player-controlled amorphous parkour course
+			// Obstacle 1: Narrow vertical gate (0.85m gap at x = 2.8; player blob width ~1.35m)
+			for z_sign in [-1.0_f32, 1.0_f32] {
+				let _ = world.create_body(BodyDesc {
+					pose: Pose::from_position(Vec3::new(2.8, 0.9, z_sign * 1.12)),
+					shape: Shape::Box {
+						half_extents: Vec3::new(0.25, 0.9, 0.70),
+					},
+					body_type: BodyType::Static,
+					friction: 0.08,
+					..Default::default()
+				});
+			}
+
+			// Obstacle 2: Low horizontal tunnel bridge (0.62m clearance at x = 5.2)
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(5.2, 0.95, 0.0)),
+				shape: Shape::Box {
+					half_extents: Vec3::new(0.55, 0.33, 1.6),
+				},
+				body_type: BodyType::Static,
+				friction: 0.08,
+				..Default::default()
+			});
+
+			// Goal: 3-box dynamic stack at the end of the course (x = 7.4)
+			let box_half = 0.36_f32;
+			for (pos, mass) in [
+				(Vec3::new(7.4, box_half, -0.42), 1.0_f32),
+				(Vec3::new(7.4, box_half, 0.42), 1.0_f32),
+				(Vec3::new(7.4, box_half * 3.05, 0.0), 0.9_f32),
+			] {
+				let _ = world.create_body(BodyDesc {
+					pose: Pose::from_position(pos),
+					shape: Shape::Box {
+						half_extents: Vec3::splat(box_half),
+					},
+					mass,
+					friction: 0.45,
+					restitution: 0.1,
 					..Default::default()
 				});
 			}

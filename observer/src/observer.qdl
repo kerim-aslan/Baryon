@@ -59,6 +59,16 @@ root qstd::vbox {
             ]
           },
           {
+            text: "Soft Body",
+            items: [
+              { text: "Push Forward (+X)", shortcut: "W", action: "SoftForward" },
+              { text: "Push Back (-X)", shortcut: "S", action: "SoftBack" },
+              { text: "Push Left (-Z)", shortcut: "A", action: "SoftLeft" },
+              { text: "Push Right (+Z)", shortcut: "D", action: "SoftRight" },
+              { text: "Hop (+Y)", shortcut: "E", action: "SoftHop" }
+            ]
+          },
+          {
             text: "View",
             items: [
               { text: "Pin / Unpin Top Bar", action: "ToggleCompactBar" }
@@ -279,7 +289,8 @@ root qstd::vbox {
             "Buoyant River Current & Shards",
             "Force Fields (Zero-G, Wind, Blast)",
             "Raycast Vehicle — Test Track & Obstacles",
-            "Raycast Vehicle — Terrain & Hills"
+            "Raycast Vehicle — Terrain & Hills",
+            "XPBD Amorphous Soft Body (Experimental)"
           ]
           selected: 0
           on_changed: "SelectScene"
@@ -604,6 +615,80 @@ root qstd::vbox {
             style: "subtle_text"
             text: "Comp: [--, --, --, --] | Skid: --"
             color: "monet(OnSurfaceVariant)"
+          }
+        }
+
+        node qstd::vbox {
+          spacing: 6
+          paddings: 10
+          color: "monet(SurfaceContainerHigh)"
+          corner_radius: 12
+
+          node qstd::text {
+            style: "section_title"
+            text: "Amorphous Soft Body"
+            color: "monet(Secondary)"
+          }
+
+          node qstd::hbox {
+            spacing: 6
+            node qstd::button { text: "+X" on_click: "SoftForward" }
+            node qstd::button { text: "-X" on_click: "SoftBack" }
+            node qstd::button { text: "-Z" on_click: "SoftLeft" }
+            node qstd::button { text: "+Z" on_click: "SoftRight" }
+            node qstd::button { text: "Hop" on_click: "SoftHop" }
+          }
+
+          node qstd::text {
+            style: "subtle_text"
+            text: "Squish / Flow (dist_compliance)"
+            color: "monet(OnSurface)"
+          }
+          node qstd::slider {
+            value: 0.015
+            min: 0.0002
+            max: 0.05
+            anchor: "fill"
+            on_changed: "SetSoftDist"
+          }
+
+          node qstd::text {
+            style: "subtle_text"
+            text: "Compress / Shrink (vol_compliance)"
+            color: "monet(OnSurface)"
+          }
+          node qstd::slider {
+            value: 0.0002
+            min: 0.00001
+            max: 0.003
+            anchor: "fill"
+            on_changed: "SetSoftVol"
+          }
+
+          node qstd::text {
+            style: "subtle_text"
+            text: "Jiggle Damping"
+            color: "monet(OnSurface)"
+          }
+          node qstd::slider {
+            value: 0.05
+            min: 0.01
+            max: 0.50
+            anchor: "fill"
+            on_changed: "SetSoftDamping"
+          }
+
+          node qstd::text {
+            style: "subtle_text"
+            text: "Surface Friction"
+            color: "monet(OnSurface)"
+          }
+          node qstd::slider {
+            value: 0.04
+            min: 0.0
+            max: 0.60
+            anchor: "fill"
+            on_changed: "SetSoftFriction"
           }
         }
       }

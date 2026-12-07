@@ -1,6 +1,7 @@
 // Copyright (C) 2025-2026 Kerim Aslan
 // SPDX-License-Identifier: GPL-3.0-only
 
+use crate::soft_body::RenderSoftBody;
 use baryon::math::{Aabb, Pose, Vec3};
 #[cfg(test)]
 use baryon::math::{Mat4, Vec4};
@@ -75,6 +76,7 @@ pub struct RenderFrameData {
 	pub joints: Vec<RenderJoint>,
 	pub contacts: Vec<RenderContact>,
 	pub vehicle_wheels: Vec<RenderWheel>,
+	pub soft_bodies: Vec<RenderSoftBody>,
 	pub vehicle_telemetry: Option<VehicleTelemetry>,
 	pub follow_target: Option<Vec3>,
 	pub profile: StepProfile,
@@ -208,6 +210,7 @@ impl RenderFrameData {
 			joints,
 			contacts,
 			vehicle_wheels,
+			soft_bodies: Vec::new(),
 			vehicle_telemetry,
 			follow_target,
 			profile: *world.last_step_profile(),
@@ -1624,5 +1627,39 @@ mod tests {
 		);
 		let png = encode_rgba_png(fb.width, fb.height, &fb.pixels);
 		assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+	}
+
+	#[test]
+	fn amorphous_soft_body_simulates_and_couples_headlessly() {
+		use crate::scenes::load_scene;
+		use crate::soft_body::SoftBodyXpbd;
+
+		let mut world = PhysicsWorld::new();
+		load_scene(&mut world, SceneKind::AmorphousSoftBody);
+
+		let mut blob = SoftBodyXpbd::create_blob(
+			Vec3::new(0.45, 3.2, 0.0),
+			[6, 5, 6],
+			0.30,
+			5.5,
+			0.09,
+			1.5e-4,
+			2.0e-5,
+			[56, 208, 192, 255],
+		);
+
+		let dt = 1.0 / 60.0;
+		for _ in 0..120 {
+			blob.step(&mut world, dt, 5, Vec3::new(0.0, -9.81, 0.0));
+			world.step(dt);
+		}
+
+		let render_sb = blob.to_render();
+		assert_eq!(render_sb.vertices.len(), 180);
+		assert!(!render_sb.indices.is_empty());
+		for v in &render_sb.vertices {
+			assert!(v.is_finite(), "soft body vertex must remain finite");
+			assert!(v.y > -0.2, "soft body must not fall through floor, got y={}", v.y);
+		}
 	}
 }

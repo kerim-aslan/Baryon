@@ -401,7 +401,6 @@ fn render_swing_mochi(
 
 	// Live target anchor reticle (Gold when aiming at a grabbable crate, Cyan on buildings)
 	if frame.hero.active_web.is_none()
-		&& frame.hero.grabbed_prop.is_none()
 		&& let Some(preview) = frame.preview_anchor
 	{
 		let debug = mochi.debug_draw_mut();
