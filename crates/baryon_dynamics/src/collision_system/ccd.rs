@@ -262,7 +262,7 @@ fn compute_ccd_update(
 						break;
 					}
 					last_total_closing = total_closing;
-					let dt_step = (dist / total_closing).max(1e-7);
+					let dt_step = (dist / total_closing).max(f32::EPSILON * current_time.max(1e-12));
 					current_time += dt_step;
 					if current_time >= time_of_impact {
 						break;

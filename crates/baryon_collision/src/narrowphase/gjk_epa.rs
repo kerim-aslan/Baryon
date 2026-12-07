@@ -101,15 +101,18 @@ fn closest_point_on_triangle_to_origin(a: Vec3, b: Vec3, c: Vec3) -> (Vec3, f32,
 	let ab = b - a;
 	let ac = c - a;
 	let ap = -a;
-	let d1 = ab.dot(ap);
-	let d2 = ac.dot(ap);
+	let dot64 = |u: Vec3, v: Vec3| -> f64 {
+		(u.x as f64) * (v.x as f64) + (u.y as f64) * (v.y as f64) + (u.z as f64) * (v.z as f64)
+	};
+	let d1 = dot64(ab, ap);
+	let d2 = dot64(ac, ap);
 	if d1 <= 0.0 && d2 <= 0.0 {
 		return (a, 1.0, 0.0, 0.0);
 	}
 
 	let bp = -b;
-	let d3 = ab.dot(bp);
-	let d4 = ac.dot(bp);
+	let d3 = dot64(ab, bp);
+	let d4 = dot64(ac, bp);
 	if d3 >= 0.0 && d4 <= d3 {
 		return (b, 0.0, 1.0, 0.0);
 	}
@@ -117,13 +120,13 @@ fn closest_point_on_triangle_to_origin(a: Vec3, b: Vec3, c: Vec3) -> (Vec3, f32,
 	let vc = d1 * d4 - d3 * d2;
 	if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
 		let denom = d1 - d3;
-		let t = if denom > 1e-20 { d1 / denom } else { 0.0 };
+		let t = if denom > 1e-20 { (d1 / denom) as f32 } else { 0.0 };
 		return (a + ab * t, 1.0 - t, t, 0.0);
 	}
 
 	let cp = -c;
-	let d5 = ab.dot(cp);
-	let d6 = ac.dot(cp);
+	let d5 = dot64(ab, cp);
+	let d6 = dot64(ac, cp);
 	if d6 >= 0.0 && d5 <= d6 {
 		return (c, 0.0, 0.0, 1.0);
 	}
@@ -131,14 +134,14 @@ fn closest_point_on_triangle_to_origin(a: Vec3, b: Vec3, c: Vec3) -> (Vec3, f32,
 	let vb = d5 * d2 - d1 * d6;
 	if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
 		let denom = d2 - d6;
-		let t = if denom > 1e-20 { d2 / denom } else { 0.0 };
+		let t = if denom > 1e-20 { (d2 / denom) as f32 } else { 0.0 };
 		return (a + ac * t, 1.0 - t, 0.0, t);
 	}
 
 	let va = d3 * d6 - d5 * d4;
 	if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
 		let denom = (d4 - d3) + (d5 - d6);
-		let t = if denom > 1e-20 { (d4 - d3) / denom } else { 0.0 };
+		let t = if denom > 1e-20 { ((d4 - d3) / denom) as f32 } else { 0.0 };
 		return (b + (c - b) * t, 0.0, 1.0 - t, t);
 	}
 
@@ -147,8 +150,8 @@ fn closest_point_on_triangle_to_origin(a: Vec3, b: Vec3, c: Vec3) -> (Vec3, f32,
 		let third = 1.0 / 3.0;
 		return ((a + b + c) * third, third, third, third);
 	}
-	let rv = vb / denom;
-	let rw = vc / denom;
+	let rv = (vb / denom) as f32;
+	let rw = (vc / denom) as f32;
 	let ru = 1.0 - rv - rw;
 	(a + ab * rv + ac * rw, ru, rv, rw)
 }
@@ -246,6 +249,38 @@ fn closest_point_on_tetrahedron_to_origin(a: Vec3, b: Vec3, c: Vec3, d: Vec3) ->
 }
 
 fn gjk_distance_impl(shape_a: &Shape, pose_a: &Pose, shape_b: &Shape, pose_b: &Pose) -> (f32, Vec3, Vec3) {
+	// Exact analytical fast-paths for Sphere vs Sphere and Sphere vs Box (avoids GJK simplex cancellation on high-aspect boxes).
+	match (shape_a, shape_b) {
+		(Shape::Sphere { radius: ra }, Shape::Sphere { radius: rb }) => {
+			let diff = pose_a.position - pose_b.position;
+			let d = diff.length();
+			let sep = (d - (ra + rb)).max(0.0);
+			let n = if d > 1e-8 { diff / d } else { Vec3::Y };
+			return (sep, pose_a.position - n * *ra, pose_b.position + n * *rb);
+		}
+		(Shape::Sphere { radius }, Shape::Box { half_extents }) => {
+			let rel = pose_b.orientation.inverse() * (pose_a.position - pose_b.position);
+			let clamped = rel.clamp(-*half_extents, *half_extents);
+			let closest_b = pose_b.position + pose_b.orientation * clamped;
+			let diff = pose_a.position - closest_b;
+			let d = diff.length();
+			let sep = (d - *radius).max(0.0);
+			let n = if d > 1e-8 { diff / d } else { Vec3::Y };
+			return (sep, pose_a.position - n * *radius, closest_b);
+		}
+		(Shape::Box { half_extents }, Shape::Sphere { radius }) => {
+			let rel = pose_a.orientation.inverse() * (pose_b.position - pose_a.position);
+			let clamped = rel.clamp(-*half_extents, *half_extents);
+			let closest_a = pose_a.position + pose_a.orientation * clamped;
+			let diff = closest_a - pose_b.position;
+			let d = diff.length();
+			let sep = (d - *radius).max(0.0);
+			let n = if d > 1e-8 { diff / d } else { Vec3::Y };
+			return (sep, closest_a, pose_b.position + n * *radius);
+		}
+		_ => {}
+	}
+
 	let mut simplex = [GjkWitness {
 		w: Vec3::ZERO,
 		sup_a: Vec3::ZERO,
