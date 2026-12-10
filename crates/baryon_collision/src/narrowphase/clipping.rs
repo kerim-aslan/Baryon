@@ -553,3 +553,98 @@ fn compute_polygon_normal(face: &SupportingFace) -> Option<Vec3> {
 	}
 	try_normalize_vec3(n)
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use baryon_core::BodyHandle;
+	use baryon_math::Quat;
+
+	#[test]
+	fn clipped_manifold_aligned_and_rotated_box_faces() {
+		let b = Shape::Box {
+			half_extents: Vec3::splat(0.5),
+		};
+		let pose_b = Pose::from_position(Vec3::ZERO);
+		let pose_a = Pose::from_position(Vec3::new(0.0, 0.95, 0.0));
+		let mut manifold = ContactManifold::new(BodyHandle::default(), BodyHandle::default());
+		manifold.normal = Vec3::Y;
+
+		NarrowPhase::build_clipped_manifold(
+			ClippedManifoldQuery {
+				shape_a: &b,
+				pose_a: &pose_a,
+				shape_b: &b,
+				pose_b: &pose_b,
+				normal_b_to_a: Vec3::Y,
+				fallback_point: Vec3::new(0.0, 0.5, 0.0),
+				fallback_penetration: 0.05,
+			},
+			&mut manifold,
+		);
+		assert_eq!(manifold.contact_count, 4, "aligned stacked boxes should yield 4 contact points");
+		for cp in &manifold.contacts[..manifold.contact_count] {
+			assert!(cp.world_position.is_finite());
+			assert!(cp.penetration >= 0.0 && cp.penetration <= 0.1);
+		}
+
+		// 45-degree yaw rotated top box still produces 4 well-spread contact points.
+		let pose_rot = Pose::new(Vec3::new(0.0, 0.95, 0.0), Quat::from_rotation_y(core::f32::consts::FRAC_PI_4));
+		let mut m_rot = ContactManifold::new(BodyHandle::default(), BodyHandle::default());
+		m_rot.normal = Vec3::Y;
+		NarrowPhase::build_clipped_manifold(
+			ClippedManifoldQuery {
+				shape_a: &b,
+				pose_a: &pose_rot,
+				shape_b: &b,
+				pose_b: &pose_b,
+				normal_b_to_a: Vec3::Y,
+				fallback_point: Vec3::new(0.0, 0.5, 0.0),
+				fallback_penetration: 0.05,
+			},
+			&mut m_rot,
+		);
+		assert_eq!(m_rot.contact_count, 4);
+	}
+
+	#[test]
+	fn clipped_manifold_single_point_fallback_and_zero_normal_guard() {
+		let sphere = Shape::Sphere { radius: 0.5 };
+		let b = Shape::Box {
+			half_extents: Vec3::splat(0.5),
+		};
+		let mut m = ContactManifold::new(BodyHandle::default(), BodyHandle::default());
+		m.normal = Vec3::Y;
+		NarrowPhase::build_clipped_manifold(
+			ClippedManifoldQuery {
+				shape_a: &sphere,
+				pose_a: &Pose::from_position(Vec3::new(0.0, 0.98, 0.0)),
+				shape_b: &b,
+				pose_b: &Pose::IDENTITY,
+				normal_b_to_a: Vec3::Y,
+				fallback_point: Vec3::new(0.0, 0.5, 0.0),
+				fallback_penetration: 0.02,
+			},
+			&mut m,
+		);
+		assert_eq!(m.contact_count, 1);
+		assert!((m.contacts[0].penetration - 0.02).abs() < 1e-4);
+
+		// Zero normal must safely no-op without panicking or inserting NaN.
+		let mut m_zero = ContactManifold::new(BodyHandle::default(), BodyHandle::default());
+		m_zero.normal = Vec3::Y;
+		NarrowPhase::build_clipped_manifold(
+			ClippedManifoldQuery {
+				shape_a: &b,
+				pose_a: &Pose::IDENTITY,
+				shape_b: &b,
+				pose_b: &Pose::IDENTITY,
+				normal_b_to_a: Vec3::ZERO,
+				fallback_point: Vec3::ZERO,
+				fallback_penetration: 0.1,
+			},
+			&mut m_zero,
+		);
+		assert_eq!(m_zero.contact_count, 0);
+	}
+}

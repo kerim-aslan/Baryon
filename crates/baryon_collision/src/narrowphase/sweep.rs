@@ -507,3 +507,200 @@ fn point_in_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3, n: Vec3) -> bool {
 	let c2 = (a - c).cross(p - c).dot(n);
 	c0 >= -1e-5 && c1 >= -1e-5 && c2 >= -1e-5
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use baryon_math::Quat;
+	use std::sync::Arc;
+
+	fn flat_tri() -> Triangle {
+		Triangle::new(
+			Vec3::new(-4.0, 0.0, -4.0),
+			Vec3::new(4.0, 0.0, -4.0),
+			Vec3::new(0.0, 0.0, 4.0),
+		)
+	}
+
+	fn make_terrain_mesh() -> Arc<StaticMeshData> {
+		let g = 8usize;
+		let mut verts = Vec::with_capacity((g + 1) * (g + 1));
+		for iz in 0..=g {
+			for ix in 0..=g {
+				let x = (ix as f32 - g as f32 * 0.5) * 2.0;
+				let z = (iz as f32 - g as f32 * 0.5) * 2.0;
+				let y = (x * 0.3).sin() * 0.5 + (z * 0.25).cos() * 0.4;
+				verts.push(Vec3::new(x, y, z));
+			}
+		}
+		let mut inds = Vec::with_capacity(g * g * 6);
+		for iz in 0..g {
+			for ix in 0..g {
+				let i00 = (iz * (g + 1) + ix) as u32;
+				inds.extend_from_slice(&[
+					i00,
+					i00 + (g + 1) as u32,
+					i00 + 1,
+					i00 + 1,
+					i00 + (g + 1) as u32,
+					i00 + (g + 2) as u32,
+				]);
+			}
+		}
+		Arc::new(StaticMeshData::new(&verts, &inds).unwrap())
+	}
+
+	#[test]
+	fn analytic_capsule_vs_triangle_face_miss_and_overlap() {
+		let cap = Shape::Capsule {
+			radius: 0.3,
+			height: 1.0,
+		};
+		let tri_shape = Shape::Triangle(flat_tri());
+
+		// Vertical capsule at y = 5.0 (bottom at y = 5.0 - 0.5 - 0.3 = 4.2) sweeping down.
+		let hit = NarrowPhase::sweep_shape(
+			&cap,
+			&Pose::from_position(Vec3::new(0.0, 5.0, 0.0)),
+			Vec3::NEG_Y,
+			10.0,
+			&tri_shape,
+			&Pose::IDENTITY,
+		)
+		.expect("vertical capsule should hit triangle interior");
+		assert!((hit.distance - 4.2).abs() < 1e-3, "expected 4.2, got {}", hit.distance);
+		assert!(hit.normal.y > 0.99);
+
+		// Moving away must miss.
+		assert!(
+			NarrowPhase::sweep_shape(
+				&cap,
+				&Pose::from_position(Vec3::new(0.0, 5.0, 0.0)),
+				Vec3::Y,
+				10.0,
+				&tri_shape,
+				&Pose::IDENTITY,
+			)
+			.is_none()
+		);
+
+		// Out of max_distance range must miss.
+		assert!(
+			NarrowPhase::sweep_shape(
+				&cap,
+				&Pose::from_position(Vec3::new(0.0, 5.0, 0.0)),
+				Vec3::NEG_Y,
+				3.0,
+				&tri_shape,
+				&Pose::IDENTITY,
+			)
+			.is_none()
+		);
+
+		// Horizontal (parallel to triangle) capsule at y = 3.0 -> bottom at y = 2.7.
+		let horiz_pose = Pose::new(
+			Vec3::new(0.0, 3.0, 0.0),
+			Quat::from_rotation_z(core::f32::consts::FRAC_PI_2),
+		);
+		let hit_h = NarrowPhase::sweep_shape(&cap, &horiz_pose, Vec3::NEG_Y, 10.0, &tri_shape, &Pose::IDENTITY)
+			.expect("horizontal capsule should hit triangle");
+		assert!((hit_h.distance - 2.7).abs() < 1e-3, "expected 2.7, got {}", hit_h.distance);
+
+		// Initial overlap returns distance 0.0.
+		let hit0 = NarrowPhase::sweep_shape(
+			&cap,
+			&Pose::from_position(Vec3::new(0.0, 0.2, 0.0)),
+			Vec3::NEG_Y,
+			5.0,
+			&tri_shape,
+			&Pose::IDENTITY,
+		)
+		.expect("overlapping capsule should hit at t=0");
+		assert_eq!(hit0.distance, 0.0);
+	}
+
+	#[test]
+	fn box_vs_triangle_preflight_hit_and_miss() {
+		let b = Shape::Box {
+			half_extents: Vec3::splat(0.5),
+		};
+		let tri_shape = Shape::Triangle(flat_tri());
+		let hit = NarrowPhase::sweep_shape(
+			&b,
+			&Pose::from_position(Vec3::new(0.0, 4.0, 0.0)),
+			Vec3::NEG_Y,
+			10.0,
+			&tri_shape,
+			&Pose::IDENTITY,
+		)
+		.expect("box should hit triangle");
+		assert!((hit.distance - 3.5).abs() < 2e-3, "expected ~3.5, got {}", hit.distance);
+
+		assert!(
+			NarrowPhase::sweep_shape(
+				&b,
+				&Pose::from_position(Vec3::new(0.0, 4.0, 0.0)),
+				Vec3::Y,
+				10.0,
+				&tri_shape,
+				&Pose::IDENTITY,
+			)
+			.is_none()
+		);
+	}
+
+	#[test]
+	fn static_mesh_bvh_slab_sweep_matches_brute_force() {
+		let mesh = make_terrain_mesh();
+		let mesh_shape = Shape::StaticMesh(Arc::clone(&mesh));
+		let mesh_pose = Pose::from_position(Vec3::new(0.5, -0.2, -0.3));
+		let all_aabb = mesh.bounds().expanded(Vec3::splat(10.0));
+		let mut all_tris = Vec::new();
+		mesh.query_triangles(&all_aabb, |t| all_tris.push(*t));
+
+		let shapes = [
+			Shape::Sphere { radius: 0.4 },
+			Shape::Capsule {
+				radius: 0.3,
+				height: 0.8,
+			},
+			Shape::Box {
+				half_extents: Vec3::splat(0.35),
+			},
+			Shape::convex_hull(vec![
+				Vec3::new(0.0, 0.4, 0.0),
+				Vec3::new(-0.4, -0.4, 0.4),
+				Vec3::new(0.4, -0.4, 0.4),
+				Vec3::new(0.0, -0.4, -0.4),
+			]),
+		];
+
+		for shape in &shapes {
+			for &(x, z) in &[(-2.5_f32, -1.5_f32), (0.0, 0.0), (2.2, 1.8), (15.0, 15.0)] {
+				let start = Pose::from_position(Vec3::new(x, 8.0, z));
+				let bvh_hit = NarrowPhase::sweep_shape(shape, &start, Vec3::NEG_Y, 20.0, &mesh_shape, &mesh_pose);
+				let mut brute_best: Option<SweepHit> = None;
+				for tri in &all_tris {
+					if let Some(h) =
+						NarrowPhase::sweep_shape(shape, &start, Vec3::NEG_Y, 20.0, &Shape::Triangle(*tri), &mesh_pose)
+						&& brute_best.is_none_or(|b| h.distance < b.distance)
+					{
+						brute_best = Some(h);
+					}
+				}
+				match (bvh_hit, brute_best) {
+					(Some(a), Some(b)) => {
+						assert!(
+							(a.distance - b.distance).abs() < 2e-3,
+							"BVH vs brute mismatch: bvh={} brute={}",
+							a.distance,
+							b.distance
+						);
+					}
+					(None, None) => {}
+					(a, b) => panic!("BVH vs brute hit mismatch: bvh={a:?} brute={b:?}"),
+				}
+			}
+		}
+	}
+}

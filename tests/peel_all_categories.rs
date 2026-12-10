@@ -2096,7 +2096,7 @@ fn run_cat_perf(out: &mut Vec<Value>) {
 		add_ground(&mut w, 50.0);
 		for i in 0..320 {
 			w.create_body(BodyDesc {
-				pose: Pose::from_position(Vec3::new((i % 20 - 10) as f32 * 2.0, 1.0, (i / 20 - 8) as f32 * 2.0)),
+				pose: Pose::from_position(Vec3::new(((i % 20) as f32 - 10.0) * 2.0, 1.0, ((i / 20) as f32 - 8.0) * 2.0)),
 				shape: cross.clone(),
 				body_type: BodyType::Dynamic,
 				mass: 1.0,
@@ -2118,9 +2118,9 @@ fn run_cat_perf(out: &mut Vec<Value>) {
 		for i in 0..320 {
 			w.create_body(BodyDesc {
 				pose: Pose::from_position(Vec3::new(
-					(i % 10 - 5) as f32 * 1.15,
+					((i % 10) as f32 - 5.0) * 1.15,
 					1.0 + (i / 100) as f32 * 0.5,
-					((i / 10) % 10 - 5) as f32 * 1.15,
+					(((i / 10) % 10) as f32 - 5.0) * 1.15,
 				)),
 				shape: cross.clone(),
 				body_type: BodyType::Dynamic,
@@ -2365,7 +2365,7 @@ fn run_cat_perf(out: &mut Vec<Value>) {
 			if do_ray {
 				for r in 0..200 {
 					let _ = w.raycast(
-						Vec3::new((r % 20 - 10) as f32, 30.0, (r / 20 - 5) as f32),
+						Vec3::new((r % 20) as f32 - 10.0, 30.0, (r / 20) as f32 - 5.0),
 						Vec3::NEG_Y,
 						100.0,
 						u32::MAX,
@@ -2684,9 +2684,9 @@ fn run_cat_queries(out: &mut Vec<Value>) {
 			for i in 0..1000 {
 				w.create_body(BodyDesc {
 					pose: Pose::from_position(Vec3::new(
-						(i % 10 - 5) as f32 * 2.0,
+						((i % 10) as f32 - 5.0) * 2.0,
 						(i / 100) as f32 * 2.0,
-						((i / 10) % 10 - 5) as f32 * 2.0,
+						(((i / 10) % 10) as f32 - 5.0) * 2.0,
 					)),
 					shape: Shape::Sphere { radius: 0.5 },
 					body_type: BodyType::Dynamic,
@@ -2867,9 +2867,9 @@ fn run_cat_misc(out: &mut Vec<Value>) {
 		for i in 0..nbox {
 			w.create_body(BodyDesc {
 				pose: Pose::from_position(Vec3::new(
-					(i % 20 - 10) as f32 * 1.2,
+					((i % 20) as f32 - 10.0) * 1.2,
 					8.0 + (i / 200) as f32 * 1.5,
-					((i / 20) % 10 - 5) as f32 * 1.2,
+					(((i / 20) % 10) as f32 - 5.0) * 1.2,
 				)),
 				shape: Shape::Box {
 					half_extents: Vec3::splat(0.4),
@@ -2898,7 +2898,7 @@ fn run_cat_misc(out: &mut Vec<Value>) {
 		for i in 0..nk {
 			ks.push(
 				w.create_body(BodyDesc {
-					pose: Pose::from_position(Vec3::new((i % 8 - 4) as f32 * sp, 1.0, (i / 8 - 4) as f32 * sp)),
+					pose: Pose::from_position(Vec3::new(((i % 8) as f32 - 4.0) * sp, 1.0, ((i / 8) as f32 - 4.0) * sp)),
 					shape: Shape::Box {
 						half_extents: Vec3::splat(0.5),
 					},
@@ -2911,9 +2911,9 @@ fn run_cat_misc(out: &mut Vec<Value>) {
 		for i in 0..ndyn {
 			w.create_body(BodyDesc {
 				pose: Pose::from_position(Vec3::new(
-					(i % 8 - 4) as f32 * 1.2,
+					((i % 8) as f32 - 4.0) * 1.2,
 					3.0 + (i / 64) as f32 * 1.2,
-					((i / 8) % 8 - 4) as f32 * 1.2,
+					(((i / 8) % 8) as f32 - 4.0) * 1.2,
 				)),
 				shape: Shape::Box {
 					half_extents: Vec3::splat(0.5),
@@ -2926,7 +2926,7 @@ fn run_cat_misc(out: &mut Vec<Value>) {
 		}
 		for i in 0..nstat {
 			w.create_body(BodyDesc {
-				pose: Pose::from_position(Vec3::new((i % 8 - 4) as f32 * 1.5, 1.0, (i / 8 - 4) as f32 * 1.5)),
+				pose: Pose::from_position(Vec3::new(((i % 8) as f32 - 4.0) * 1.5, 1.0, ((i / 8) as f32 - 4.0) * 1.5)),
 				shape: Shape::Box {
 					half_extents: Vec3::splat(0.5),
 				},
@@ -2942,7 +2942,7 @@ fn run_cat_misc(out: &mut Vec<Value>) {
 				w.body_mut(kid)
 					.unwrap()
 					.move_kinematic_to(
-						&Pose::from_position(Vec3::new((i % 8 - 4) as f32 * sp + dx, 1.0, (i / 8 - 4) as f32 * sp)),
+						&Pose::from_position(Vec3::new(((i % 8) as f32 - 4.0) * sp + dx, 1.0, ((i / 8) as f32 - 4.0) * sp)),
 						1.0 / 60.0,
 					)
 					.unwrap();
@@ -3175,71 +3175,109 @@ fn run_cat_misc(out: &mut Vec<Value>) {
 	}
 }
 
+fn validate_peel_results(out: &[Value]) {
+	assert!(!out.is_empty(), "PEEL runner produced zero test entries");
+	for entry in out {
+		let id = entry["id"].as_str().expect("PEEL entry must have string id");
+		let avg_ms = entry["avg_ms"].as_f64().expect("avg_ms must be f64");
+		let p95_ms = entry["p95_ms"].as_f64().expect("p95_ms must be f64");
+		let max_ms = entry["max_ms"].as_f64().expect("max_ms must be f64");
+		let raw_val = entry["raw_val"].as_f64().expect("raw_val must be f64");
+		assert!(avg_ms.is_finite() && avg_ms >= 0.0, "{id}: invalid avg_ms={avg_ms}");
+		assert!(p95_ms.is_finite() && p95_ms >= 0.0, "{id}: invalid p95_ms={p95_ms}");
+		assert!(max_ms.is_finite() && max_ms + 1e-6 >= avg_ms, "{id}: max_ms={max_ms} < avg_ms={avg_ms}");
+		assert!(raw_val.is_finite(), "{id}: non-finite raw_val={raw_val}");
+		match id {
+			"PlanetsideBulletRays" => assert_eq!(raw_val as usize, 4096, "{id}: expected 4096 hits"),
+			"SceneCapsuleSweepVsStaticMeshes_KP" | "SceneSphereSweepVsStaticMeshes_KP" => {
+				assert_eq!(raw_val as usize, 512, "{id}: expected 512 hits");
+			}
+			"SweepAccuracy" | "SweepAccuracy2" => assert!(raw_val > 10.0, "{id}: unexpected raw_val={raw_val}"),
+			_ => {}
+		}
+	}
+}
+
 #[test]
-#[ignore]
+fn peel_all_categories_smoke_invariants() {
+	let mut out = Vec::new();
+	run_cat_misc(&mut out);
+	validate_peel_results(&out);
+	assert!(out.len() >= 10, "expected misc PEEL categories to run at least 10 tests");
+}
+
+#[test]
+#[ignore = "Benchmark JSON runner for PEEL CCD category"]
 fn run_baryon_peel_ccd() {
 	let mut out = Vec::new();
 	run_cat_ccd(&mut out);
+	validate_peel_results(&out);
 	write_json("docs/peel_ccd_baryon.json", &out);
 	println!("PEEL ccd Baryon done ({} tests)", out.len());
 }
 
 #[test]
-#[ignore]
+#[ignore = "Benchmark JSON runner for PEEL Behavior category"]
 fn run_baryon_peel_behavior() {
 	let mut out = Vec::new();
 	run_cat_behavior(&mut out);
+	validate_peel_results(&out);
 	write_json("docs/peel_behavior_baryon.json", &out);
 	println!("PEEL behavior Baryon done ({} tests)", out.len());
 }
 
 #[test]
-#[ignore]
+#[ignore = "Benchmark JSON runner for PEEL Contact category"]
 fn run_baryon_peel_contact() {
 	let mut out = Vec::new();
 	run_cat_contact(&mut out);
+	validate_peel_results(&out);
 	write_json("docs/peel_contact_baryon.json", &out);
 	println!("PEEL contact Baryon done ({} tests)", out.len());
 }
 
 #[test]
-#[ignore]
+#[ignore = "Benchmark JSON runner for PEEL Joints category"]
 fn run_baryon_peel_joints() {
 	let mut out = Vec::new();
 	run_cat_joints(&mut out);
+	validate_peel_results(&out);
 	write_json("docs/peel_joints_baryon.json", &out);
 	println!("PEEL joints Baryon done ({} tests)", out.len());
 }
 
 #[test]
-#[ignore]
+#[ignore = "Benchmark JSON runner for PEEL Perf category"]
 fn run_baryon_peel_perf() {
 	let mut out = Vec::new();
 	run_cat_perf(&mut out);
+	validate_peel_results(&out);
 	write_json("docs/peel_perf_baryon.json", &out);
 	println!("PEEL perf Baryon done ({} tests)", out.len());
 }
 
 #[test]
-#[ignore]
+#[ignore = "Benchmark JSON runner for PEEL Queries category"]
 fn run_baryon_peel_queries() {
 	let mut out = Vec::new();
 	run_cat_queries(&mut out);
+	validate_peel_results(&out);
 	write_json("docs/peel_queries_baryon.json", &out);
 	println!("PEEL queries Baryon done ({} tests)", out.len());
 }
 
 #[test]
-#[ignore]
+#[ignore = "Benchmark JSON runner for PEEL Misc category"]
 fn run_baryon_peel_misc() {
 	let mut out = Vec::new();
 	run_cat_misc(&mut out);
+	validate_peel_results(&out);
 	write_json("docs/peel_misc_baryon.json", &out);
 	println!("PEEL misc Baryon done ({} tests)", out.len());
 }
 
 #[test]
-#[ignore]
+#[ignore = "Benchmark JSON runner for all 181 PEEL categories"]
 fn run_baryon_peel_all_182() {
 	let mut out = Vec::new();
 	run_cat_ccd(&mut out);
@@ -3249,6 +3287,8 @@ fn run_baryon_peel_all_182() {
 	run_cat_perf(&mut out);
 	run_cat_queries(&mut out);
 	run_cat_misc(&mut out);
+	validate_peel_results(&out);
+	assert_eq!(out.len(), 181, "expected all 181 PEEL tests");
 	write_json("docs/peel_all_baryon.json", &out);
 	println!("PEEL ALL Baryon done ({} tests)", out.len());
 }

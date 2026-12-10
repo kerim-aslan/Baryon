@@ -75,6 +75,55 @@ fn flatten_compound_local<'a>(shape: &'a Shape, local_pose: Pose, out: &mut Vec<
 	}
 }
 
+/// Smallest half-thickness of a convex shape, used as a tunneling-safe penetration budget.
+#[inline]
+fn min_half_thickness(shape: &Shape) -> f32 {
+	shape.compute_local_aabb().half_extents().min_element().max(0.0)
+}
+
+/// For a pair already touching at `t = 0`, returns a clamped time of impact when the
+/// closing motion along the contact normal over the remaining step would exceed a
+/// penetration budget (half the thinner shape's thickness, floored at `LINEAR_SLOP`).
+/// Returns `None` when the discrete solver can safely handle the contact.
+#[inline]
+fn initial_touch_limit(
+	(sa, pose_a, r_max_a, ang_a): (&Shape, &Pose, f32, Vec3),
+	(sb, pose_b, r_max_b, ang_b): (&Shape, &Pose, f32, Vec3),
+	rel_lin: Vec3,
+	(dist, p_a, p_b): (f32, Vec3, Vec3),
+	max_closing: f32,
+	time_of_impact: f32,
+) -> Option<f32> {
+	let budget = (0.5 * min_half_thickness(sa).min(min_half_thickness(sb))).max(PhysicsConstants::LINEAR_SLOP);
+	// Cheap upper bound first: resting or slowly moving bodies never pay for EPA.
+	if max_closing * time_of_impact <= budget {
+		return None;
+	}
+	// Normal pointing from A to B, plus current penetration depth.
+	let (normal_ab, pen0) = match NarrowPhase::gjk(sa, pose_a, sb, pose_b) {
+		Some(simplex) => {
+			let info = NarrowPhase::epa(&simplex, sa, pose_a, sb, pose_b);
+			if info.has_collision && info.normal.is_finite() {
+				(info.normal, info.penetration.max(0.0))
+			} else {
+				(try_normalize_vec3(p_b - p_a)?, 0.0)
+			}
+		}
+		None => (try_normalize_vec3(p_b - p_a)?, -dist),
+	};
+	let lin_closing = rel_lin.dot(normal_ab);
+	let rot_closing = ang_a.cross(normal_ab).length() * r_max_a + ang_b.cross(normal_ab).length() * r_max_b;
+	let closing = lin_closing + rot_closing;
+	if closing <= 1e-4 || lin_closing <= 0.0 {
+		return None;
+	}
+	let room = (budget - pen0).max(0.0);
+	if closing * time_of_impact <= room {
+		return None;
+	}
+	Some((room / closing).min(time_of_impact))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_ccd_update(
 	h: BodyHandle,
@@ -241,6 +290,22 @@ fn compute_ccd_update(
 					let target_slop = 0.5 * PhysicsConstants::LINEAR_SLOP;
 					if dist <= target_slop {
 						if iter == 0 {
+							// Already touching at the start of the step. The discrete solver
+							// handles normal contact, but once a hit leaves large residual
+							// closing motion (e.g. an off-center corner impact that spins the
+							// body), the post-solve integration would carry the body straight
+							// through a thin obstacle. Bound that motion by a penetration budget.
+							if let Some(t) = initial_touch_limit(
+								(sa, &cur_pose_a, r_max_a, eff_ang_a),
+								(sb, &cur_pose_b, r_max_b, eff_ang_b),
+								rel_lin,
+								(dist, p_a, p_b),
+								max_closing,
+								time_of_impact,
+							) {
+								time_of_impact = t;
+								has_collision = true;
+							}
 							break;
 						}
 						let touch_speed = last_total_closing.max(1e-3);

@@ -666,6 +666,108 @@ pub(super) fn solve_contact_position_ngs(m: &ContactManifold, bodies: &mut [Solv
 	}
 }
 
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use baryon_collision::ContactPoint;
+	use baryon_core::{BodyHandle, BodyState, BodyType, Material, Motion};
+
+	fn make_solver_body(pos: Vec3, vel: Vec3, is_dynamic: bool) -> SolverBody {
+		let mass_props = MassProps::default();
+		let mut state = BodyState {
+			body_type: if is_dynamic {
+				BodyType::Dynamic
+			} else {
+				BodyType::Static
+			},
+			..BodyState::default()
+		};
+		state.set_sleeping(false);
+		let mut motion = Motion::default();
+		motion.linear_velocity = vel;
+		let material = Material {
+			friction: 0.5,
+			restitution: 0.0,
+			rolling_friction: 0.0,
+		};
+		SolverBody::from_components(
+			BodyHandle::default(),
+			&Pose::from_position(pos),
+			&motion,
+			&mass_props,
+			&material,
+			&state,
+		)
+	}
+
+	#[test]
+	fn prestep_contact_speculative_zeros_warm_start_and_computes_tangent_fallback() {
+		let ba = make_solver_body(Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, -5.0, 0.0), true);
+		let bb = make_solver_body(Vec3::ZERO, Vec3::ZERO, false);
+
+		let mut m = ContactManifold::new(BodyHandle::default(), BodyHandle::default());
+		m.normal = Vec3::Y;
+		m.penetration = -0.02;
+		m.tangent1 = Vec3::ZERO;
+		m.tangent2 = Vec3::ZERO;
+		m.friction_override = Some(0.8);
+		m.restitution_override = Some(0.25);
+		m.add_contact(ContactPoint {
+			world_position: Vec3::new(0.0, 0.5, 0.0),
+			local_point_a: Vec3::new(0.0, -0.5, 0.0),
+			local_point_b: Vec3::new(0.0, 0.5, 0.0),
+			penetration: -0.02, // speculative gap
+			normal_impulse: 9.0,
+			tangent_impulse1: 2.0,
+			tangent_impulse2: -1.0,
+			..Default::default()
+		});
+
+		let pm = prestep_contact(&m, 0, 0, 1, &ba, &bb, 60.0);
+		assert!((pm.friction - 0.8).abs() < 1e-6);
+		assert!((pm.tangent1.length() - 1.0).abs() < 1e-4);
+		assert!((pm.tangent2.length() - 1.0).abs() < 1e-4);
+		assert!(pm.tangent1.dot(pm.normal).abs() < 1e-4);
+		assert_eq!(pm.points[0].normal_impulse, 0.0, "speculative contact must not warm-start");
+		assert_eq!(pm.points[0].tangent_impulse1, 0.0);
+		assert!(pm.points[0].normal_mass > 0.0);
+	}
+
+	#[test]
+	fn solve_contact_velocity_stops_approaching_body_and_clamps_friction() {
+		let mut bodies = [
+			make_solver_body(Vec3::new(0.0, 0.98, 0.0), Vec3::new(4.0, -6.0, 0.0), true),
+			make_solver_body(Vec3::ZERO, Vec3::ZERO, false),
+		];
+		let mut m = ContactManifold::new(BodyHandle::default(), BodyHandle::default());
+		m.normal = Vec3::Y;
+		m.penetration = 0.02;
+		m.compute_tangents();
+		m.add_contact(ContactPoint {
+			world_position: Vec3::new(0.0, 0.5, 0.0),
+			local_point_a: Vec3::new(0.0, -0.48, 0.0),
+			local_point_b: Vec3::new(0.0, 0.5, 0.0),
+			penetration: 0.02,
+			..Default::default()
+		});
+
+		let mut pm = prestep_contact(&m, 0, 0, 1, &bodies[0], &bodies[1], 60.0);
+		for _ in 0..8 {
+			solve_contact_velocity(&mut pm, &mut bodies, true);
+		}
+		assert!(bodies[0].linear_velocity.y >= -1e-3, "downward velocity must be arrested");
+		assert!(bodies[0].linear_velocity.x < 4.0, "friction must decelerate sliding velocity");
+		assert!(pm.points[0].normal_impulse > 0.0);
+		let tang_mag = pm.points[0].tangent_impulse1.hypot(pm.points[0].tangent_impulse2);
+		assert!(
+			tang_mag <= pm.friction * pm.points[0].normal_impulse + 1e-3,
+			"Coulomb friction cone violated: {tang_mag} > {} * {}",
+			pm.friction,
+			pm.points[0].normal_impulse
+		);
+	}
+}
+
 #[cfg(feature = "parallel")]
 #[inline]
 pub(super) fn solve_contact_position_ngs_split(

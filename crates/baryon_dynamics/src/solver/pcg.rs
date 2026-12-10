@@ -679,3 +679,120 @@ pub(super) fn solve_distance_position_pcg(
 		b.apply_ngs(scratch.f_acc[bi], scratch.tau_acc[bi]);
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::joint::JointCommon;
+	use baryon_core::{BodyHandle, BodyState, BodyType, MassProps, Material, Motion};
+	use baryon_math::Pose;
+
+	fn make_body(pos: Vec3, vel: Vec3, is_dynamic: bool) -> SolverBody {
+		let mass_props = MassProps::default();
+		let mut state = BodyState {
+			body_type: if is_dynamic {
+				BodyType::Dynamic
+			} else {
+				BodyType::Static
+			},
+			..BodyState::default()
+		};
+		state.set_sleeping(false);
+		let mut motion = Motion::default();
+		motion.linear_velocity = vel;
+		SolverBody::from_components(
+			BodyHandle::default(),
+			&Pose::from_position(pos),
+			&motion,
+			&mass_props,
+			&Material::default(),
+			&state,
+		)
+	}
+
+	fn ball_socket_joint(anchor_a: Vec3, anchor_b: Vec3) -> (JointHandle, Joint) {
+		(
+			JointHandle::default(),
+			Joint {
+				common: JointCommon::new(BodyHandle::default(), BodyHandle::default(), anchor_a, anchor_b),
+				kind: JointKind::BallSocket {
+					acc_impulse_linear: Vec3::ZERO,
+				},
+			},
+		)
+	}
+
+	fn distance_joint(anchor_a: Vec3, anchor_b: Vec3, target_distance: f32) -> (JointHandle, Joint) {
+		(
+			JointHandle::default(),
+			Joint {
+				common: JointCommon::new(BodyHandle::default(), BodyHandle::default(), anchor_a, anchor_b),
+				kind: JointKind::Distance {
+					target_distance,
+					stiffness: 1.0,
+					damping: 0.0,
+					accumulated_impulse: 0.0,
+				},
+			},
+		)
+	}
+
+	#[test]
+	fn pcg_ball_socket_velocity_and_position_converge_on_chain() {
+		// 3-body chain: body 0 static anchor, body 1 & body 2 dynamic links.
+		let mut bodies = vec![
+			make_body(Vec3::ZERO, Vec3::ZERO, false),
+			make_body(Vec3::new(0.0, -1.2, 0.0), Vec3::new(3.0, -4.0, 0.0), true),
+			make_body(Vec3::new(0.0, -2.5, 0.0), Vec3::new(-2.0, -5.0, 0.0), true),
+		];
+		let mut joints = vec![
+			ball_socket_joint(Vec3::ZERO, Vec3::new(0.0, 0.5, 0.0)),
+			ball_socket_joint(Vec3::new(0.0, -0.5, 0.0), Vec3::new(0.0, 0.5, 0.0)),
+		];
+		let indices = [(0usize, 1usize), (1usize, 2usize)];
+		let mut scratch = PcgScratch::default();
+
+		solve_ball_socket_velocity_pcg(&mut joints, &indices, &mut bodies, &mut scratch);
+		// Relative anchor velocity at joint 0 should be near zero after PCG solve.
+		let r1 = bodies[1].pose.orientation * Vec3::new(0.0, 0.5, 0.0);
+		let v_anchor1 = bodies[1].linear_velocity + bodies[1].angular_velocity.cross(r1);
+		assert!(v_anchor1.length() < 1e-2, "anchor 0 velocity error too high: {:?}", v_anchor1);
+
+		// Position PCG reduces anchor separation strictly.
+		let err0_before = (bodies[0].pose.position - (bodies[1].pose.position + r1)).length();
+		solve_ball_socket_position_pcg(&joints, &indices, &mut bodies, &mut scratch);
+		let r1_after = bodies[1].pose.orientation * Vec3::new(0.0, 0.5, 0.0);
+		let err0_after = (bodies[0].pose.position - (bodies[1].pose.position + r1_after)).length();
+		assert!(err0_after < err0_before, "PCG position error did not decrease: {err0_before} -> {err0_after}");
+		assert!(bodies.iter().all(|b| b.pose.position.is_finite()));
+	}
+
+	#[test]
+	fn pcg_distance_velocity_and_position_converge_and_skip_disabled() {
+		let mut bodies = vec![
+			make_body(Vec3::ZERO, Vec3::ZERO, false),
+			make_body(Vec3::new(0.0, -2.5, 0.0), Vec3::new(0.0, -6.0, 0.0), true),
+		];
+		let mut joints = vec![distance_joint(Vec3::ZERO, Vec3::ZERO, 2.0)];
+		let indices = [(0usize, 1usize)];
+		let mut scratch = PcgScratch::default();
+
+		solve_distance_velocity_pcg(&mut joints, &indices, &mut bodies, &mut scratch);
+		assert!(
+			bodies[1].linear_velocity.y.abs() < 1e-2,
+			"radial velocity along rod should be eliminated, got {:?}",
+			bodies[1].linear_velocity
+		);
+
+		let dist_before = (bodies[1].pose.position - bodies[0].pose.position).length();
+		solve_distance_position_pcg(&joints, &indices, &mut bodies, &mut scratch);
+		let dist_after = (bodies[1].pose.position - bodies[0].pose.position).length();
+		assert!((dist_after - 2.0).abs() < (dist_before - 2.0).abs());
+
+		// Disabled joint must not modify body velocity.
+		joints[0].1.common.is_enabled = false;
+		bodies[1].linear_velocity = Vec3::new(0.0, -3.0, 0.0);
+		solve_distance_velocity_pcg(&mut joints, &indices, &mut bodies, &mut scratch);
+		assert_eq!(bodies[1].linear_velocity, Vec3::new(0.0, -3.0, 0.0));
+	}
+}

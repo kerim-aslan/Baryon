@@ -199,3 +199,27 @@ impl Mul<Vec4> for Mat4 {
 		self.mul_vec4(rhs)
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::{Quat, Vec3};
+
+	#[test]
+	fn mat4_trs_composition_point_and_vector_transforms() {
+		let rot = Quat::from_rotation_y(core::f32::consts::FRAC_PI_2);
+		let tr = Vec3::new(3.0, -2.0, 5.0);
+		let m = Mat4::from_rotation_translation(rot, tr);
+		assert!(m.is_finite());
+
+		let p = m.transform_point3(Vec3::X);
+		assert!((p - (Vec3::NEG_Z + tr)).length() < 1e-5);
+
+		let v = m.transform_vector3(Vec3::X);
+		assert!((v - Vec3::NEG_Z).length() < 1e-5);
+
+		let composed = Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0)) * Mat4::IDENTITY;
+		assert!((composed.transform_point3(Vec3::ZERO) - Vec3::new(1.0, 2.0, 3.0)).length() < 1e-5);
+		assert!(!Mat4::from_translation(Vec3::splat(f32::NAN)).is_finite());
+	}
+}

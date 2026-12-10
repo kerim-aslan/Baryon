@@ -409,3 +409,67 @@ pub(super) fn solve_single_island_positions_ngs(
 	bump.reset();
 	work.scratch_bump = bump;
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::solver::types::SolverBody;
+	use baryon_collision::ContactPoint;
+	use baryon_core::{BodyHandle, BodyState, BodyType, MassProps, Material, Motion};
+	use baryon_math::{Pose, Vec3};
+
+	fn make_work_with_penetration(pen: f32) -> (IslandWork, Vec<ContactManifold>) {
+		let mut work = IslandWork::default();
+		let dyn_body = SolverBody::from_components(
+			BodyHandle::default(),
+			&Pose::from_position(Vec3::new(0.0, 1.0 - pen, 0.0)),
+			&Motion::default(),
+			&MassProps::default(),
+			&Material::default(),
+			&BodyState::default(),
+		);
+		let static_body = SolverBody::from_components(
+			BodyHandle::default(),
+			&Pose::IDENTITY,
+			&Motion::default(),
+			&MassProps::default(),
+			&Material::default(),
+			&BodyState {
+				body_type: BodyType::Static,
+				..BodyState::default()
+			},
+		);
+		work.bodies.push(dyn_body);
+		work.bodies.push(static_body);
+		work.manifold_indices.push((0, 1));
+		work.manifold_store_indices.push(0);
+
+		let mut m = ContactManifold::new(BodyHandle::default(), BodyHandle::default());
+		m.normal = Vec3::Y;
+		m.penetration = pen;
+		m.compute_tangents();
+		m.add_contact(ContactPoint {
+			world_position: Vec3::new(0.0, 0.5, 0.0),
+			local_point_a: Vec3::new(0.0, -0.5, 0.0),
+			local_point_b: Vec3::new(0.0, 0.5, 0.0),
+			penetration: pen,
+			..Default::default()
+		});
+		(work, vec![m])
+	}
+
+	#[test]
+	fn island_ngs_reduces_penetration_and_is_deterministic_across_threads() {
+		let (mut w1, manifolds) = make_work_with_penetration(0.15);
+		let (mut w4, _) = make_work_with_penetration(0.15);
+		let y_before = w1.bodies[0].pose.position.y;
+
+		solve_single_island_positions_ngs(&mut w1, &manifolds, 1.0 / 60.0, 6, 1);
+		solve_single_island_positions_ngs(&mut w4, &manifolds, 1.0 / 60.0, 6, 4);
+
+		assert!(w1.bodies[0].pose.position.y > y_before + 0.05, "NGS must push penetrating box up");
+		assert!(w1.bodies[0].pose.position.is_finite());
+		assert_eq!(w1.bodies[0].pose.position.to_array(), w4.bodies[0].pose.position.to_array());
+		assert_eq!(w1.bodies[1].pose.position, Vec3::ZERO, "static body must not move");
+	}
+}

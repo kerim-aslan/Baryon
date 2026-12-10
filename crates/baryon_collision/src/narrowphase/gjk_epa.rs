@@ -818,3 +818,159 @@ fn compute_epa_contact_info(
 		contact_point,
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::shape::Triangle;
+	use baryon_math::Quat;
+
+	fn unit_box() -> Shape {
+		Shape::Box {
+			half_extents: Vec3::splat(0.5),
+		}
+	}
+
+	fn unit_tetrahedron() -> Shape {
+		Shape::convex_hull(vec![
+			Vec3::new(0.0, 1.0, 0.0),
+			Vec3::new(-1.0, -1.0, 1.0),
+			Vec3::new(1.0, -1.0, 1.0),
+			Vec3::new(0.0, -1.0, -1.0),
+		])
+	}
+
+	#[test]
+	fn gjk_separated_and_overlapping_primitives() {
+		let box_a = unit_box();
+		let sphere = Shape::Sphere { radius: 0.5 };
+		let capsule = Shape::Capsule {
+			radius: 0.3,
+			height: 1.0,
+		};
+		let cyl = Shape::Cylinder {
+			radius: 0.4,
+			half_height: 0.5,
+		};
+		let cone = Shape::Cone {
+			radius: 0.5,
+			height: 1.0,
+		};
+		let hull = unit_tetrahedron();
+		let tri = Shape::Triangle(Triangle::new(
+			Vec3::new(-1.0, 0.0, -1.0),
+			Vec3::new(1.0, 0.0, -1.0),
+			Vec3::new(0.0, 0.0, 1.0),
+		));
+
+		let origin = Pose::IDENTITY;
+		let far = Pose::from_position(Vec3::new(5.0, 0.0, 0.0));
+		let near = Pose::from_position(Vec3::new(0.4, 0.0, 0.0));
+
+		for other in [&box_a, &sphere, &capsule, &cyl, &cone, &hull, &tri] {
+			assert!(NarrowPhase::gjk(&box_a, &origin, other, &far).is_none());
+			assert!(NarrowPhase::gjk(&box_a, &origin, other, &near).is_some());
+			assert!(NarrowPhase::gjk(&box_a, &origin, other, &origin).is_some());
+		}
+	}
+
+	#[test]
+	fn gjk_distance_sphere_and_capsule_accuracy() {
+		let sa = Shape::Sphere { radius: 0.5 };
+		let sb = Shape::Sphere { radius: 1.0 };
+		let (dist, pa, pb) = NarrowPhase::gjk_distance(
+			&sa,
+			&Pose::from_position(Vec3::ZERO),
+			&sb,
+			&Pose::from_position(Vec3::new(4.0, 0.0, 0.0)),
+		);
+		assert!((dist - 2.5).abs() < 1e-4, "expected 2.5, got {dist}");
+		assert!((pa - Vec3::new(0.5, 0.0, 0.0)).length() < 1e-4);
+		assert!((pb - Vec3::new(3.0, 0.0, 0.0)).length() < 1e-4);
+
+		let cap = Shape::Capsule {
+			radius: 0.25,
+			height: 1.0,
+		};
+		let tri = Shape::Triangle(Triangle::new(
+			Vec3::new(-2.0, 0.0, -2.0),
+			Vec3::new(2.0, 0.0, -2.0),
+			Vec3::new(0.0, 0.0, 2.0),
+		));
+		let (d_ct, p_cap, p_tri) = NarrowPhase::gjk_distance(
+			&cap,
+			&Pose::from_position(Vec3::new(0.0, 2.0, 0.0)),
+			&tri,
+			&Pose::IDENTITY,
+		);
+		// Bottom hemisphere is at y = 2.0 - 0.5 - 0.25 = 1.25 above plane y = 0.
+		assert!((d_ct - 1.25).abs() < 1e-3, "expected 1.25, got {d_ct}");
+		assert!(p_cap.is_finite() && p_tri.is_finite());
+	}
+
+	#[test]
+	fn gjk_distance_sat_box_box_separated_rotated_and_high_aspect() {
+		let small = Shape::Box {
+			half_extents: Vec3::splat(0.25),
+		};
+		let wall = Shape::Box {
+			half_extents: Vec3::new(0.02, 50.0, 200.0),
+		};
+		let wall_pose = Pose::new(Vec3::new(5.0, 0.0, 0.0), Quat::from_rotation_y(-0.5));
+		let small_pose = Pose::from_position(Vec3::new(-5.0, 0.0, 0.0));
+
+		let (dist, pa, pb) = NarrowPhase::gjk_distance(&small, &small_pose, &wall, &wall_pose);
+		assert!(dist > 5.0 && dist.is_finite(), "unexpected high-aspect dist={dist}");
+		assert!(pa.is_finite() && pb.is_finite());
+		assert!((pa - pb).length() >= dist - 1e-3);
+
+		// Axis-aligned separated boxes: exact distance 2.0.
+		let b = unit_box();
+		let (d_aa, p1, p2) = NarrowPhase::gjk_distance(
+			&b,
+			&Pose::IDENTITY,
+			&b,
+			&Pose::from_position(Vec3::new(3.0, 0.0, 0.0)),
+		);
+		assert!((d_aa - 2.0).abs() < 1e-4, "expected 2.0, got {d_aa}");
+		assert!((p1.x - 0.5).abs() < 1e-4 && (p2.x - 2.5).abs() < 1e-4);
+
+		// Penetrating boxes must return dist == 0.0 and finite witness points.
+		let (d_pen, pp_a, pp_b) = NarrowPhase::gjk_distance(
+			&b,
+			&Pose::IDENTITY,
+			&b,
+			&Pose::from_position(Vec3::new(0.5, 0.0, 0.0)),
+		);
+		assert_eq!(d_pen, 0.0);
+		assert!(pp_a.is_finite() && pp_b.is_finite());
+	}
+
+	#[test]
+	fn epa_penetration_depth_and_normal_direction_a_to_b() {
+		let b = unit_box();
+		let pose_a = Pose::IDENTITY;
+		let pose_b = Pose::from_position(Vec3::new(0.7, 0.0, 0.0));
+		let simplex = NarrowPhase::gjk(&b, &pose_a, &b, &pose_b).expect("boxes should overlap");
+		let info = NarrowPhase::epa(&simplex, &b, &pose_a, &b, &pose_b);
+		assert!(info.has_collision);
+		assert!((info.penetration - 0.3).abs() < 2e-2, "expected ~0.3, got {}", info.penetration);
+		// EPA normal points A -> B (+X).
+		assert!(info.normal.x > 0.9, "expected normal A->B (+X), got {:?}", info.normal);
+		assert!(info.contact_point.is_finite());
+
+		// Coincident centers (origin on interior) must not produce NaN or zero normal.
+		let simplex_coinc = NarrowPhase::gjk(&b, &pose_a, &b, &pose_a).expect("coincident boxes overlap");
+		let info_coinc = NarrowPhase::epa(&simplex_coinc, &b, &pose_a, &b, &pose_a);
+		assert!(info_coinc.has_collision);
+		assert!(info_coinc.normal.is_finite() && (info_coinc.normal.length() - 1.0).abs() < 1e-3);
+		assert!(info_coinc.penetration.is_finite() && info_coinc.penetration > 0.5);
+
+		// ConvexHull vs Box overlap.
+		let hull = unit_tetrahedron();
+		let hull_pose = Pose::from_position(Vec3::new(0.0, 0.6, 0.0));
+		let s_hb = NarrowPhase::gjk(&hull, &hull_pose, &b, &pose_a).expect("hull-box should overlap");
+		let e_hb = NarrowPhase::epa(&s_hb, &hull, &hull_pose, &b, &pose_a);
+		assert!(e_hb.has_collision && e_hb.penetration > 0.0 && e_hb.normal.is_finite());
+	}
+}

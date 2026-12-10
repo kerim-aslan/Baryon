@@ -164,3 +164,95 @@ pub fn solve_sym3(k: Mat3, rhs: Vec3) -> Vec3 {
 	}
 	Vec3::from_array(out)
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn safe_normalize_and_div_reject_zero_and_non_finite() {
+		assert!(try_normalize_vec3(Vec3::ZERO).is_none());
+		assert!(try_normalize_vec3(Vec3::splat(f32::NAN)).is_none());
+		assert!(try_normalize_vec3(Vec3::new(f32::INFINITY, 0.0, 0.0)).is_none());
+		let u = try_normalize_vec3(Vec3::new(3.0, 4.0, 0.0)).unwrap();
+		assert!((u.length() - 1.0).abs() < 1e-6);
+
+		assert!(try_normalize_quat(Quat::from_xyzw(0.0, 0.0, 0.0, 0.0)).is_none());
+		assert!(try_normalize_quat(Quat::from_xyzw(f32::NAN, 0.0, 0.0, 1.0)).is_none());
+		assert!(try_normalize_quat(Quat::from_xyzw(0.0, 0.0, 0.0, 2.0)).is_some());
+
+		assert!(safe_div_vec3(Vec3::ONE, 0.0).is_none());
+		assert!(safe_div_vec3(Vec3::ONE, 1e-13).is_none());
+		assert!(safe_div_vec3(Vec3::ONE, f32::NAN).is_none());
+		assert!(safe_div_vec3(Vec3::new(f32::INFINITY, 1.0, 0.0), 2.0).is_none());
+		assert_eq!(safe_div_vec3(Vec3::new(2.0, 4.0, 6.0), 2.0), Some(Vec3::new(1.0, 2.0, 3.0)));
+	}
+
+	#[test]
+	fn fma_and_try_inverse_mat3_edge_cases() {
+		assert!((fma(2.0, 3.0, 4.0) - 10.0).abs() < 1e-6);
+		assert!((fma_f64(2.0, 3.0, 4.0) - 10.0).abs() < 1e-12);
+
+		// Singular, zero, and NaN matrices must return None.
+		assert!(try_inverse_mat3(Mat3::ZERO).is_none());
+		let rank1 = Mat3::from_cols(Vec3::X, Vec3::X * 2.0, Vec3::ZERO);
+		assert!(try_inverse_mat3(rank1).is_none());
+		assert!(try_inverse_mat3(Mat3::from_diagonal(Vec3::new(f32::NAN, 1.0, 1.0))).is_none());
+
+		// Scale-invariant check: tiny and huge well-conditioned diagonal matrices invert accurately.
+		let tiny = Mat3::from_diagonal(Vec3::splat(1e-5));
+		let inv_tiny = try_inverse_mat3(tiny).expect("well-conditioned tiny matrix must invert");
+		assert!((inv_tiny.x_axis.x - 1e5).abs() < 1e-1);
+
+		let huge = Mat3::from_diagonal(Vec3::splat(1e5));
+		let inv_huge = try_inverse_mat3(huge).expect("well-conditioned huge matrix must invert");
+		assert!((inv_huge.x_axis.x - 1e-5).abs() < 1e-9);
+	}
+
+	#[test]
+	fn solve_sym3_handles_full_rank_rank2_rank1_and_non_finite() {
+		// Full rank
+		let k_full = Mat3::from_diagonal(Vec3::new(2.0, 4.0, 8.0));
+		let x = solve_sym3(k_full, Vec3::new(4.0, 8.0, 16.0));
+		assert!((x - Vec3::splat(2.0)).length() < 1e-5);
+
+		// Rank-2 (2D locked Z axis)
+		let k_2d = Mat3::from_cols(
+			Vec3::new(4.0, 1.0, 0.0),
+			Vec3::new(1.0, 3.0, 0.0),
+			Vec3::ZERO,
+		);
+		let rhs_2d = Vec3::new(5.0, 4.0, 99.0);
+		let x_2d = solve_sym3(k_2d, rhs_2d);
+		assert!((x_2d.x - 1.0).abs() < 1e-4 && (x_2d.y - 1.0).abs() < 1e-4 && x_2d.z == 0.0);
+
+		// Rank-1 (only Y active)
+		let k_1d = Mat3::from_diagonal(Vec3::new(0.0, 5.0, 0.0));
+		let x_1d = solve_sym3(k_1d, Vec3::new(10.0, 15.0, 20.0));
+		assert!((x_1d - Vec3::new(0.0, 3.0, 0.0)).length() < 1e-5);
+
+		// Non-finite guard returns ZERO
+		assert_eq!(solve_sym3(k_full, Vec3::new(f32::NAN, 1.0, 1.0)), Vec3::ZERO);
+	}
+
+	#[test]
+	fn integrate_quat_delta_small_large_and_non_finite() {
+		let q0 = Quat::IDENTITY;
+		assert_eq!(integrate_quat_delta(q0, Vec3::ZERO), q0);
+		assert_eq!(integrate_quat_delta(q0, Vec3::splat(f32::NAN)), q0);
+
+		// Small-angle Taylor branch (half <= 1e-4)
+		let q_tiny = integrate_quat_delta(q0, Vec3::new(0.0, 1e-5, 0.0));
+		assert!((q_tiny.length() - 1.0).abs() < 1e-6);
+
+		// Quarter turn around Y
+		let q_90 = integrate_quat_delta(q0, Vec3::new(0.0, core::f32::consts::FRAC_PI_2, 0.0));
+		let rotated = q_90 * Vec3::X;
+		assert!((rotated - Vec3::NEG_Z).length() < 1e-5);
+
+		// Orthonormal basis
+		assert!(orthonormal_basis(Vec3::ZERO).is_none());
+		let (t1, t2) = orthonormal_basis(Vec3::new(1.0, 2.0, 3.0)).unwrap();
+		assert!(t1.dot(t2).abs() < 1e-5 && (t1.length() - 1.0).abs() < 1e-5 && (t2.length() - 1.0).abs() < 1e-5);
+	}
+}

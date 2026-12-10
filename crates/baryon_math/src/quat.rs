@@ -485,3 +485,41 @@ impl Mul<DVec3> for DQuat {
 		self.mul_vec3(rhs)
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn quat_antiparallel_arc_and_slerp_shortest_path() {
+		let q_flip = Quat::from_rotation_arc(Vec3::X, Vec3::NEG_X);
+		assert!(q_flip.is_finite() && (q_flip.length() - 1.0).abs() < 1e-5);
+		assert!((q_flip * Vec3::X - Vec3::NEG_X).length() < 1e-4);
+
+		// Identical vectors yield identity rotation.
+		let q_same = Quat::from_rotation_arc(Vec3::Y, Vec3::Y);
+		assert!((q_same * Vec3::X - Vec3::X).length() < 1e-5);
+
+		// Slerp with negated hemisphere (-q) still takes shortest path.
+		let qa = Quat::IDENTITY;
+		let qb = Quat::from_rotation_y(core::f32::consts::FRAC_PI_2);
+		let qb_neg = Quat::from_xyzw(-qb.x, -qb.y, -qb.z, -qb.w);
+		let mid = qa.slerp(qb_neg, 0.5);
+		let expected = Quat::from_rotation_y(core::f32::consts::FRAC_PI_4);
+		assert!((mid * Vec3::X - expected * Vec3::X).length() < 1e-4);
+		assert!((qa.slerp(qb, 0.0) * Vec3::X - Vec3::X).length() < 1e-5);
+		assert!((qa.slerp(qb, 1.0) * Vec3::X - qb * Vec3::X).length() < 1e-5);
+	}
+
+	#[test]
+	fn quat_and_dquat_normalize_and_inverse_guards() {
+		assert_eq!(Quat::from_xyzw(0.0, 0.0, 0.0, 0.0).normalize(), Quat::IDENTITY);
+		assert_eq!(Quat::from_xyzw(f32::NAN, 0.0, 0.0, 1.0).normalize(), Quat::IDENTITY);
+		assert_eq!(DQuat::from_xyzw(0.0, 0.0, 0.0, 0.0).normalize(), DQuat::IDENTITY);
+		assert_eq!(DQuat::from_xyzw(f64::NAN, 0.0, 0.0, 1.0).normalize(), DQuat::IDENTITY);
+
+		let q = Quat::from_rotation_x(0.7) * Quat::from_rotation_z(-0.4);
+		let v = Vec3::new(1.5, -2.0, 0.5);
+		assert!((q.inverse() * (q * v) - v).length() < 1e-5);
+	}
+}

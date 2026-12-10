@@ -309,3 +309,67 @@ impl ContactManifold {
 		}
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn make_cp(pos: Vec3, pen: f32, fid: u64) -> ContactPoint {
+		ContactPoint {
+			world_position: pos,
+			local_point_a: pos,
+			local_point_b: pos,
+			penetration: pen,
+			feature_id: fid,
+			..Default::default()
+		}
+	}
+
+	#[test]
+	fn manifold_reduces_candidates_to_four_preserving_deepest() {
+		let mut m = ContactManifold::new(BodyHandle::default(), BodyHandle::default());
+		m.normal = Vec3::Y;
+		m.compute_tangents();
+		let candidates = [
+			make_cp(Vec3::new(-1.0, 0.0, -1.0), 0.05, 1),
+			make_cp(Vec3::new(1.0, 0.0, -1.0), 0.04, 2),
+			make_cp(Vec3::new(1.0, 0.0, 1.0), 0.03, 3),
+			make_cp(Vec3::new(-1.0, 0.0, 1.0), 0.06, 4),
+			make_cp(Vec3::new(0.0, 0.0, 0.0), 0.25, 5), // deepest
+			make_cp(Vec3::new(0.2, 0.0, -0.1), 0.01, 6),
+		];
+		m.reduce_contacts(&candidates);
+		assert_eq!(m.contact_count, 4);
+		assert!(
+			m.contacts[..m.contact_count].iter().any(|c| c.feature_id == 5),
+			"deepest contact must be retained after 4-point reduction"
+		);
+	}
+
+	#[test]
+	fn manifold_inherit_impulses_matches_feature_id_and_rejects_flipped_normal() {
+		let mut old = ContactManifold::new(BodyHandle::default(), BodyHandle::default());
+		old.normal = Vec3::Y;
+		old.compute_tangents();
+		let mut cp_old = make_cp(Vec3::new(0.5, 0.0, 0.5), 0.05, 42);
+		cp_old.normal_impulse = 12.5;
+		cp_old.tangent_impulse1 = 3.0;
+		cp_old.tangent_impulse2 = -1.5;
+		old.add_contact(cp_old);
+
+		let mut fresh = ContactManifold::new(BodyHandle::default(), BodyHandle::default());
+		fresh.normal = Vec3::Y;
+		fresh.compute_tangents();
+		fresh.add_contact(make_cp(Vec3::new(0.51, 0.0, 0.5), 0.04, 42));
+		fresh.inherit_impulses(&old, 0.04);
+		assert!((fresh.contacts[0].normal_impulse - 12.5).abs() < 1e-4);
+
+		// Flipped normal must not inherit impulses.
+		let mut flipped = ContactManifold::new(BodyHandle::default(), BodyHandle::default());
+		flipped.normal = Vec3::NEG_Y;
+		flipped.compute_tangents();
+		flipped.add_contact(make_cp(Vec3::new(0.5, 0.0, 0.5), 0.04, 42));
+		flipped.inherit_impulses(&old, 0.04);
+		assert_eq!(flipped.contacts[0].normal_impulse, 0.0);
+	}
+}

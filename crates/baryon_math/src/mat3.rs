@@ -406,3 +406,39 @@ impl Mul<f64> for DMat3 {
 		Self::from_cols(self.x_axis * rhs, self.y_axis * rhs, self.z_axis * rhs)
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::Quat;
+
+	#[test]
+	fn mat3_rotation_transpose_inverse_and_determinant() {
+		let q = Quat::from_rotation_y(0.6) * Quat::from_rotation_x(-0.3);
+		let r = Mat3::from_quat(q);
+		assert!((r.determinant() - 1.0).abs() < 1e-5);
+		let id = r * r.transpose();
+		assert!((id.x_axis - Vec3::X).length() < 1e-5);
+		assert!((id.y_axis - Vec3::Y).length() < 1e-5);
+		assert!((id.z_axis - Vec3::Z).length() < 1e-5);
+
+		let m = Mat3::from_cols(
+			Vec3::new(2.0, 1.0, 0.0),
+			Vec3::new(0.0, 3.0, 1.0),
+			Vec3::new(1.0, 0.0, 4.0),
+		);
+		let inv = m.inverse();
+		let prod = m * inv;
+		assert!((prod.x_axis - Vec3::X).length() < 1e-5);
+		assert!((prod.y_axis - Vec3::Y).length() < 1e-5);
+		assert!((prod.z_axis - Vec3::Z).length() < 1e-5);
+	}
+
+	#[test]
+	fn dmat3_mul_and_scalar_ops() {
+		let dm = DMat3::from_diagonal(DVec3::new(2.0, 3.0, 4.0));
+		let scaled = dm * 0.5;
+		let v = scaled * DVec3::new(4.0, 6.0, 8.0);
+		assert!((v - DVec3::new(4.0, 9.0, 16.0)).length() < 1e-12);
+	}
+}
