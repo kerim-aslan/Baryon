@@ -7,7 +7,7 @@ use crate::storage::BodyStorage;
 use baryon_core::{BodyHandle, BodyType, JointHandle};
 use baryon_math::{Vec3, try_normalize_vec3};
 use slotmap::{SecondaryMap, SlotMap};
-use std::collections::{BTreeMap, BTreeSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 #[inline]
 fn is_moving_kinematic(storage: &BodyStorage, handle: BodyHandle) -> bool {
@@ -257,7 +257,7 @@ pub(crate) fn update_sleep(
 				storage.motions[d].angular_velocity = Vec3::ZERO;
 			}
 		} else if island.len() > 16 {
-			let mut unready = BTreeSet::new();
+			let mut unready = FxHashSet::default();
 			for &h in island {
 				if let Some(d) = storage.dense_index(h) {
 					let st = &storage.states[d];
@@ -267,7 +267,7 @@ pub(crate) fn update_sleep(
 				}
 			}
 
-			let mut joint_blocked = BTreeSet::new();
+			let mut joint_blocked = FxHashSet::default();
 			for &jh in joint_handles {
 				let Some(joint) = joints.get(jh) else {
 					continue;
@@ -282,7 +282,7 @@ pub(crate) fn update_sleep(
 			}
 
 			let mut candidates: Vec<(f32, BodyHandle)> = Vec::new();
-			let mut candidate_set = BTreeSet::new();
+			let mut candidate_set = FxHashSet::default();
 			for &h in island {
 				if joint_blocked.contains(&h) {
 					continue;
@@ -301,7 +301,7 @@ pub(crate) fn update_sleep(
 			}
 			candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-			let mut contacts_by_body: BTreeMap<BodyHandle, Vec<(BodyHandle, Vec3)>> = BTreeMap::new();
+			let mut contacts_by_body: FxHashMap<BodyHandle, Vec<(BodyHandle, Vec3)>> = FxHashMap::default();
 			for m in manifolds.as_slice() {
 				if m.is_trigger_pair {
 					continue;
@@ -317,7 +317,8 @@ pub(crate) fn update_sleep(
 				}
 			}
 
-			let mut grounded_sleep = BTreeSet::new();
+			let mut grounded_sleep = FxHashSet::default();
+			let mut grounded_sleep_list = Vec::new();
 			for (_, h) in candidates {
 				let Some(adj) = contacts_by_body.get(&h) else {
 					continue;
@@ -345,12 +346,12 @@ pub(crate) fn update_sleep(
 						}
 					}
 				}
-				if has_support && all_supporters_settled {
-					grounded_sleep.insert(h);
+				if has_support && all_supporters_settled && grounded_sleep.insert(h) {
+					grounded_sleep_list.push(h);
 				}
 			}
 
-			for h in grounded_sleep {
+			for h in grounded_sleep_list {
 				if let Some(d) = storage.dense_index(h) {
 					storage.states[d].set_sleeping(true);
 					storage.motions[d].linear_velocity = Vec3::ZERO;

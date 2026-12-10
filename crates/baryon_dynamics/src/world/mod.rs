@@ -32,6 +32,7 @@ use crate::collision_system::{BroadphaseWorkspace, ManifoldStore};
 use crate::events::{CollisionEvent, ContactImpulseEvent, JointBreakEvent};
 use crate::island::IslandBuilder;
 use crate::joint::{Joint, JointDesc};
+use crate::scratch::ScratchArena;
 use crate::solver::SolverWorkspace;
 use crate::storage::BodyStorage;
 use baryon_collision::{ContactManifold, DynamicBvh};
@@ -77,6 +78,7 @@ pub struct PhysicsWorld {
 	pub(crate) island_builder: IslandBuilder,
 	pub(crate) solver_workspace: SolverWorkspace,
 	pub(crate) broadphase_workspace: BroadphaseWorkspace,
+	pub(crate) scratch_arena: ScratchArena,
 	pub(crate) settings: SimulationSettings,
 	pub(crate) acceleration_field: Vec3,
 	pub(crate) last_step_profile: StepProfile,
@@ -122,6 +124,7 @@ impl Clone for PhysicsWorld {
 			island_builder: self.island_builder.clone(),
 			solver_workspace: SolverWorkspace::default(),
 			broadphase_workspace: BroadphaseWorkspace::default(),
+			scratch_arena: ScratchArena::new(),
 			settings: self.settings,
 			acceleration_field: self.acceleration_field,
 			last_step_profile: self.last_step_profile,
@@ -163,6 +166,7 @@ impl PhysicsWorld {
 			island_builder: IslandBuilder::new(),
 			solver_workspace: SolverWorkspace::default(),
 			broadphase_workspace: BroadphaseWorkspace::default(),
+			scratch_arena: ScratchArena::new(),
 			settings: SimulationSettings::default(),
 			acceleration_field: Vec3::ZERO,
 			last_step_profile: StepProfile::default(),
@@ -300,6 +304,7 @@ impl PhysicsWorld {
 		self.manifolds.clear();
 		self.solver_workspace.clear();
 		self.broadphase_workspace.clear();
+		self.scratch_arena.reset();
 		self.ordered_handles.clear();
 		self.dynamic_handles.clear();
 		self.non_static_handles.clear();

@@ -13,6 +13,7 @@ mod pose;
 mod quat;
 mod ray;
 mod safe;
+mod simd;
 mod vec2;
 mod vec3;
 mod vec4;
@@ -28,6 +29,7 @@ pub use safe::{
 	fma, fma_f64, integrate_quat_delta, orthonormal_basis, safe_div_vec3, solve_sym3, try_inverse_mat3,
 	try_normalize_quat, try_normalize_vec3,
 };
+pub use simd::{F32x4, Vec3x4};
 pub use vec2::Vec2;
 pub use vec3::{DVec3, Vec3};
 pub use vec4::Vec4;

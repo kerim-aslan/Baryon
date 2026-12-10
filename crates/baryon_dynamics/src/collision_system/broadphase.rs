@@ -109,7 +109,7 @@ pub(crate) fn sync_bvh_for_queries(
 	};
 
 	#[cfg(feature = "parallel")]
-	let updates: Vec<SyncBvhBody> = if thread_count > 1 && non_static_handles.len() >= 256 {
+	let updates: Vec<SyncBvhBody> = if thread_count > 1 && non_static_handles.len() >= 32 {
 		non_static_handles.par_iter().filter_map(check_one).collect()
 	} else {
 		non_static_handles.iter().filter_map(check_one).collect()
@@ -254,7 +254,7 @@ fn query_broadphase_one(
 	out: &mut Vec<BodyPairKey>,
 ) {
 	let ma = &meta[dense_a];
-	bvh.query_aabb(&ma.query_aabb, |other| {
+	bvh.query_aabb_4wide(&ma.query_aabb, |other| {
 		if other == ma.handle {
 			return;
 		}
@@ -369,7 +369,7 @@ pub(crate) fn update_broadphase(
 		};
 
 		#[cfg(feature = "parallel")]
-		if thread_count > 1 && ordered_handles.len() >= 256 {
+		if thread_count > 1 && ordered_handles.len() >= 32 {
 			ordered_handles
 				.par_iter()
 				.map(extract_one)
@@ -432,8 +432,8 @@ pub(crate) fn update_broadphase(
 	let active_indices = &workspace.active_indices;
 
 	#[cfg(feature = "parallel")]
-	if thread_count > 1 && active_indices.len() >= 128 {
-		let chunk_size = active_indices.len().div_ceil(thread_count.max(1) * 4).clamp(32, 256);
+	if thread_count > 1 && active_indices.len() >= 32 {
+		let chunk_size = active_indices.len().div_ceil(thread_count.max(1) * 4).clamp(16, 256);
 		let chunks: Vec<Vec<BodyPairKey>> = active_indices
 			.par_chunks(chunk_size)
 			.map(|chunk| {

@@ -6,6 +6,8 @@ use crate::events::JointBreakEvent;
 use crate::joint::Joint;
 use baryon_core::{BodyHandle, BodyState, BodyType, JointHandle, LockAxis, MassProps, Material, Motion, PhysicsConstants};
 use baryon_math::{Mat3, Pose, Vec3, integrate_quat_delta};
+use bumpalo::Bump;
+use rustc_hash::FxHashMap;
 
 pub(super) const WARM_START_JOINT_FACTOR: f32 = 0.95;
 pub(super) const WARM_START_CONTACT_FACTOR: f32 = 1.0;
@@ -350,9 +352,11 @@ pub(super) struct PrecomputedManifold {
 	pub(super) block_23: Block2x2,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub(super) struct IslandWork {
 	pub(super) bodies: Vec<SolverBody>,
+	pub(super) local_map: FxHashMap<BodyHandle, usize>,
+	pub(super) body_sources: Vec<(BodyHandle, usize)>,
 	pub(super) manifold_store_indices: Vec<usize>,
 	pub(super) manifold_indices: Vec<(usize, usize)>,
 	pub(super) joints: Vec<(JointHandle, Joint)>,
@@ -364,6 +368,7 @@ pub(super) struct IslandWork {
 	#[cfg(feature = "parallel")]
 	pub(super) ngs_pairs: Vec<NgsPair>,
 	pub(super) pcg_scratch: PcgScratch,
+	pub(super) scratch_bump: Bump,
 	pub(super) contact_colors: Option<ColorBuckets>,
 	pub(super) active_contact_count: usize,
 }
@@ -371,12 +376,15 @@ pub(super) struct IslandWork {
 impl IslandWork {
 	pub(super) fn clear_for_reuse(&mut self) {
 		self.bodies.clear();
+		self.local_map.clear();
+		self.body_sources.clear();
 		self.manifold_store_indices.clear();
 		self.manifold_indices.clear();
 		self.joints.clear();
 		self.joint_indices.clear();
 		self.broken_events.clear();
 		self.cached_contacts.clear();
+		self.scratch_bump.reset();
 		self.contact_colors = None;
 		self.active_contact_count = 0;
 	}

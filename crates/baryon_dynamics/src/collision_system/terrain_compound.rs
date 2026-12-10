@@ -200,17 +200,17 @@ pub(super) fn process_compound_collision<M: ManifoldLookup>(
 	old_manifolds: &M,
 	slot: &mut PairContactSlot,
 ) {
-	let mut sub_a: Vec<(&Shape, Pose)> = Vec::new();
+	let mut sub_a: Vec<(&Shape, Pose)> = Vec::with_capacity(8);
 	flatten_compound(&body_a.collider.shape, *body_a.pose, &mut sub_a);
 
-	let mut sub_b: Vec<(&Shape, Pose)> = Vec::new();
+	let mut sub_b: Vec<(&Shape, Pose)> = Vec::with_capacity(8);
 	flatten_compound(&body_b.collider.shape, *body_b.pose, &mut sub_b);
 
 	if sub_a.is_empty() || sub_b.is_empty() {
 		return;
 	}
 
-	let mut accumulated: Vec<ContactPoint> = Vec::new();
+	let mut accumulated: Vec<ContactPoint> = Vec::with_capacity(16);
 	let mut best_normal = Vec3::ZERO;
 	let mut max_pen = -1.0_f32;
 	let mut has_any = false;

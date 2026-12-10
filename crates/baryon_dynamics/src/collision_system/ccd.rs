@@ -13,7 +13,8 @@ use core::f32::consts::FRAC_PI_2;
 use rayon::prelude::*;
 use slotmap::{SecondaryMap, SlotMap};
 
-struct CcdUpdate {
+#[derive(Debug)]
+pub(crate) struct CcdUpdate {
 	dense: usize,
 	new_pos: Vec3,
 	new_orientation: Quat,
@@ -144,7 +145,7 @@ fn compute_ccd_update(
 		current_aabb.merged(&end_aabb)
 	};
 
-	let mut comp_a_buf = Vec::new();
+	let mut comp_a_buf = Vec::with_capacity(8);
 	let single_a = [(&body.collider.shape, Pose::IDENTITY)];
 	let sub_a: &[(&Shape, Pose)] = if matches!(body.collider.shape, Shape::Compound(_)) {
 		flatten_compound_local(&body.collider.shape, Pose::IDENTITY, &mut comp_a_buf);
@@ -152,7 +153,7 @@ fn compute_ccd_update(
 	} else {
 		&single_a
 	};
-	let mut comp_b_buf = Vec::new();
+	let mut comp_b_buf = Vec::with_capacity(8);
 
 	let mut time_of_impact = delta_time;
 	let mut has_collision = false;
@@ -373,8 +374,12 @@ pub(crate) fn apply_ccd_pass(
 	delta_time: f32,
 	contact_filter: Option<&dyn ContactFilter>,
 	thread_count: usize,
+	candidates: &mut Vec<(BodyHandle, usize)>,
+	updates: &mut Vec<CcdUpdate>,
 ) -> bool {
-	let mut candidates: Vec<(BodyHandle, usize)> = Vec::new();
+	candidates.clear();
+	updates.clear();
+	candidates.reserve(dynamic_handles.len());
 	for &h in dynamic_handles {
 		let Some(d) = storage.dense_index(h) else {
 			continue;
@@ -394,46 +399,10 @@ pub(crate) fn apply_ccd_pass(
 		return false;
 	}
 
+	updates.reserve(candidates.len());
 	#[cfg(feature = "parallel")]
-	let updates: Vec<CcdUpdate> = if thread_count > 1 && candidates.len() >= 16 {
-		candidates
-			.par_iter()
-			.filter_map(|&(h, d)| {
-				compute_ccd_update(
-					h,
-					d,
-					storage,
-					bvh,
-					joints,
-					body_to_joints,
-					acceleration_field,
-					delta_time,
-					contact_filter,
-				)
-			})
-			.collect()
-	} else {
-		candidates
-			.iter()
-			.filter_map(|&(h, d)| {
-				compute_ccd_update(
-					h,
-					d,
-					storage,
-					bvh,
-					joints,
-					body_to_joints,
-					acceleration_field,
-					delta_time,
-					contact_filter,
-				)
-			})
-			.collect()
-	};
-	#[cfg(not(feature = "parallel"))]
-	let updates: Vec<CcdUpdate> = candidates
-		.iter()
-		.filter_map(|&(h, d)| {
+	if thread_count > 1 && candidates.len() >= 16 {
+		updates.par_extend(candidates.par_iter().filter_map(|&(h, d)| {
 			compute_ccd_update(
 				h,
 				d,
@@ -445,14 +414,42 @@ pub(crate) fn apply_ccd_pass(
 				delta_time,
 				contact_filter,
 			)
-		})
-		.collect();
+		}));
+	} else {
+		updates.extend(candidates.iter().filter_map(|&(h, d)| {
+			compute_ccd_update(
+				h,
+				d,
+				storage,
+				bvh,
+				joints,
+				body_to_joints,
+				acceleration_field,
+				delta_time,
+				contact_filter,
+			)
+		}));
+	}
+	#[cfg(not(feature = "parallel"))]
+	updates.extend(candidates.iter().filter_map(|&(h, d)| {
+		compute_ccd_update(
+			h,
+			d,
+			storage,
+			bvh,
+			joints,
+			body_to_joints,
+			acceleration_field,
+			delta_time,
+			contact_filter,
+		)
+	}));
 
 	if updates.is_empty() {
 		return false;
 	}
 
-	for up in updates {
+	for up in updates.drain(..) {
 		let d = up.dense;
 		storage.poses[d].position = up.new_pos;
 		storage.poses[d].orientation = up.new_orientation;

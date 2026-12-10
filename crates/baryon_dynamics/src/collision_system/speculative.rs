@@ -36,7 +36,7 @@ pub(super) fn try_generate_speculative_contact(
 		return;
 	}
 
-	let mut comp_a_buf = Vec::new();
+	let mut comp_a_buf = Vec::with_capacity(8);
 	let single_a = [(&body_a.collider.shape, *body_a.pose)];
 	let sub_a: &[(&Shape, Pose)] = if matches!(body_a.collider.shape, Shape::Compound(_)) {
 		flatten_compound(&body_a.collider.shape, *body_a.pose, &mut comp_a_buf);
@@ -45,7 +45,7 @@ pub(super) fn try_generate_speculative_contact(
 		&single_a
 	};
 
-	let mut comp_b_buf = Vec::new();
+	let mut comp_b_buf = Vec::with_capacity(8);
 	let single_b = [(&body_b.collider.shape, *body_b.pose)];
 	let sub_b: &[(&Shape, Pose)] = if matches!(body_b.collider.shape, Shape::Compound(_)) {
 		flatten_compound(&body_b.collider.shape, *body_b.pose, &mut comp_b_buf);

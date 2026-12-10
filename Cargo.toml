@@ -44,14 +44,19 @@ slotmap = "1.0"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 rayon = "1.10"
+wide = "0.7"
+criterion = "0.5"
+rustc-hash = "2"
+bumpalo = { version = "3", features = ["collections"] }
 baryon_math = { path = "crates/baryon_math" }
 baryon_core = { path = "crates/baryon_core" }
 baryon_collision = { path = "crates/baryon_collision" }
 baryon_dynamics = { path = "crates/baryon_dynamics" }
 
 [features]
-default = ["parallel"]
+default = ["parallel", "wide_simd"]
 parallel = ["baryon_dynamics/parallel"]
+wide_simd = ["baryon_math/wide_simd", "baryon_dynamics/wide_simd"]
 serde = [
     "baryon_math/serde",
     "baryon_core/serde",
@@ -67,6 +72,31 @@ baryon_dynamics.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "bench_parallel_thresholds"
+harness = false
+
+[[bench]]
+name = "bench_broadphase"
+harness = false
+
+[[bench]]
+name = "bench_solver"
+harness = false
+
+[[bench]]
+name = "bench_integrator"
+harness = false
+
+[[bench]]
+name = "bench_island"
+harness = false
+
+[[bench]]
+name = "bench_gjk_epa"
+harness = false
 
 [lints]
 workspace = true

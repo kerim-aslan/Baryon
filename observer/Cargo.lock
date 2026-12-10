@@ -310,7 +310,9 @@ dependencies = [
  "baryon_collision",
  "baryon_core",
  "baryon_math",
+ "bumpalo",
  "rayon",
+ "rustc-hash",
  "serde",
  "slotmap",
 ]
@@ -2272,6 +2274,12 @@ dependencies = [
  "web-sys",
  "windows-sys 0.59.0",
 ]
+
+[[package]]
+name = "rustc-hash"
+version = "2.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca420ddf5554e546a707e0ecb8bd311d505ee00b40982a7064b8bdc48aa59336"
 
 [[package]]
 name = "rustc_version"

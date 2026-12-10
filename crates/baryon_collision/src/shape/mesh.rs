@@ -222,6 +222,94 @@ impl StaticMeshData {
 		}
 	}
 
+	/// Traverses the BVH front-to-back along a swept ray `(origin, dir)` inflated by `expand`,
+	/// pruning nodes and triangles farther than the tightening `best_t` distance bound.
+	pub fn query_ray_swept(
+		&self,
+		origin: Vec3,
+		dir: Vec3,
+		expand: Vec3,
+		max_dist: f32,
+		mut callback: impl FnMut(&Triangle, &mut f32),
+	) {
+		if self.nodes.is_empty() || !origin.is_finite() || !dir.is_finite() || !max_dist.is_finite() || max_dist < 0.0
+		{
+			return;
+		}
+		let inv_dir = Vec3::new(
+			if dir.x.abs() >= 1e-12 { dir.x.recip() } else { 0.0 },
+			if dir.y.abs() >= 1e-12 { dir.y.recip() } else { 0.0 },
+			if dir.z.abs() >= 1e-12 { dir.z.recip() } else { 0.0 },
+		);
+		let root_bounds = &self.nodes[0].bounds;
+		if ray_aabb_slab_t(origin, dir, inv_dir, root_bounds.min - expand, root_bounds.max + expand, max_dist)
+			.is_none()
+		{
+			return;
+		}
+
+		let mut best_t = max_dist;
+		let mut stack = [(0u32, 0.0_f32); 128];
+		let mut sp = 1usize;
+		stack[0] = (0u32, 0.0_f32);
+		let mut overflow: Vec<(u32, f32)> = Vec::new();
+
+		while sp > 0 || !overflow.is_empty() {
+			let (node_idx, node_t) = if let Some(top) = overflow.pop() {
+				top
+			} else {
+				sp -= 1;
+				stack[sp]
+			};
+			if node_t > best_t {
+				continue;
+			}
+			let node = &self.nodes[node_idx as usize];
+			if node.tri_count > 0 {
+				let start = node.left_first as usize;
+				let end = start + node.tri_count as usize;
+				for td in &self.triangles[start..end] {
+					if let Some(tri_t) =
+						ray_aabb_slab_t(origin, dir, inv_dir, td.bounds.min - expand, td.bounds.max + expand, best_t)
+						&& tri_t <= best_t
+					{
+						callback(&td.tri, &mut best_t);
+					}
+				}
+			} else {
+				let left = node.left_first as usize;
+				let right = left + 1;
+				let lb = &self.nodes[left].bounds;
+				let rb = &self.nodes[right].bounds;
+				let t_l = ray_aabb_slab_t(origin, dir, inv_dir, lb.min - expand, lb.max + expand, best_t);
+				let t_r = ray_aabb_slab_t(origin, dir, inv_dir, rb.min - expand, rb.max + expand, best_t);
+				let mut push_pair = |idx: u32, t: f32| {
+					if sp < stack.len() && overflow.is_empty() {
+						stack[sp] = (idx, t);
+						sp += 1;
+					} else {
+						overflow.push((idx, t));
+					}
+				};
+				match (t_l, t_r) {
+					(Some(tl), Some(tr)) => {
+						// Push farther child first so nearer child is popped first and tightens `best_t`.
+						if tl <= tr {
+							push_pair(right as u32, tr);
+							push_pair(left as u32, tl);
+						} else {
+							push_pair(left as u32, tl);
+							push_pair(right as u32, tr);
+						}
+					}
+					(Some(tl), None) => push_pair(left as u32, tl),
+					(None, Some(tr)) => push_pair(right as u32, tr),
+					(None, None) => {}
+				}
+			}
+		}
+	}
+
 	/// Finds the closest point on the mesh surface to `local_point` within `max_dist_sq`.
 	///
 	/// Returns `(closest_local_point, outward_unit_normal, euclidean_distance)`.
@@ -457,4 +545,28 @@ impl StaticMeshData {
 		self.subdivide(left_child_idx as usize);
 		self.subdivide(left_child_idx as usize + 1);
 	}
+}
+
+/// Returns the earliest ray entry distance `t >= 0.0` against `[min, max]` within `max_t`,
+/// or `None` if the ray misses or enters beyond `max_t`.
+#[inline]
+fn ray_aabb_slab_t(origin: Vec3, dir: Vec3, inv_dir: Vec3, min: Vec3, max: Vec3, max_t: f32) -> Option<f32> {
+	let mut t_min = 0.0_f32;
+	let mut t_max = max_t;
+	for axis in 0..3 {
+		if dir[axis].abs() < 1e-12 {
+			if origin[axis] < min[axis] || origin[axis] > max[axis] {
+				return None;
+			}
+		} else {
+			let t1 = (min[axis] - origin[axis]) * inv_dir[axis];
+			let t2 = (max[axis] - origin[axis]) * inv_dir[axis];
+			t_min = t_min.max(t1.min(t2));
+			t_max = t_max.min(t1.max(t2));
+			if t_min > t_max {
+				return None;
+			}
+		}
+	}
+	Some(t_min)
 }

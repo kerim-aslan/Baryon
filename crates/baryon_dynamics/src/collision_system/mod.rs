@@ -9,7 +9,7 @@ mod speculative;
 mod terrain_compound;
 
 pub(crate) use broadphase::{BroadphaseWorkspace, sync_bvh_for_queries, sync_dirty_bodies, update_broadphase};
-pub(crate) use ccd::apply_ccd_pass;
+pub(crate) use ccd::{CcdUpdate, apply_ccd_pass};
 pub(crate) use manifold_store::ManifoldStore;
 
 use crate::events::CollisionEvent;
@@ -32,7 +32,7 @@ impl ManifoldLookup for ManifoldStore {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct PairContactSlot {
+pub(crate) struct PairContactSlot {
 	pub(super) key: BodyPairKey,
 	pub(super) manifold: Option<ContactManifold>,
 	pub(super) wake_a: Option<BodyHandle>,
@@ -67,8 +67,14 @@ pub(crate) fn step_collision_detection(
 	thread_count: usize,
 	contact_filter: Option<&dyn ContactFilter>,
 	contact_modify: Option<&dyn ContactModify>,
-) -> Vec<CollisionEvent> {
-	let slots: Vec<PairContactSlot> = {
+	slots_buf: &mut Vec<PairContactSlot>,
+	exits_buf: &mut Vec<(BodyPairKey, BodyHandle, BodyHandle, bool)>,
+	out_events: &mut Vec<CollisionEvent>,
+) {
+	slots_buf.clear();
+	exits_buf.clear();
+	slots_buf.reserve(pairs.len());
+	{
 		let storage_ref: &BodyStorage = storage;
 		let old_manifolds: &ManifoldStore = manifolds;
 
@@ -140,43 +146,8 @@ pub(crate) fn step_collision_detection(
 		};
 
 		#[cfg(feature = "parallel")]
-		if thread_count > 1 && pairs.len() >= 64 {
-			pairs
-				.par_iter()
-				.filter_map(|&pair| {
-					let slot = run_pair(pair);
-					if slot.manifold.is_some()
-						|| slot.wake_a.is_some()
-						|| slot.wake_b.is_some()
-						|| old_manifolds.get(&pair).is_some()
-					{
-						Some(slot)
-					} else {
-						None
-					}
-				})
-				.collect()
-		} else {
-			pairs
-				.iter()
-				.filter_map(|&pair| {
-					let slot = run_pair(pair);
-					if slot.manifold.is_some()
-						|| slot.wake_a.is_some()
-						|| slot.wake_b.is_some()
-						|| old_manifolds.get(&pair).is_some()
-					{
-						Some(slot)
-					} else {
-						None
-					}
-				})
-				.collect()
-		}
-		#[cfg(not(feature = "parallel"))]
-		pairs
-			.iter()
-			.filter_map(|&pair| {
+		if thread_count > 1 && pairs.len() >= 32 {
+			slots_buf.par_extend(pairs.par_iter().filter_map(|&pair| {
 				let slot = run_pair(pair);
 				if slot.manifold.is_some()
 					|| slot.wake_a.is_some()
@@ -187,15 +158,39 @@ pub(crate) fn step_collision_detection(
 				} else {
 					None
 				}
-			})
-			.collect()
-	};
+			}));
+		} else {
+			slots_buf.extend(pairs.iter().filter_map(|&pair| {
+				let slot = run_pair(pair);
+				if slot.manifold.is_some()
+					|| slot.wake_a.is_some()
+					|| slot.wake_b.is_some()
+					|| old_manifolds.get(&pair).is_some()
+				{
+					Some(slot)
+				} else {
+					None
+				}
+			}));
+		}
+		#[cfg(not(feature = "parallel"))]
+		slots_buf.extend(pairs.iter().filter_map(|&pair| {
+			let slot = run_pair(pair);
+			if slot.manifold.is_some()
+				|| slot.wake_a.is_some()
+				|| slot.wake_b.is_some()
+				|| old_manifolds.get(&pair).is_some()
+			{
+				Some(slot)
+			} else {
+				None
+			}
+		}));
+	}
 
 	let stamp = manifolds.next_stamp();
-	let mut events = Vec::new();
-	let mut exits: Vec<(BodyPairKey, BodyHandle, BodyHandle, bool)> = Vec::new();
 
-	for slot in slots {
+	for slot in slots_buf.drain(..) {
 		if let Some(wa) = slot.wake_a
 			&& let Some(da) = storage.dense_index(wa)
 			&& storage.states[da].is_sleeping()
@@ -215,9 +210,9 @@ pub(crate) fn step_collision_detection(
 			let body_b = manifold.body_b;
 			if manifolds.upsert_stamped(slot.key, manifold, stamp) {
 				if is_trigger {
-					events.push(CollisionEvent::TriggerEnter { body_a, body_b });
+					out_events.push(CollisionEvent::TriggerEnter { body_a, body_b });
 				} else if let Some(stored) = manifolds.get(&slot.key) {
-					events.push(CollisionEvent::CollisionEnter {
+					out_events.push(CollisionEvent::CollisionEnter {
 						body_a,
 						body_b,
 						manifold: Box::new(stored.clone()),
@@ -225,7 +220,7 @@ pub(crate) fn step_collision_detection(
 				}
 			}
 		} else if let Some((meta, _)) = manifolds.remove_by_key(&slot.key) {
-			exits.push((meta.key, meta.body_a, meta.body_b, meta.is_trigger_pair));
+			exits_buf.push((meta.key, meta.body_a, meta.body_b, meta.is_trigger_pair));
 		}
 	}
 
@@ -249,20 +244,18 @@ pub(crate) fn step_collision_detection(
 			i += 1;
 		} else {
 			let (removed, _) = manifolds.remove_by_index(i);
-			exits.push((removed.key, removed.body_a, removed.body_b, removed.is_trigger_pair));
+			exits_buf.push((removed.key, removed.body_a, removed.body_b, removed.is_trigger_pair));
 		}
 	}
 
-	if !exits.is_empty() {
-		exits.sort_unstable_by_key(|(k, _, _, _)| *k);
-		for (_, body_a, body_b, is_trigger) in exits {
+	if !exits_buf.is_empty() {
+		exits_buf.sort_unstable_by_key(|(k, _, _, _)| *k);
+		for (_, body_a, body_b, is_trigger) in exits_buf.drain(..) {
 			if is_trigger {
-				events.push(CollisionEvent::TriggerExit { body_a, body_b });
+				out_events.push(CollisionEvent::TriggerExit { body_a, body_b });
 			} else {
-				events.push(CollisionEvent::CollisionExit { body_a, body_b });
+				out_events.push(CollisionEvent::CollisionExit { body_a, body_b });
 			}
 		}
 	}
-
-	events
 }

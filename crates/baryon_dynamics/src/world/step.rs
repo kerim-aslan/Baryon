@@ -53,6 +53,7 @@ impl PhysicsWorld {
 		self.last_collision_events.clear();
 		self.last_joint_break_events.clear();
 		self.last_contact_impulse_events.clear();
+		self.scratch_arena.reset();
 		self.accumulator += delta_time;
 
 		let settings = self.settings;
@@ -107,6 +108,8 @@ impl PhysicsWorld {
 					sub_dt,
 					self.contact_filter.as_deref(),
 					settings.thread_count,
+					&mut self.scratch_arena.ccd_candidates,
+					&mut self.scratch_arena.ccd_updates,
 				);
 				profile.ccd_ms += elapsed_ms(t_ccd0);
 
@@ -147,7 +150,7 @@ impl PhysicsWorld {
 
 				// 3. Narrowphase & manifold lifecycle.
 				let t_np0 = Instant::now();
-				let col_events = step_collision_detection(
+				step_collision_detection(
 					&mut self.storage,
 					self.broadphase_workspace.pairs(),
 					&mut self.manifolds,
@@ -157,8 +160,10 @@ impl PhysicsWorld {
 					settings.thread_count,
 					self.contact_filter.as_deref(),
 					self.contact_modify.as_deref(),
+					&mut self.scratch_arena.narrowphase_slots,
+					&mut self.scratch_arena.narrowphase_exits,
+					&mut self.last_collision_events,
 				);
-				self.last_collision_events.extend(col_events);
 				profile.narrowphase_ms += elapsed_ms(t_np0);
 
 				// 4. Island construction.
@@ -175,7 +180,7 @@ impl PhysicsWorld {
 
 				// 5. Velocity constraint solver.
 				let t_sol0 = Instant::now();
-				let (break_events, impulse_events) = self.solver_workspace.solve_velocities(
+				self.solver_workspace.solve_velocities(
 					&mut self.storage,
 					&islands,
 					&mut self.manifolds,
@@ -184,9 +189,9 @@ impl PhysicsWorld {
 					sub_dt,
 					settings.velocity_iterations,
 					settings.thread_count,
+					&mut self.last_joint_break_events,
+					&mut self.last_contact_impulse_events,
 				);
-				self.last_joint_break_events.extend(break_events);
-				self.last_contact_impulse_events.extend(impulse_events);
 				profile.solver_ms += elapsed_ms(t_sol0);
 
 				// 6. Position integration.
