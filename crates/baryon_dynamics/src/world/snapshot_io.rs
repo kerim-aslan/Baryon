@@ -36,6 +36,7 @@ impl PhysicsWorld {
 		self.max_body_capacity = snapshot.max_body_capacity;
 		self.solver_workspace.clear();
 		self.broadphase_workspace.clear();
+		self.scratch_arena.reset();
 		self.ordered_handles.clear();
 		self.dynamic_handles.clear();
 		self.non_static_handles.clear();

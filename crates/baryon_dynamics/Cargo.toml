@@ -8,8 +8,9 @@ license.workspace = true
 workspace = true
 
 [features]
-default = ["parallel"]
+default = ["parallel", "wide_simd"]
 parallel = ["dep:rayon"]
+wide_simd = ["baryon_math/wide_simd"]
 serde = [
 	"dep:serde",
 	"baryon_math/serde",
@@ -23,6 +24,8 @@ baryon_math.workspace = true
 baryon_core.workspace = true
 baryon_collision.workspace = true
 slotmap.workspace = true
+rustc-hash.workspace = true
+bumpalo.workspace = true
 rayon = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 

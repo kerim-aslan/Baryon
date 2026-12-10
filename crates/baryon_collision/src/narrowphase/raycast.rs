@@ -435,18 +435,15 @@ fn raycast_static_mesh(mesh: &StaticMeshData, pose: &Pose, ray: &Ray) -> Option<
 	let local_origin = pose.inverse_transform_point(ray.origin);
 	let local_dir = pose.orientation.conjugate() * ray.direction;
 	let local_ray = Ray::try_new(local_origin, local_dir, ray.max_distance)?;
-	let local_aabb = local_ray.compute_aabb();
-	if !mesh.bounds().intersects(&local_aabb) {
-		return None;
-	}
 
 	let mut closest_t = ray.max_distance;
 	let mut best_norm = Vec3::Y;
 	let mut hit_any = false;
-	mesh.query_triangles(&local_aabb, |tri| {
-		if let Some((t, n)) = raycast_triangle_local(tri, local_origin, local_dir, closest_t)
-			&& (!hit_any || t < closest_t)
+	mesh.query_ray_swept(local_origin, local_ray.direction, Vec3::ZERO, ray.max_distance, |tri, best_t| {
+		if let Some((t, n)) = raycast_triangle_local(tri, local_origin, local_ray.direction, *best_t)
+			&& (!hit_any || t < *best_t)
 		{
+			*best_t = t;
 			closest_t = t;
 			best_norm = n;
 			hit_any = true;

@@ -10,6 +10,7 @@ mod hierarchy;
 mod integrator;
 mod island;
 mod joint;
+mod scratch;
 #[cfg(feature = "serde")]
 mod snapshot;
 mod solver;

@@ -1,11 +1,11 @@
 // Copyright (C) 2025-2026 Kerim Aslan
 // SPDX-License-Identifier: GPL-3.0-only
 
-pub(crate) const COLORING_THRESHOLD: usize = 256;
+pub(crate) const COLORING_THRESHOLD: usize = 48;
 #[cfg(feature = "parallel")]
 pub(super) const MIN_RAYON_BUCKET_SIZE: usize = 128;
 #[cfg(feature = "parallel")]
-pub(super) const MIN_RAYON_CHUNK_SIZE: usize = 64;
+pub(super) const MIN_RAYON_CHUNK_SIZE: usize = 32;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ColorBuckets {

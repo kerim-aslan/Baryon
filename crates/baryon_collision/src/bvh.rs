@@ -1,7 +1,7 @@
 // Copyright (C) 2025-2026 Kerim Aslan
 // SPDX-License-Identifier: GPL-3.0-only
 
-use baryon_math::{Aabb, Ray, Vec3};
+use baryon_math::{Aabb, Ray, Vec3, Vec3x4};
 
 const NONE: u32 = u32::MAX;
 
@@ -54,11 +54,31 @@ impl<T: Copy + Eq> BvhNode<T> {
 	}
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+struct QuadAabb4 {
+	min: Vec3x4,
+	max: Vec3x4,
+	children: [u32; 4],
+	valid_mask: u8,
+}
+
+impl QuadAabb4 {
+	const EMPTY: Self = Self {
+		min: Vec3x4::splat(Aabb::EMPTY.min),
+		max: Vec3x4::splat(Aabb::EMPTY.max),
+		children: [NONE; 4],
+		valid_mask: 0,
+	};
+}
+
 /// Arena-based AVL-balanced dynamic AABB tree using compact `u32` indices.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DynamicBvh<T: Copy + Eq> {
 	nodes: Vec<BvhNode<T>>,
+	#[cfg_attr(feature = "serde", serde(default))]
+	quads: Vec<QuadAabb4>,
 	root: Option<u32>,
 	free_list: Option<u32>,
 	update_leaf_calls: u64,
@@ -77,6 +97,7 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 	pub fn new() -> Self {
 		Self {
 			nodes: Vec::with_capacity(256),
+			quads: Vec::with_capacity(256),
 			root: None,
 			free_list: None,
 			update_leaf_calls: 0,
@@ -86,6 +107,7 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 	/// Removes all leaves and resets internal nodes while preserving allocated capacity.
 	pub fn clear(&mut self) {
 		self.nodes.clear();
+		self.quads.clear();
 		self.root = None;
 		self.free_list = None;
 	}
@@ -114,10 +136,16 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 			node.right = NONE;
 			node.payload = None;
 			node.height = 0;
+			if (node_idx as usize) < self.quads.len() {
+				self.quads[node_idx as usize] = QuadAabb4::EMPTY;
+			}
 			return node_idx;
 		}
 		let idx = self.nodes.len() as u32;
 		self.nodes.push(BvhNode::new_empty());
+		if self.quads.len() < self.nodes.len() {
+			self.quads.resize(self.nodes.len(), QuadAabb4::EMPTY);
+		}
 		idx
 	}
 
@@ -128,7 +156,82 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 		node.left = NONE;
 		node.right = NONE;
 		node.parent = self.free_list.unwrap_or(NONE);
+		if (node_index as usize) < self.quads.len() {
+			self.quads[node_index as usize] = QuadAabb4::EMPTY;
+		}
 		self.free_list = Some(node_index);
+	}
+
+	fn refresh_quad_node(&mut self, idx: u32) {
+		if idx == NONE {
+			return;
+		}
+		let i = idx as usize;
+		if i >= self.quads.len() {
+			self.quads.resize(self.nodes.len(), QuadAabb4::EMPTY);
+		}
+		let node = self.nodes[i];
+		if node.is_leaf() {
+			self.quads[i] = QuadAabb4::EMPTY;
+			return;
+		}
+
+		let mut children = [NONE; 4];
+		let mut count = 0usize;
+
+		let l = node.left;
+		if l != NONE {
+			let ln = self.nodes[l as usize];
+			if ln.is_leaf() {
+				children[count] = l;
+				count += 1;
+			} else {
+				if ln.left != NONE {
+					children[count] = ln.left;
+					count += 1;
+				}
+				if ln.right != NONE {
+					children[count] = ln.right;
+					count += 1;
+				}
+			}
+		}
+
+		let r = node.right;
+		if r != NONE {
+			let rn = self.nodes[r as usize];
+			if rn.is_leaf() {
+				children[count] = r;
+				count += 1;
+			} else {
+				if rn.left != NONE {
+					children[count] = rn.left;
+					count += 1;
+				}
+				if rn.right != NONE {
+					children[count] = rn.right;
+					count += 1;
+				}
+			}
+		}
+
+		let mut mins = [Aabb::EMPTY.min; 4];
+		let mut maxs = [Aabb::EMPTY.max; 4];
+		let mut valid_mask = 0u8;
+		for k in 0..count {
+			let c = children[k];
+			let aabb = self.nodes[c as usize].aabb;
+			mins[k] = aabb.min;
+			maxs[k] = aabb.max;
+			valid_mask |= 1u8 << k;
+		}
+
+		self.quads[i] = QuadAabb4 {
+			min: Vec3x4::from_vecs(mins),
+			max: Vec3x4::from_vecs(maxs),
+			children,
+			valid_mask,
+		};
 	}
 
 	/// Inserts a new leaf carrying `payload` and fattened `aabb`, returning its node index.
@@ -207,7 +310,7 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 		let Some(root) = self.root else {
 			return;
 		};
-		let mut stack = [0u32; 128];
+		let mut stack = [0u32; 512];
 		let mut sp = 1usize;
 		stack[0] = root;
 		let mut overflow: Vec<u32> = Vec::new();
@@ -243,6 +346,89 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 						sp += 1;
 					} else {
 						overflow.push(r);
+					}
+				}
+			}
+		}
+	}
+
+	/// Visits all leaves whose fattened AABB intersects `query` using 4-wide SIMD child testing.
+	///
+	/// Produces the same hit set as [`Self::query_aabb`] (potentially in a different visit order)
+	/// while testing up to four 2-level child AABBs simultaneously per internal node.
+	pub fn query_aabb_4wide(&self, query: &Aabb, mut callback: impl FnMut(T)) {
+		let Some(root) = self.root else {
+			return;
+		};
+		let root_node = &self.nodes[root as usize];
+		if !root_node.aabb.intersects(query) {
+			return;
+		}
+		if root_node.is_leaf() {
+			if let Some(payload) = root_node.payload {
+				callback(payload);
+			}
+			return;
+		}
+
+		let q_min = Vec3x4::splat(query.min);
+		let q_max = Vec3x4::splat(query.max);
+		let nodes = &self.nodes;
+		let quads = &self.quads;
+
+		let mut stack = [0u32; 512];
+		let mut sp = 1usize;
+		stack[0] = root;
+		let mut overflow: Vec<u32> = Vec::new();
+
+		while sp > 0 || !overflow.is_empty() {
+			let idx = if let Some(top) = overflow.pop() {
+				top
+			} else {
+				sp -= 1;
+				stack[sp]
+			};
+
+			if let Some(quad) = quads.get(idx as usize)
+				&& quad.valid_mask != 0
+			{
+				let mut mask = Vec3x4::aabb_overlap_mask(quad.min, quad.max, q_min, q_max) & quad.valid_mask;
+				while mask != 0 {
+					let lane = mask.trailing_zeros() as usize;
+					mask &= mask - 1;
+					let child_idx = quad.children[lane];
+					let child = &nodes[child_idx as usize];
+					if child.is_leaf() {
+						if let Some(payload) = child.payload {
+							callback(payload);
+						}
+					} else if sp < stack.len() && overflow.is_empty() {
+						stack[sp] = child_idx;
+						sp += 1;
+					} else {
+						overflow.push(child_idx);
+					}
+				}
+			} else {
+				// Fallback for nodes lacking a populated quad cache (e.g., deserialized legacy snapshots).
+				let node = &nodes[idx as usize];
+				for child_idx in [node.left, node.right] {
+					if child_idx == NONE {
+						continue;
+					}
+					let child = &nodes[child_idx as usize];
+					if !child.aabb.intersects(query) {
+						continue;
+					}
+					if child.is_leaf() {
+						if let Some(payload) = child.payload {
+							callback(payload);
+						}
+					} else if sp < stack.len() && overflow.is_empty() {
+						stack[sp] = child_idx;
+						sp += 1;
+					} else {
+						overflow.push(child_idx);
 					}
 				}
 			}
@@ -287,14 +473,14 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 			return;
 		};
 
-		let mut stack = [(0u32, 0.0_f32); 32];
+		let mut stack = [(0u32, 0.0_f32); 128];
 		let mut sp = 1usize;
 		stack[0] = (root, root_t);
 		let mut overflow: Vec<(u32, f32)> = Vec::new();
 
 		macro_rules! push_node {
 			($item:expr) => {
-				if sp < 32 {
+				if sp < 128 {
 					stack[sp] = $item;
 					sp += 1;
 				} else {
@@ -415,14 +601,14 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 			return;
 		}
 
-		let mut stack = [(0u32, 0.0_f32); 32];
+		let mut stack = [(0u32, 0.0_f32); 128];
 		let mut sp = 1usize;
 		stack[0] = (root, root_d2);
 		let mut overflow: Vec<(u32, f32)> = Vec::new();
 
 		macro_rules! push_node {
 			($item:expr) => {
-				if sp < 32 {
+				if sp < 128 {
 					stack[sp] = $item;
 					sp += 1;
 				} else {
@@ -623,6 +809,8 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 				self.nodes[i_a as usize].height = 1 + h_b.max(h_f);
 				self.nodes[i_c as usize].height = 1 + self.nodes[i_a as usize].height.max(h_g);
 			}
+			self.refresh_quad_node(i_a);
+			self.refresh_quad_node(i_c);
 			return i_c;
 		}
 
@@ -672,6 +860,8 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 				self.nodes[i_a as usize].height = 1 + h_c.max(h_d);
 				self.nodes[i_b as usize].height = 1 + self.nodes[i_a as usize].height.max(h_e);
 			}
+			self.refresh_quad_node(i_a);
+			self.refresh_quad_node(i_b);
 			return i_b;
 		}
 
@@ -687,6 +877,7 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 				1 + self.nodes[left as usize].height.max(self.nodes[right as usize].height);
 			let merged = self.nodes[left as usize].aabb.merged(&self.nodes[right as usize].aabb);
 			self.nodes[idx as usize].aabb = merged;
+			self.refresh_quad_node(idx);
 			idx = self.nodes[idx as usize].parent;
 		}
 	}
@@ -747,5 +938,79 @@ mod tests {
 		bvh.query_ray(&ray, |p| ray_hits.push(p));
 		ray_hits.sort_unstable();
 		assert_eq!(ray_hits, expected);
+
+		let mut quad_hits = Vec::new();
+		bvh.query_aabb_4wide(&aabb, |p| quad_hits.push(p));
+		quad_hits.sort_unstable();
+		assert_eq!(quad_hits, expected);
+	}
+
+	#[test]
+	fn query_aabb_4wide_matches_scalar_across_mutations() {
+		let mut bvh: DynamicBvh<u32> = DynamicBvh::new();
+		let mut handles = Vec::new();
+
+		for i in 0..240u32 {
+			let x = ((i % 12) as f32) * 1.5;
+			let y = (((i / 12) % 5) as f32) * 1.5;
+			let z = ((i / 60) as f32) * 1.5;
+			let aabb = Aabb::from_center_half_extents(Vec3::new(x, y, z), Vec3::splat(0.6));
+			handles.push(bvh.insert_leaf(i, &aabb));
+		}
+
+		// Trigger updates (both in-place fat-bound hits and reinsertions with AVL rotations).
+		for (i, node) in handles.iter_mut().enumerate() {
+			if i % 3 == 0 {
+				let p = Vec3::new(((i * 7) % 19) as f32 * 0.9, (i % 7) as f32 * 0.8, (i % 5) as f32 * 1.1);
+				let new_aabb = Aabb::from_center_half_extents(p, Vec3::splat(0.75));
+				*node = bvh.update_leaf_with_displacement(*node, &new_aabb, Vec3::new(0.4, -0.2, 0.3));
+			} else if i % 5 == 0 {
+				let p = Vec3::new((i % 10) as f32, 2.0, (i % 4) as f32);
+				let new_aabb = Aabb::from_center_half_extents(p, Vec3::splat(0.5));
+				*node = bvh.update_leaf(*node, &new_aabb);
+			}
+		}
+
+		// Remove a subset of leaves to exercise remove_leaf + rebalancing.
+		for (i, &node) in handles.iter().enumerate() {
+			if i % 7 == 0 {
+				bvh.remove_leaf(node);
+			}
+		}
+
+		let queries = [
+			Aabb::new(Vec3::new(-10.0, -10.0, -10.0), Vec3::new(-5.0, -5.0, -5.0)),
+			Aabb::new(Vec3::new(0.0, 0.0, 0.0), Vec3::new(4.0, 3.0, 2.5)),
+			Aabb::new(Vec3::new(5.0, 1.0, 1.0), Vec3::new(14.0, 6.0, 6.0)),
+			Aabb::new(Vec3::splat(-100.0), Vec3::splat(100.0)),
+		];
+
+		for q in &queries {
+			let mut scalar = Vec::new();
+			bvh.query_aabb(q, |p| scalar.push(p));
+			scalar.sort_unstable();
+
+			let mut quad = Vec::new();
+			bvh.query_aabb_4wide(q, |p| quad.push(p));
+			quad.sort_unstable();
+
+			assert_eq!(quad, scalar, "4-wide traversal mismatch for query {q:?}");
+		}
+
+		#[cfg(feature = "serde")]
+		{
+			let json = serde_json::to_string(&bvh).expect("serialize bvh");
+			let restored: DynamicBvh<u32> = serde_json::from_str(&json).expect("deserialize bvh");
+			assert_eq!(bvh, restored);
+			for q in &queries {
+				let mut expected = Vec::new();
+				bvh.query_aabb(q, |p| expected.push(p));
+				expected.sort_unstable();
+				let mut actual = Vec::new();
+				restored.query_aabb_4wide(q, |p| actual.push(p));
+				actual.sort_unstable();
+				assert_eq!(actual, expected);
+			}
+		}
 	}
 }

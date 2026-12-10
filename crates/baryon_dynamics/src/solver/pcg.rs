@@ -62,11 +62,15 @@ pub(super) fn solve_ball_socket_velocity_pcg(
 		return;
 	}
 
+	scratch.lam_vec.clear();
 	scratch.lam_vec.resize(m, Vec3::ZERO);
-	scratch.lam_vec.fill(Vec3::ZERO);
+	scratch.res_vec.clear();
 	scratch.res_vec.resize(m, Vec3::ZERO);
+	scratch.z_vec.clear();
 	scratch.z_vec.resize(m, Vec3::ZERO);
+	scratch.p_vec.clear();
 	scratch.p_vec.resize(m, Vec3::ZERO);
+	scratch.q_vec.clear();
 	scratch.q_vec.resize(m, Vec3::ZERO);
 
 	let mut res_sq0 = 0.0_f64;
@@ -89,9 +93,13 @@ pub(super) fn solve_ball_socket_velocity_pcg(
 	}
 
 	let n_bodies = bodies.len();
+	scratch.f_acc.clear();
 	scratch.f_acc.resize(n_bodies, Vec3::ZERO);
+	scratch.tau_acc.clear();
 	scratch.tau_acc.resize(n_bodies, Vec3::ZERO);
+	scratch.dv.clear();
 	scratch.dv.resize(n_bodies, Vec3::ZERO);
+	scratch.dw.clear();
 	scratch.dw.resize(n_bodies, Vec3::ZERO);
 
 	let max_iter = 96.min(m * 4 + 8);
@@ -227,11 +235,15 @@ pub(super) fn solve_distance_velocity_pcg(
 		return;
 	}
 
+	scratch.lam_s.clear();
 	scratch.lam_s.resize(m, 0.0);
-	scratch.lam_s.fill(0.0);
+	scratch.res_s.clear();
 	scratch.res_s.resize(m, 0.0);
+	scratch.z_s.clear();
 	scratch.z_s.resize(m, 0.0);
+	scratch.p_s.clear();
 	scratch.p_s.resize(m, 0.0);
+	scratch.q_s.clear();
 	scratch.q_s.resize(m, 0.0);
 
 	let mut res_sq0 = 0.0_f64;
@@ -254,9 +266,13 @@ pub(super) fn solve_distance_velocity_pcg(
 	}
 
 	let n_bodies = bodies.len();
+	scratch.f_acc.clear();
 	scratch.f_acc.resize(n_bodies, Vec3::ZERO);
+	scratch.tau_acc.clear();
 	scratch.tau_acc.resize(n_bodies, Vec3::ZERO);
+	scratch.dv.clear();
 	scratch.dv.resize(n_bodies, Vec3::ZERO);
+	scratch.dw.clear();
 	scratch.dw.resize(n_bodies, Vec3::ZERO);
 
 	let max_iter = 96.min(m * 3 + 8);
@@ -390,11 +406,15 @@ pub(super) fn solve_ball_socket_position_pcg(
 		return;
 	}
 
+	scratch.lam_vec.clear();
 	scratch.lam_vec.resize(m, Vec3::ZERO);
-	scratch.lam_vec.fill(Vec3::ZERO);
+	scratch.res_vec.clear();
 	scratch.res_vec.resize(m, Vec3::ZERO);
+	scratch.z_vec.clear();
 	scratch.z_vec.resize(m, Vec3::ZERO);
+	scratch.p_vec.clear();
 	scratch.p_vec.resize(m, Vec3::ZERO);
+	scratch.q_vec.clear();
 	scratch.q_vec.resize(m, Vec3::ZERO);
 
 	let mut res_sq0 = 0.0_f64;
@@ -412,9 +432,13 @@ pub(super) fn solve_ball_socket_position_pcg(
 	}
 
 	let n_bodies = bodies.len();
+	scratch.f_acc.clear();
 	scratch.f_acc.resize(n_bodies, Vec3::ZERO);
+	scratch.tau_acc.clear();
 	scratch.tau_acc.resize(n_bodies, Vec3::ZERO);
+	scratch.dv.clear();
 	scratch.dv.resize(n_bodies, Vec3::ZERO);
+	scratch.dw.clear();
 	scratch.dw.resize(n_bodies, Vec3::ZERO);
 
 	let max_iter = 96.min(m * 4 + 8);
@@ -552,11 +576,15 @@ pub(super) fn solve_distance_position_pcg(
 		return;
 	}
 
+	scratch.lam_s.clear();
 	scratch.lam_s.resize(m, 0.0);
-	scratch.lam_s.fill(0.0);
+	scratch.res_s.clear();
 	scratch.res_s.resize(m, 0.0);
+	scratch.z_s.clear();
 	scratch.z_s.resize(m, 0.0);
+	scratch.p_s.clear();
 	scratch.p_s.resize(m, 0.0);
+	scratch.q_s.clear();
 	scratch.q_s.resize(m, 0.0);
 
 	let mut res_sq0 = 0.0_f64;
@@ -574,9 +602,13 @@ pub(super) fn solve_distance_position_pcg(
 	}
 
 	let n_bodies = bodies.len();
+	scratch.f_acc.clear();
 	scratch.f_acc.resize(n_bodies, Vec3::ZERO);
+	scratch.tau_acc.clear();
 	scratch.tau_acc.resize(n_bodies, Vec3::ZERO);
+	scratch.dv.clear();
 	scratch.dv.resize(n_bodies, Vec3::ZERO);
+	scratch.dw.clear();
 	scratch.dw.resize(n_bodies, Vec3::ZERO);
 
 	let max_iter = 96.min(m * 3 + 8);

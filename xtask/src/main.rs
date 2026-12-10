@@ -26,6 +26,7 @@ fn main() -> ExitCode {
 		"test" => run_test(),
 		"fmt" => run_fmt(),
 		"doc" => run_doc(),
+		"bench" => run_bench(),
 		"observer" => run_observer(),
 		"ci" => run_ci(),
 		"help" | "--help" | "-h" => {
@@ -54,13 +55,14 @@ fn print_usage() {
          \tcargo xtask <SUBCOMMAND>\n\
          \n\
          SUBCOMMANDS:\n\
-         \tci          Run license, fmt, clippy, test, doc (crates/*), and observer\n\
+         \tci          Run license, fmt, clippy, test, doc (crates/*), bench, and observer\n\
          \tlicense     Verify SPDX GPL-3.0-only headers on all new Rust sources\n\
          \tfmt         Run cargo fmt --all -- --check\n\
          \tclippy      Run cargo clippy --workspace --all-targets -- -D warnings\n\
          \tclippy-new  Run cargo clippy on baryon, crates/*, and xtask with -D warnings\n\
          \ttest        Run cargo test --workspace\n\
          \tdoc         Build docs for baryon and crates/* with RUSTDOCFLAGS=-D warnings\n\
+         \tbench       Compile all Criterion micro-benchmarks (cargo bench --no-run)\n\
          \tobserver    Lint and test observer/ if present\n\
          \thelp        Show this message"
 	);
@@ -186,6 +188,10 @@ fn run_doc() -> Result<(), ()> {
 	cargo_cmd(&arg_refs, &[("RUSTDOCFLAGS", "-D warnings")], Some(&root))
 }
 
+fn run_bench() -> Result<(), ()> {
+	cargo_cmd(&["bench", "--workspace", "--no-run"], &[], None)
+}
+
 fn run_observer() -> Result<(), ()> {
 	let root = workspace_root();
 	let obs_dir = root.join("observer");
@@ -238,7 +244,7 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
 
 fn run_license() -> Result<(), ()> {
 	let root = workspace_root();
-	let scan_dirs = ["crates", "xtask", "src", "examples", "tests", "observer"];
+	let scan_dirs = ["crates", "xtask", "src", "examples", "benches", "tests", "observer"];
 	let mut files = Vec::new();
 	for dir in scan_dirs {
 		let path = root.join(dir);
@@ -282,6 +288,7 @@ fn run_ci() -> Result<(), ()> {
 	run_clippy()?;
 	run_test()?;
 	run_doc()?;
+	run_bench()?;
 	run_observer()?;
 	Ok(())
 }

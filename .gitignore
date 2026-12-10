@@ -13,6 +13,9 @@ Thumbs.db
 /Asset
 /dist
 /docs
+/benchmarks/
+/tests/peel_*.rs
+/tests/benchmark_suites.rs
 *.csv
 *.zip
 *.exe

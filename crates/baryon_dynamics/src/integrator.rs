@@ -3,14 +3,14 @@
 
 use crate::storage::BodyStorage;
 use baryon_core::{BodyState, BodyType, LockAxis, MassProps, Motion};
-use baryon_math::{DVec3, Pose, Vec3, integrate_quat_delta};
+use baryon_math::{DVec3, F32x4, Pose, Vec3, Vec3x4, integrate_quat_delta};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
 #[cfg(feature = "parallel")]
-const PARALLEL_THRESHOLD: usize = 2048;
+const PARALLEL_THRESHOLD: usize = 64;
 #[cfg(feature = "parallel")]
-const MIN_PARALLEL_CHUNK_SIZE: usize = 1024;
+const MIN_PARALLEL_CHUNK_SIZE: usize = 64;
 
 /// Advances rotational velocity under Euler's free-body equations using `f64` RK4
 /// with monotone rotational kinetic-energy projection.
@@ -149,6 +149,214 @@ fn integrate_position_one(
 	mass_props.update_world_inertia(pose.orientation, state.body_type, locked);
 }
 
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn integrate_velocity_batch4(
+	motions: &mut [Motion],
+	masses: &[MassProps],
+	acceleration_field: Vec3,
+	clear_forces: bool,
+	dt: f32,
+) {
+	let dt4 = F32x4::splat(dt);
+	let acc_field = Vec3x4::splat(acceleration_field);
+
+	let lin_damping = F32x4::new(
+		motions[0].linear_damping,
+		motions[1].linear_damping,
+		motions[2].linear_damping,
+		motions[3].linear_damping,
+	);
+	let lin_damp = (F32x4::ONE + lin_damping * dt4).recip();
+	let mut lin_vel = Vec3x4::from_vecs([
+		motions[0].linear_velocity,
+		motions[1].linear_velocity,
+		motions[2].linear_velocity,
+		motions[3].linear_velocity,
+	]) * lin_damp;
+	let grav_scale = F32x4::new(
+		motions[0].gravity_scale,
+		motions[1].gravity_scale,
+		motions[2].gravity_scale,
+		motions[3].gravity_scale,
+	);
+	let ext_force = Vec3x4::from_vecs([
+		motions[0].external_force,
+		motions[1].external_force,
+		motions[2].external_force,
+		motions[3].external_force,
+	]);
+	let inv_mass = F32x4::new(
+		masses[0].inverse_mass,
+		masses[1].inverse_mass,
+		masses[2].inverse_mass,
+		masses[3].inverse_mass,
+	);
+	let lin_acc = acc_field * grav_scale + ext_force * inv_mass;
+	lin_vel += lin_acc * dt4;
+	let lin_out = lin_vel.to_vecs();
+
+	let ang_damping = F32x4::new(
+		motions[0].angular_damping,
+		motions[1].angular_damping,
+		motions[2].angular_damping,
+		motions[3].angular_damping,
+	);
+	let ang_damp = (F32x4::ONE + ang_damping * dt4).recip();
+	let mut ang_vel = Vec3x4::from_vecs([
+		motions[0].angular_velocity,
+		motions[1].angular_velocity,
+		motions[2].angular_velocity,
+		motions[3].angular_velocity,
+	]) * ang_damp;
+	let ang_acc = Vec3x4::from_vecs([
+		masses[0].inverse_inertia_tensor * motions[0].external_torque,
+		masses[1].inverse_inertia_tensor * motions[1].external_torque,
+		masses[2].inverse_inertia_tensor * motions[2].external_torque,
+		masses[3].inverse_inertia_tensor * motions[3].external_torque,
+	]);
+	ang_vel += ang_acc * dt4;
+	let ang_out = ang_vel.to_vecs();
+
+	for i in 0..4 {
+		motions[i].linear_velocity = lin_out[i];
+		motions[i].angular_velocity = ang_out[i];
+		if clear_forces {
+			motions[i].external_force = Vec3::ZERO;
+			motions[i].external_torque = Vec3::ZERO;
+		}
+	}
+}
+
+#[allow(clippy::too_many_arguments)]
+fn integrate_velocities_slice(
+	poses: &[Pose],
+	motions: &mut [Motion],
+	masses: &[MassProps],
+	states: &[BodyState],
+	acceleration_field: Vec3,
+	enable_gyroscopic_torque: bool,
+	clear_forces: bool,
+	dt: f32,
+) {
+	let n = poses.len();
+	let batches = n / 4;
+	for b in 0..batches {
+		let base = b * 4;
+		let s = &states[base..base + 4];
+		let all_fast = !enable_gyroscopic_torque
+			&& s.iter().all(|st| {
+				st.body_type == BodyType::Dynamic
+					&& !st.is_sleeping()
+					&& st.locked_axes.is_empty()
+					&& !st.uses_gyroscopic_torque()
+			});
+		if all_fast {
+			integrate_velocity_batch4(
+				&mut motions[base..base + 4],
+				&masses[base..base + 4],
+				acceleration_field,
+				clear_forces,
+				dt,
+			);
+		} else {
+			for k in 0..4 {
+				let i = base + k;
+				integrate_velocity_one(
+					&poses[i],
+					&mut motions[i],
+					&masses[i],
+					&states[i],
+					acceleration_field,
+					enable_gyroscopic_torque,
+					clear_forces,
+					dt,
+				);
+			}
+		}
+	}
+	for i in (batches * 4)..n {
+		integrate_velocity_one(
+			&poses[i],
+			&mut motions[i],
+			&masses[i],
+			&states[i],
+			acceleration_field,
+			enable_gyroscopic_torque,
+			clear_forces,
+			dt,
+		);
+	}
+}
+
+#[inline]
+fn integrate_position_batch4(
+	poses: &mut [Pose],
+	motions: &[Motion],
+	masses: &mut [MassProps],
+	states: &[BodyState],
+	dt: f32,
+) {
+	let dt4 = F32x4::splat(dt);
+	let pos_in = Vec3x4::from_vecs([
+		poses[0].position,
+		poses[1].position,
+		poses[2].position,
+		poses[3].position,
+	]);
+	let lin_vel = Vec3x4::from_vecs([
+		motions[0].linear_velocity,
+		motions[1].linear_velocity,
+		motions[2].linear_velocity,
+		motions[3].linear_velocity,
+	]);
+	let pos_out = (pos_in + lin_vel * dt4).to_vecs();
+
+	for i in 0..4 {
+		poses[i].position = pos_out[i];
+		poses[i].orientation = integrate_quat_delta(poses[i].orientation, motions[i].angular_velocity * dt);
+		masses[i].update_world_inertia(poses[i].orientation, states[i].body_type, states[i].locked_axes);
+	}
+}
+
+fn integrate_positions_slice(
+	poses: &mut [Pose],
+	motions: &[Motion],
+	masses: &mut [MassProps],
+	states: &mut [BodyState],
+	dt: f32,
+) {
+	let n = poses.len();
+	let batches = n / 4;
+	for b in 0..batches {
+		let base = b * 4;
+		let s = &states[base..base + 4];
+		let all_fast = s.iter().all(|st| {
+			st.body_type != BodyType::Static
+				&& !st.is_sleeping()
+				&& !st.is_ccd_integrated()
+				&& st.locked_axes.is_empty()
+		});
+		if all_fast {
+			integrate_position_batch4(
+				&mut poses[base..base + 4],
+				&motions[base..base + 4],
+				&mut masses[base..base + 4],
+				&states[base..base + 4],
+				dt,
+			);
+		} else {
+			for k in 0..4 {
+				let i = base + k;
+				integrate_position_one(&mut poses[i], &motions[i], &mut masses[i], &mut states[i], dt);
+			}
+		}
+	}
+	for i in (batches * 4)..n {
+		integrate_position_one(&mut poses[i], &motions[i], &mut masses[i], &mut states[i], dt);
+	}
+}
+
 #[cfg_attr(not(feature = "parallel"), allow(unused_variables))]
 pub(crate) fn integrate_velocities(
 	storage: &mut BodyStorage,
@@ -168,51 +376,38 @@ pub(crate) fn integrate_velocities(
 		let chunk_size = poses
 			.len()
 			.div_ceil(thread_count.max(1) * 4)
-			.max(MIN_PARALLEL_CHUNK_SIZE);
+			.max(MIN_PARALLEL_CHUNK_SIZE)
+			.next_multiple_of(4);
 		poses
 			.par_chunks(chunk_size)
 			.zip(motions.par_chunks_mut(chunk_size))
 			.zip(masses.par_chunks(chunk_size))
 			.zip(states.par_chunks(chunk_size))
 			.for_each(|(((p_chunk, mot_chunk), mp_chunk), s_chunk)| {
-				for (((pose, motion), mass_props), state) in p_chunk
-					.iter()
-					.zip(mot_chunk.iter_mut())
-					.zip(mp_chunk.iter())
-					.zip(s_chunk.iter())
-				{
-					integrate_velocity_one(
-						pose,
-						motion,
-						mass_props,
-						state,
-						acceleration_field,
-						enable_gyroscopic_torque,
-						clear_forces,
-						dt,
-					);
-				}
+				integrate_velocities_slice(
+					p_chunk,
+					mot_chunk,
+					mp_chunk,
+					s_chunk,
+					acceleration_field,
+					enable_gyroscopic_torque,
+					clear_forces,
+					dt,
+				);
 			});
 		return;
 	}
 
-	for (((pose, motion), mass_props), state) in poses
-		.iter()
-		.zip(motions.iter_mut())
-		.zip(masses.iter())
-		.zip(states.iter())
-	{
-		integrate_velocity_one(
-			pose,
-			motion,
-			mass_props,
-			state,
-			acceleration_field,
-			enable_gyroscopic_torque,
-			clear_forces,
-			dt,
-		);
-	}
+	integrate_velocities_slice(
+		poses,
+		motions,
+		masses,
+		states,
+		acceleration_field,
+		enable_gyroscopic_torque,
+		clear_forces,
+		dt,
+	);
 }
 
 #[cfg_attr(not(feature = "parallel"), allow(unused_variables))]
@@ -227,31 +422,18 @@ pub(crate) fn integrate_positions(storage: &mut BodyStorage, dt: f32, thread_cou
 		let chunk_size = poses
 			.len()
 			.div_ceil(thread_count.max(1) * 4)
-			.max(MIN_PARALLEL_CHUNK_SIZE);
+			.max(MIN_PARALLEL_CHUNK_SIZE)
+			.next_multiple_of(4);
 		poses
 			.par_chunks_mut(chunk_size)
 			.zip(motions.par_chunks(chunk_size))
 			.zip(masses.par_chunks_mut(chunk_size))
 			.zip(states.par_chunks_mut(chunk_size))
 			.for_each(|(((p_chunk, mot_chunk), mp_chunk), s_chunk)| {
-				for (((pose, motion), mass_props), state) in p_chunk
-					.iter_mut()
-					.zip(mot_chunk.iter())
-					.zip(mp_chunk.iter_mut())
-					.zip(s_chunk.iter_mut())
-				{
-					integrate_position_one(pose, motion, mass_props, state, dt);
-				}
+				integrate_positions_slice(p_chunk, mot_chunk, mp_chunk, s_chunk, dt);
 			});
 		return;
 	}
 
-	for (((pose, motion), mass_props), state) in poses
-		.iter_mut()
-		.zip(motions.iter())
-		.zip(masses.iter_mut())
-		.zip(states.iter_mut())
-	{
-		integrate_position_one(pose, motion, mass_props, state, dt);
-	}
+	integrate_positions_slice(poses, motions, masses, states, dt);
 }

@@ -3,7 +3,7 @@
 
 use super::NarrowPhase;
 use crate::query::SweepHit;
-use crate::shape::{Shape, Triangle};
+use crate::shape::{Shape, StaticMeshData, Triangle};
 use baryon_math::{Aabb, Pose, Vec3, try_normalize_vec3};
 
 impl NarrowPhase {
@@ -55,9 +55,7 @@ impl NarrowPhase {
 		}
 
 		if let Shape::StaticMesh(mesh_b) = shape_b {
-			return sweep_against_triangles(shape_a, start_pose_a, dir, max_distance, pose_b, |qaabb, cb| {
-				mesh_b.query_triangles(qaabb, cb)
-			});
+			return sweep_against_static_mesh(shape_a, start_pose_a, dir, max_distance, mesh_b, pose_b);
 		}
 		if let Shape::Heightfield(hf_b) = shape_b {
 			return sweep_against_triangles(shape_a, start_pose_a, dir, max_distance, pose_b, |qaabb, cb| {
@@ -78,7 +76,22 @@ impl NarrowPhase {
 			return sweep_sphere_against_shape(*radius, start_pose_a.position, dir, max_distance, shape_b, pose_b);
 		}
 
-		if Self::test_overlap(shape_a, start_pose_a, shape_b, pose_b) {
+		let mut skip_initial_overlap = false;
+		let mut t = 0.0_f32;
+
+		if let Shape::Triangle(tri) = shape_b {
+			match analytic_triangle_preflight(shape_a, start_pose_a, dir, max_distance, tri, pose_b) {
+				TriPreflight::Hit(hit) => return Some(hit),
+				TriPreflight::Miss => return None,
+				TriPreflight::StartAt(t_plane) => {
+					skip_initial_overlap = true;
+					t = t_plane;
+				}
+				TriPreflight::Unknown => {}
+			}
+		}
+
+		if !skip_initial_overlap && Self::test_overlap(shape_a, start_pose_a, shape_b, pose_b) {
 			return Some(SweepHit {
 				point: start_pose_a.position,
 				normal: -dir,
@@ -90,7 +103,6 @@ impl NarrowPhase {
 
 		const HIT_TOLERANCE: f32 = 5e-4;
 		const MAX_ITER: usize = 48;
-		let mut t = 0.0_f32;
 		let mut last_valid_pt_b = pose_b.position;
 		let mut last_valid_norm = -dir;
 
@@ -133,6 +145,135 @@ impl NarrowPhase {
 			}
 		}
 		None
+	}
+}
+
+fn sweep_against_static_mesh(
+	shape_a: &Shape,
+	start_pose_a: &Pose,
+	dir: Vec3,
+	max_distance: f32,
+	mesh_b: &StaticMeshData,
+	pose_b: &Pose,
+) -> Option<SweepHit> {
+	let inv_rot = pose_b.orientation.conjugate();
+	let local_start = Pose::new(
+		inv_rot * (start_pose_a.position - pose_b.position),
+		inv_rot * start_pose_a.orientation,
+	);
+	let local_dir = inv_rot * dir;
+	let local_aabb = shape_a.compute_local_aabb().transform_by_pose(&local_start);
+	let c0 = (local_aabb.min + local_aabb.max) * 0.5;
+	let expand = (local_aabb.max - local_aabb.min) * 0.5 + Vec3::splat(1e-3);
+
+	let mut best: Option<SweepHit> = None;
+	mesh_b.query_ray_swept(c0, local_dir, expand, max_distance, |tri, best_t| {
+		let tri_shape = Shape::Triangle(*tri);
+		if let Some(hit) = NarrowPhase::sweep_shape(shape_a, start_pose_a, dir, *best_t, &tri_shape, pose_b)
+			&& best.is_none_or(|b| hit.distance < b.distance)
+		{
+			*best_t = hit.distance;
+			best = Some(SweepHit {
+				fraction: (hit.distance / max_distance).clamp(0.0, 1.0),
+				..hit
+			});
+		}
+	});
+	best
+}
+
+enum TriPreflight {
+	Hit(SweepHit),
+	Miss,
+	StartAt(f32),
+	Unknown,
+}
+
+fn analytic_triangle_preflight(
+	shape_a: &Shape,
+	start_pose_a: &Pose,
+	dir: Vec3,
+	max_distance: f32,
+	tri: &Triangle,
+	pose_b: &Pose,
+) -> TriPreflight {
+	let v0 = pose_b.transform_point(tri.v0);
+	let v1 = pose_b.transform_point(tri.v1);
+	let v2 = pose_b.transform_point(tri.v2);
+	let Some(tri_n) = try_normalize_vec3((v1 - v0).cross(v2 - v0)) else {
+		return TriPreflight::Unknown;
+	};
+
+	match shape_a {
+		Shape::Capsule { radius, height } => {
+			let axis = start_pose_a.orientation * Vec3::Y;
+			let half_h = 0.5 * *height;
+			let p0 = start_pose_a.position - axis * half_h;
+			let p1 = start_pose_a.position + axis * half_h;
+			let d0 = (p0 - v0).dot(tri_n);
+			let d1 = (p1 - v0).dot(tri_n);
+			if !((d0 > *radius && d1 > *radius) || (d0 < -*radius && d1 < -*radius)) {
+				return TriPreflight::Unknown;
+			}
+			let n = if d0 > 0.0 { tri_n } else { -tri_n };
+			let denom = dir.dot(n);
+			if denom >= -1e-6 {
+				return TriPreflight::Miss;
+			}
+			let a0 = d0.abs();
+			let a1 = d1.abs();
+			let d_min = a0.min(a1);
+			let t_plane = (*radius - d_min) / denom;
+			if t_plane < 0.0 || t_plane > max_distance {
+				return TriPreflight::Miss;
+			}
+			let hit_at = |endpoint: Vec3| -> Option<SweepHit> {
+				let contact_pt = endpoint + dir * t_plane - n * *radius;
+				point_in_triangle(contact_pt, v0, v1, v2, tri_n).then(|| SweepHit {
+					point: contact_pt,
+					normal: n,
+					distance: t_plane,
+					fraction: (t_plane / max_distance).clamp(0.0, 1.0),
+					body: None,
+				})
+			};
+			if (a0 - a1).abs() <= 1e-4 {
+				let mid = (p0 + p1) * 0.5;
+				if let Some(hit) = hit_at(mid).or_else(|| hit_at(p0)).or_else(|| hit_at(p1)) {
+					return TriPreflight::Hit(hit);
+				}
+			} else {
+				let p_near = if a0 < a1 { p0 } else { p1 };
+				if let Some(hit) = hit_at(p_near) {
+					return TriPreflight::Hit(hit);
+				}
+			}
+			TriPreflight::StartAt(t_plane.max(0.0))
+		}
+		Shape::Box { half_extents } => {
+			let ax = start_pose_a.orientation * Vec3::X;
+			let ay = start_pose_a.orientation * Vec3::Y;
+			let az = start_pose_a.orientation * Vec3::Z;
+			let r_eff = ax.dot(tri_n).abs() * half_extents.x
+				+ ay.dot(tri_n).abs() * half_extents.y
+				+ az.dot(tri_n).abs() * half_extents.z;
+			let d_center = (start_pose_a.position - v0).dot(tri_n);
+			let d_abs = d_center.abs();
+			if d_abs <= r_eff {
+				return TriPreflight::Unknown;
+			}
+			let n = if d_center > 0.0 { tri_n } else { -tri_n };
+			let denom = dir.dot(n);
+			if denom >= -1e-6 {
+				return TriPreflight::Miss;
+			}
+			let t_plane = (r_eff - d_abs) / denom;
+			if t_plane < 0.0 || t_plane > max_distance {
+				return TriPreflight::Miss;
+			}
+			TriPreflight::StartAt(t_plane.max(0.0))
+		}
+		_ => TriPreflight::Unknown,
 	}
 }
 
