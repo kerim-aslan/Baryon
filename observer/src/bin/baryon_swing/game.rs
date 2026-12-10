@@ -153,6 +153,8 @@ pub struct GrabbedProp {
 	pub body: BodyHandle,
 	pub world_pos: Vec3,
 	pub hold_time: f32,
+	pub local_anchor: Vec3,
+	pub rope_len: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -255,7 +257,8 @@ pub struct SwingSimulation {
 	pub zip_cooldown: f32,
 	pub ring_bursts: Vec<RingBurst>,
 	pub wall_normal: Vec3,
-	pub prev_web_hold: bool,
+	pub prev_left_hold: bool,
+	pub prev_right_hold: bool,
 	pub prev_jump: bool,
 	pub next_right_hand: bool,
 	pub score: u32,
@@ -312,7 +315,8 @@ impl SwingSimulation {
 			zip_cooldown: 0.0,
 			ring_bursts: Vec::new(),
 			wall_normal: Vec3::ZERO,
-			prev_web_hold: false,
+			prev_left_hold: false,
+			prev_right_hold: false,
 			prev_jump: false,
 			next_right_hand: true,
 			score: 0,
@@ -848,7 +852,14 @@ impl SwingSimulation {
 		let filter = QueryFilter::from_layer_mask(BUILDING_LAYER)
 			.with_exclude_body(self.player_handle)
 			.with_triggers(false);
-		let probe_dirs = [flat_fwd, right, -right, (flat_fwd + right).normalize_or_zero(), (flat_fwd - right).normalize_or_zero()];
+		let probe_dirs = [
+			flat_fwd,
+			-flat_fwd,
+			right,
+			-right,
+			(flat_fwd + right).normalize_or_zero(),
+			(flat_fwd - right).normalize_or_zero(),
+		];
 		for dir in probe_dirs {
 			if let Some(hit) = self.world.raycast_filtered(player_pos, dir, 1.35, filter)
 				&& hit.normal.y.abs() < 0.32
@@ -955,76 +966,95 @@ impl SwingSimulation {
 		// Always update live target preview for HUD & 3D target reticle
 		self.preview_target = self.find_web_target(player_pos);
 
-		let any_web_hold = keys.web_reel_hold || keys.web_swing_hold;
-		let web_just_pressed = any_web_hold && !self.prev_web_hold;
+		let left_hold = keys.web_reel_hold;
+		let right_hold = keys.web_swing_hold;
+		let left_just_pressed = left_hold && !self.prev_left_hold;
+		let right_just_pressed = right_hold && !self.prev_right_hold;
 		let jump_just_pressed = keys.jump && !self.prev_jump;
 
-		// Handle dynamic crate Web-Grab & Fling!
+		// Right Click = Unilateral physical web-rope on dynamic crates (never drags the player!)
 		if self.grabbed_prop.is_some() {
-			if !keys.web_reel_hold || keys.web_swing_hold {
-				// Releasing Left Click (or tapping Right Click) flings the crate along the crosshair!
-				self.release_or_throw_prop(true);
-				self.score += 50;
+			if !right_hold {
+				self.release_or_throw_prop(false);
 			} else if let Some(mut grab) = self.grabbed_prop {
 				grab.hold_time += sim_dt;
-				let (look_dir, _, right_vec) = compute_camera_basis(self.cam_yaw, self.cam_pitch);
-				let hold_target = player_pos + look_dir * 4.8 + right_vec * 0.9 + Vec3::Y * 0.7;
+				grab.rope_len = (grab.rope_len - 10.0 * sim_dt).max(4.8);
+				let hand_pos = player_pos + Vec3::new(0.0, 0.55, 0.0);
 				if let Ok(mut b) = self.world.body_mut(grab.body) {
-					let p = b.position();
-					grab.world_pos = p;
-					let to_hold = hold_target - p;
-					let dist = to_hold.length();
-					let desired_vel = if dist > 1.5 {
-						to_hold.normalize_or_zero() * (dist * 4.8).clamp(18.0, 48.0)
-					} else {
-						to_hold * 9.0 + vel
-					};
-					let _ = b.set_gravity_scale(0.0);
-					let _ = b.set_linear_velocity(desired_vel);
-					let _ = b.set_angular_velocity(Vec3::new(2.0, 3.5, 1.5));
+					let world_anchor = b.pose().transform_point(grab.local_anchor);
+					grab.world_pos = world_anchor;
+					let to_hand = hand_pos - world_anchor;
+					let dist = to_hand.length();
+					if dist > grab.rope_len && dist > 1e-4 {
+						let dir = to_hand / dist;
+						let stretch = dist - grab.rope_len;
+						let crate_vel = b.linear_velocity();
+						let rel_along = (crate_vel - vel).dot(dir);
+						let mass = b.view().mass_props.mass.max(1.0);
+						let pull_mag =
+							((stretch * 120.0 - rel_along * 14.0) * mass * sim_dt).clamp(0.0, mass * 160.0 * sim_dt);
+						let lift = Vec3::Y * (10.0 * mass * sim_dt);
+						let _ = b.apply_impulse_at_point(dir * pull_mag + lift, world_anchor);
+					}
 					b.wake();
 					self.grabbed_prop = Some(grab);
 				} else {
-					self.grabbed_prop = None;
+					self.release_or_throw_prop(false);
 				}
 			}
-		} else if web_just_pressed || (any_web_hold && self.active_web.is_none() && !grounded) {
-			if let Some(target) = self.preview_target {
-				if target.is_prop && keys.web_reel_hold {
-					// Web-Grab a dynamic crate!
-					self.detach_web();
-					self.grabbed_prop = Some(GrabbedProp {
-						body: target.body,
-						world_pos: target.point,
-						hold_time: 0.0,
-					});
-					self.next_right_hand = !self.next_right_hand;
-				} else if !target.is_prop {
-					// Attach a real unilateral Baryon Rope joint to a building!
-					let local_anchor = self
-						.world
-						.body(target.body)
-						.map(|b| b.pose.orientation.conjugate() * (target.point - b.pose.position))
-						.unwrap_or(Vec3::ZERO);
-					let player_attach = player_pos + Vec3::new(0.0, 0.55, 0.0);
-					let dist = (player_attach - target.point).length();
-					let initial_len = (dist * 0.97).clamp(MIN_WEB_LENGTH, MAX_WEB_RANGE);
-					let joint = self.create_web_joint(target.body, local_anchor, initial_len);
-					self.active_web = Some(ActiveWeb {
-						anchor: target.point,
-						length: initial_len,
-						taut: true,
-						reeling: keys.web_reel_hold,
-						right_hand: self.next_right_hand,
-						joint,
-					});
-					self.next_right_hand = !self.next_right_hand;
-					if vel.length() < 10.0 {
-						vel += flat_fwd * 8.0;
-					}
+		} else if right_just_pressed
+			&& let Some(target) = self.preview_target
+			&& target.is_prop
+		{
+			let local_anchor = self
+				.world
+				.body(target.body)
+				.map(|b| b.pose.orientation.conjugate() * (target.point - b.pose.position))
+				.unwrap_or(Vec3::ZERO);
+			let hand_pos = player_pos + Vec3::new(0.0, 0.55, 0.0);
+			let rope_len = (hand_pos - target.point).length().clamp(4.5, 45.0);
+			if let Ok(mut b) = self.world.body_mut(target.body) {
+				let _ = b.set_gravity_scale(1.0);
+				b.wake();
+			}
+			self.grabbed_prop = Some(GrabbedProp {
+				body: target.body,
+				world_pos: target.point,
+				hold_time: 0.0,
+				local_anchor,
+				rope_len,
+			});
+			self.next_right_hand = !self.next_right_hand;
+		}
+
+		// Left Click = Wall / Building Web-Swing (works independently even while holding a box with RMB!)
+		if left_just_pressed || (left_hold && self.active_web.is_none() && !grounded) {
+			if let Some(target) = self.preview_target
+				&& !target.is_prop
+			{
+				let local_anchor = self
+					.world
+					.body(target.body)
+					.map(|b| b.pose.orientation.conjugate() * (target.point - b.pose.position))
+					.unwrap_or(Vec3::ZERO);
+				let player_attach = player_pos + Vec3::new(0.0, 0.55, 0.0);
+				let dist = (player_attach - target.point).length();
+				let initial_len = (dist * 0.97).clamp(MIN_WEB_LENGTH, MAX_WEB_RANGE);
+				let joint = self.create_web_joint(target.body, local_anchor, initial_len);
+				self.active_web = Some(ActiveWeb {
+					anchor: target.point,
+					length: initial_len,
+					taut: true,
+					reeling: keys.reel_or_sprint,
+					right_hand: self.next_right_hand,
+					joint,
+				});
+				self.next_right_hand = !self.next_right_hand;
+				if vel.length() < 10.0 {
+					vel += flat_fwd * 8.0;
 				}
 			}
-		} else if !any_web_hold {
+		} else if !left_hold {
 			self.detach_web();
 		}
 
@@ -1047,7 +1077,7 @@ impl SwingSimulation {
 		let mut gravity_scale = PLAYER_GRAVITY_SCALE;
 
 		if let Some(mut web) = self.active_web {
-			// Left Click = Reel-In (pulls toward anchor); Right Click = Hinge Pendulum Swing
+			// Left Click = Original Reel-In / Swing behavior
 			let is_reeling = keys.web_reel_hold;
 			web.reeling = is_reeling;
 			self.state = if is_reeling {
@@ -1159,8 +1189,9 @@ impl SwingSimulation {
 				self.state = HeroState::Airborne;
 			}
 		} else {
-			// Airborne: check for Wall-Run when holding forward or sprint near a skyscraper wall
-			let wall = if keys.forward || keys.reel_or_sprint {
+			// Airborne: stick to wall if already clinging or moving into a building wall
+			let was_on_wall = self.state == HeroState::WallRunning;
+			let wall = if was_on_wall || keys.forward || keys.reel_or_sprint {
 				self.detect_runnable_wall(player_pos, flat_fwd, right)
 			} else {
 				None
@@ -1169,26 +1200,35 @@ impl SwingSimulation {
 			if let Some(wn) = wall {
 				self.state = HeroState::WallRunning;
 				self.wall_normal = wn;
-				gravity_scale = 0.05;
+				gravity_scale = 0.0;
 
-				// Project camera forward onto wall plane (allows both vertical & horizontal wall running!)
 				let wall_up = Vec3::Y;
 				let wall_tangent = (flat_fwd - wn * flat_fwd.dot(wn)).normalize_or_zero();
-				let run_speed = if keys.reel_or_sprint { 22.0 } else { 15.0 };
+				let run_speed = 15.0;
 
-				let desired_vel = if keys.forward && self.cam_pitch < -0.22 {
-					// Looking up: run straight up the skyscraper!
+				let desired_vel = if keys.reel_or_sprint {
+					// Shift held on wall: descend smoothly down the wall
+					Vec3::new(0.0, -14.0, 0.0)
+				} else if keys.forward && self.cam_pitch < -0.22 {
 					wall_up * run_speed + wall_tangent * 4.0
 				} else if keys.forward {
 					wall_tangent * run_speed + wall_up * 7.5
+				} else if keys.backward {
+					-wall_tangent * (run_speed * 0.7)
+				} else if keys.left || keys.right {
+					let side = (move_dir - wn * move_dir.dot(wn)).normalize_or_zero();
+					side * (run_speed * 0.75)
 				} else {
-					wall_tangent * (run_speed * 0.7) + wall_up * 3.0
+					// Holding still on wall: cling without falling
+					Vec3::ZERO
 				};
 
-				vel = vel + (desired_vel - vel) * (10.0 * sim_dt).min(1.0);
-				// Keep gently pressed against wall
-				vel -= wn * 3.5 * sim_dt;
-				self.walk_phase += run_speed * sim_dt * 1.1;
+				vel = vel + (desired_vel - vel) * (12.0 * sim_dt).min(1.0);
+				// Keep gently pressed against wall so cling doesn't drift off
+				vel -= wn * 2.0 * sim_dt;
+				if desired_vel.length_squared() > 0.25 {
+					self.walk_phase += run_speed * sim_dt * 1.1;
+				}
 
 				if jump_just_pressed {
 					vel = wn * 13.5 + Vec3::Y * 14.0 + flat_fwd * 6.5;
@@ -1427,7 +1467,8 @@ impl SwingSimulation {
 
 		self.update_spring_camera(new_pos, new_vel, sim_dt);
 
-		self.prev_web_hold = any_web_hold;
+		self.prev_left_hold = left_hold;
+		self.prev_right_hold = right_hold;
 		self.prev_jump = keys.jump;
 	}
 

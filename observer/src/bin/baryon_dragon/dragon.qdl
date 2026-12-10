@@ -1,0 +1,53 @@
+styles {
+  hud_med {
+    font_size: 14
+  }
+}
+
+root qstd::vbox {
+  spacing: 8
+  paddings: 10
+  color: "monet(SurfaceContainerLowest)"
+
+  node qstd::hbox {
+    anchor: "top-fill"
+    spacing: 10
+    paddings: 10
+    color: "monet(SurfaceContainer)"
+    corner_radius: 14
+    scrollable: true
+
+    node qstd::text {
+      text: "BARYON DRAGON"
+      color: "monet(Primary)"
+      font_size: 19
+    }
+
+    node qstd::button "btn_fire" {
+      text: "Fire Breath (LMB / F)"
+      variant: "filled"
+      on_click: "ToggleFire"
+    }
+
+    node qstd::button "btn_reset" {
+      text: "Reset World (R)"
+      variant: "tonal"
+      on_click: "ResetWorld"
+    }
+
+    node qstd::text "hud_status" {
+      style: "hud_med"
+      text: "Speed: 0 km/h | Alt: 18 m | Score: 0"
+      color: "monet(OnSurface)"
+    }
+  }
+
+  node qstd::hbox {
+    anchor: "fill"
+    spacing: 10
+
+    node baryon::dragon_viewport "viewport" {
+      anchor: "fill"
+    }
+  }
+}

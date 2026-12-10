@@ -1,0 +1,83 @@
+styles {
+  hud_big {
+    font_size: 18
+  }
+  hud_med {
+    font_size: 14
+  }
+}
+
+root qstd::vbox {
+  spacing: 8
+  paddings: 10
+  color: "monet(SurfaceContainerLowest)"
+
+  node qstd::hbox {
+    anchor: "top-fill"
+    spacing: 10
+    paddings: 10
+    color: "monet(SurfaceContainer)"
+    corner_radius: 14
+    scrollable: true
+
+    node qstd::text {
+      text: "BARYON BIRDS"
+      color: "monet(Primary)"
+      font_size: 19
+    }
+
+    node qstd::combobox "level_selector" {
+      title: "Level"
+      items: [
+        "1: Wood Tower",
+        "2: Ice & Glass Fortress",
+        "3: Twin Towers & TNT",
+        "4: Stone Pyramid",
+        "5: Domino Bridge",
+        "6: Hanging Wrecking Ball",
+        "7: Mega Citadel"
+      ]
+      selected: 0
+      on_changed: "SelectLevel"
+    }
+
+    node qstd::button "btn_cam" {
+      text: "Cam: Bird-POV (C)"
+      variant: "tonal"
+      on_click: "ToggleCamera"
+    }
+
+    node qstd::button "btn_ability" {
+      text: "Ability (Space)"
+      variant: "filled"
+      on_click: "TriggerAbility"
+    }
+
+    node qstd::button "btn_next" {
+      text: "Next Bird (N)"
+      variant: "tonal"
+      on_click: "NextBird"
+    }
+
+    node qstd::button "btn_reset" {
+      text: "Reset (R)"
+      variant: "tonal"
+      on_click: "ResetLevel"
+    }
+
+    node qstd::text "hud_status" {
+      style: "hud_med"
+      text: "Score: 0 | Pigs: 0 | Birds: 3"
+      color: "monet(OnSurface)"
+    }
+  }
+
+  node qstd::hbox {
+    anchor: "fill"
+    spacing: 10
+
+    node baryon::birds_viewport "viewport" {
+      anchor: "fill"
+    }
+  }
+}
