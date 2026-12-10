@@ -278,6 +278,69 @@ fn gjk_distance_impl(shape_a: &Shape, pose_a: &Pose, shape_b: &Shape, pose_b: &P
 			let n = if d > 1e-8 { diff / d } else { Vec3::Y };
 			return (sep, closest_a, pose_b.position + n * *radius);
 		}
+		// SAT-based Box vs Box: iterative GJK diverges on high-aspect-ratio rotated boxes
+		// because the initial simplex vertex lands on a far corner of the Minkowski difference,
+		// producing large-magnitude coordinates that cause catastrophic cancellation.
+		(Shape::Box { half_extents: ext_a }, Shape::Box { half_extents: ext_b }) => {
+			let axes_a = [
+				pose_a.orientation * Vec3::X,
+				pose_a.orientation * Vec3::Y,
+				pose_a.orientation * Vec3::Z,
+			];
+			let axes_b = [
+				pose_b.orientation * Vec3::X,
+				pose_b.orientation * Vec3::Y,
+				pose_b.orientation * Vec3::Z,
+			];
+			let d = pose_a.position - pose_b.position;
+			let candidates = [
+				axes_a[0],
+				axes_a[1],
+				axes_a[2],
+				axes_b[0],
+				axes_b[1],
+				axes_b[2],
+				axes_a[0].cross(axes_b[0]),
+				axes_a[0].cross(axes_b[1]),
+				axes_a[0].cross(axes_b[2]),
+				axes_a[1].cross(axes_b[0]),
+				axes_a[1].cross(axes_b[1]),
+				axes_a[1].cross(axes_b[2]),
+				axes_a[2].cross(axes_b[0]),
+				axes_a[2].cross(axes_b[1]),
+				axes_a[2].cross(axes_b[2]),
+			];
+			let mut best_sep = f32::NEG_INFINITY;
+			let mut best_l = Vec3::Y;
+			for raw in candidates {
+				let len_sq = raw.length_squared();
+				if len_sq < 1e-6 {
+					continue;
+				}
+				let mut l = raw / len_sq.sqrt();
+				if d.dot(l) < 0.0 {
+					l = -l;
+				}
+				let ra = ext_a.x * axes_a[0].dot(l).abs()
+					+ ext_a.y * axes_a[1].dot(l).abs()
+					+ ext_a.z * axes_a[2].dot(l).abs();
+				let rb = ext_b.x * axes_b[0].dot(l).abs()
+					+ ext_b.y * axes_b[1].dot(l).abs()
+					+ ext_b.z * axes_b[2].dot(l).abs();
+				let sep = d.dot(l) - (ra + rb);
+				if sep > best_sep {
+					best_sep = sep;
+					best_l = l;
+				}
+			}
+			// Compute surface witness points from best_l (valid for both separated and
+			// penetrating cases). When penetrating, CCD needs a real normal (p_a − p_b)
+			// to compute closing velocity — returning body centers gives a degenerate normal.
+			let p_a = Shape::Box { half_extents: *ext_a }.support_point(pose_a, -best_l);
+			let rel_b = pose_b.orientation.inverse() * (p_a - pose_b.position);
+			let p_b = pose_b.position + pose_b.orientation * rel_b.clamp(-*ext_b, *ext_b);
+			return (best_sep.max(0.0), p_a, p_b);
+		}
 		_ => {}
 	}
 
