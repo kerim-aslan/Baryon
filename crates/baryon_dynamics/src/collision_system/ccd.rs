@@ -81,6 +81,21 @@ fn min_half_thickness(shape: &Shape) -> f32 {
 	shape.compute_local_aabb().half_extents().min_element().max(0.0)
 }
 
+/// Contact normal (A to B) from GJK witness points. When the witnesses coincide (exact
+/// face-to-face touch), A is backed off along its incoming motion and the distance query is
+/// repeated; if that still does not separate the pair (e.g. pure tangential sliding), the
+/// normal is unknown and `None` is returned so the discrete solver keeps ownership.
+#[inline]
+fn touch_normal(sa: &Shape, pose_a: &Pose, sb: &Shape, pose_b: &Pose, p_a: Vec3, p_b: Vec3, rel_lin: Vec3) -> Option<Vec3> {
+	if let Some(n) = try_normalize_vec3(p_b - p_a) {
+		return Some(n);
+	}
+	let back = try_normalize_vec3(rel_lin)? * (-4.0 * PhysicsConstants::LINEAR_SLOP);
+	let probe = Pose::new(pose_a.position + back, pose_a.orientation);
+	let (_, qa, qb) = NarrowPhase::gjk_distance(sa, &probe, sb, pose_b);
+	try_normalize_vec3(qb - qa)
+}
+
 /// For a pair already touching at `t = 0`, returns a clamped time of impact when the
 /// closing motion along the contact normal over the remaining step would exceed a
 /// penetration budget (half the thinner shape's thickness, floored at `LINEAR_SLOP`).
@@ -106,10 +121,10 @@ fn initial_touch_limit(
 			if info.has_collision && info.normal.is_finite() {
 				(info.normal, info.penetration.max(0.0))
 			} else {
-				(try_normalize_vec3(p_b - p_a)?, 0.0)
+				(touch_normal(sa, pose_a, sb, pose_b, p_a, p_b, rel_lin)?, 0.0)
 			}
 		}
-		None => (try_normalize_vec3(p_b - p_a)?, -dist),
+		None => (touch_normal(sa, pose_a, sb, pose_b, p_a, p_b, rel_lin)?, -dist),
 	};
 	let lin_closing = rel_lin.dot(normal_ab);
 	let rot_closing = ang_a.cross(normal_ab).length() * r_max_a + ang_b.cross(normal_ab).length() * r_max_b;
@@ -525,4 +540,159 @@ pub(crate) fn apply_ccd_pass(
 		storage.masses[d].update_world_inertia(up.new_orientation, st.body_type, st.locked_axes);
 	}
 	true
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::{BodyDesc, PhysicsWorld};
+
+	fn wall() -> Shape {
+		Shape::Box {
+			half_extents: Vec3::new(0.02, 5.0, 5.0),
+		}
+	}
+
+	#[test]
+	fn initial_touch_limit_ignores_slow_and_separating_motion() {
+		let a = Shape::Box {
+			half_extents: Vec3::splat(0.25),
+		};
+		let b = wall();
+		let pose_a = Pose::from_position(Vec3::new(-0.27, 0.0, 0.0));
+		let pose_b = Pose::IDENTITY;
+		let (d, pa, pb) = NarrowPhase::gjk_distance(&a, &pose_a, &b, &pose_b);
+		let dt = 1.0 / 60.0;
+
+		// Slow approach stays within the penetration budget: the discrete solver owns it.
+		let slow = Vec3::new(0.05, 0.0, 0.0);
+		assert!(
+			initial_touch_limit((&a, &pose_a, 0.0, Vec3::ZERO), (&b, &pose_b, 0.0, Vec3::ZERO), slow, (d, pa, pb), slow.length(), dt)
+				.is_none()
+		);
+		// Separating motion never clamps, however fast.
+		let away = Vec3::new(-300.0, 0.0, 0.0);
+		assert!(
+			initial_touch_limit((&a, &pose_a, 0.0, Vec3::ZERO), (&b, &pose_b, 0.0, Vec3::ZERO), away, (d, pa, pb), 300.0, dt)
+				.is_none()
+		);
+		// Fast tangential sliding along the wall never clamps.
+		let slide = Vec3::new(0.0, 0.0, 300.0);
+		assert!(
+			initial_touch_limit((&a, &pose_a, 0.0, Vec3::ZERO), (&b, &pose_b, 0.0, Vec3::ZERO), slide, (d, pa, pb), 300.0, dt)
+				.is_none()
+		);
+	}
+
+	#[test]
+	fn initial_touch_limit_clamps_fast_approach_within_budget() {
+		let a = Shape::Box {
+			half_extents: Vec3::splat(0.25),
+		};
+		let b = wall();
+		let pose_a = Pose::from_position(Vec3::new(-0.27, 0.0, 0.0));
+		let pose_b = Pose::IDENTITY;
+		let (d, pa, pb) = NarrowPhase::gjk_distance(&a, &pose_a, &b, &pose_b);
+		let dt = 1.0 / 60.0;
+		let fast = Vec3::new(200.0, 0.0, 0.0);
+		let t = initial_touch_limit((&a, &pose_a, 0.0, Vec3::ZERO), (&b, &pose_b, 0.0, Vec3::ZERO), fast, (d, pa, pb), 200.0, dt)
+			.expect("fast approach into a thin wall must be clamped");
+		assert!((0.0..dt).contains(&t));
+		// Travel along the normal must not exceed the budget (half of the wall's 0.02 half-thickness).
+		let budget = 0.5 * 0.02_f32;
+		assert!(200.0 * t <= budget + 1e-5, "advance {} exceeds budget {budget}", 200.0 * t);
+	}
+
+	/// Shoots a fast body at a thin wall at several yaw angles; it must never end up behind it.
+	fn shoot_at_wall(shape: Shape, speed: f32, yaw: f32) -> f32 {
+		let mut w = PhysicsWorld::new();
+		w.set_acceleration_field(Vec3::ZERO);
+		w.create_body(BodyDesc {
+			pose: Pose::new(Vec3::new(5.0, 0.0, 0.0), Quat::from_rotation_y(yaw)),
+			shape: Shape::Box {
+				half_extents: Vec3::new(0.02, 50.0, 200.0),
+			},
+			body_type: BodyType::Static,
+			..Default::default()
+		})
+		.unwrap();
+		let b = w
+			.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(-5.0, 0.0, 0.0)),
+				shape,
+				mass: 1.0,
+				use_ccd: true,
+				linear_velocity: Vec3::new(speed, 0.0, 0.0),
+				..Default::default()
+			})
+			.unwrap();
+		let front = Quat::from_rotation_y(yaw) * Vec3::NEG_X;
+		let mut min_sd = f32::MAX;
+		for _ in 0..30 {
+			w.step(1.0 / 60.0);
+			let p = w.body(b).unwrap().pose.position;
+			assert!(p.is_finite());
+			min_sd = min_sd.min((p - Vec3::new(5.0, 0.0, 0.0)).dot(front));
+		}
+		min_sd
+	}
+
+	#[test]
+	fn ccd_rotated_thin_wall_no_tunneling_regression() {
+		let shapes = [
+			Shape::Box {
+				half_extents: Vec3::splat(0.25),
+			},
+			Shape::Capsule {
+				radius: 0.18,
+				height: 0.5,
+			},
+			Shape::Sphere { radius: 0.2 },
+			Shape::Cylinder {
+				radius: 0.2,
+				half_height: 0.25,
+			},
+		];
+		for shape in &shapes {
+			for &yaw in &[-0.7_f32, -0.5, -0.2, 0.0, 0.3, 0.5, 0.7] {
+				for &speed in &[150.0_f32, 500.0] {
+					let sd = shoot_at_wall(shape.clone(), speed, yaw);
+					assert!(sd > -0.08, "tunneled: shape={shape:?} yaw={yaw} speed={speed} min_signed_dist={sd}");
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn ccd_does_not_freeze_fast_body_sliding_on_ground() {
+		let mut w = PhysicsWorld::new();
+		w.set_acceleration_field(Vec3::new(0.0, -9.81, 0.0));
+		w.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(0.0, -0.5, 0.0)),
+			shape: Shape::Box {
+				half_extents: Vec3::new(500.0, 0.5, 500.0),
+			},
+			body_type: BodyType::Static,
+			..Default::default()
+		})
+		.unwrap();
+		let b = w
+			.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(0.0, 0.25, 0.0)),
+				shape: Shape::Box {
+					half_extents: Vec3::splat(0.25),
+				},
+				mass: 1.0,
+				use_ccd: true,
+				linear_velocity: Vec3::new(60.0, 0.0, 0.0),
+				..Default::default()
+			})
+			.unwrap();
+		for _ in 0..30 {
+			w.step(1.0 / 60.0);
+		}
+		let p = w.body(b).unwrap().pose.position;
+		assert!(p.x > 5.0, "sliding CCD body must keep moving across the ground, x={}", p.x);
+		assert!(p.y > -0.05, "sliding CCD body fell through the ground, y={}", p.y);
+	}
 }

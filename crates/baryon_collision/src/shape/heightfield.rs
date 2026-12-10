@@ -335,3 +335,94 @@ impl HeightfieldData {
 		}
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn sample_field(centered: bool) -> HeightfieldData {
+		let (nx, nz) = (6, 5);
+		let heights = (0..nx * nz).map(|i| ((i * 13) % 7) as f32 * 0.25 - 0.5).collect();
+		HeightfieldData::new(nx, nz, 2.0, heights, centered)
+	}
+
+	fn all_triangles(hf: &HeightfieldData) -> Vec<Triangle> {
+		let mut v = Vec::new();
+		let big = hf.bounds().expanded(Vec3::splat(10.0));
+		hf.query_triangles(&big, |t| v.push(*t));
+		v
+	}
+
+	#[test]
+	fn construction_sanitizes_and_lays_out_vertices() {
+		// Non-finite heights become 0, missing samples are padded, bad cell size falls back to 1.
+		let hf = HeightfieldData::new(3, 3, f32::NAN, vec![1.0, f32::INFINITY, 2.0], false);
+		assert_eq!(hf.cell_size(), 1.0);
+		assert_eq!(hf.get_height(1, 0), 0.0);
+		assert_eq!(hf.get_height(2, 2), 0.0);
+		assert_eq!(hf.get_vertex(2, 1), Vec3::new(2.0, 0.0, 1.0));
+		assert_eq!(hf.bounds().min.y, 0.0);
+		assert_eq!(hf.bounds().max.y, 2.0);
+		// Out-of-range coordinates clamp instead of panicking.
+		assert_eq!(hf.get_height(99, 99), hf.get_height(2, 2));
+
+		let c = sample_field(true);
+		let u = sample_field(false);
+		assert_eq!(c.get_vertex(0, 0).x, -5.0);
+		assert_eq!(c.get_vertex(5, 4), Vec3::new(5.0, c.get_height(5, 4), 4.0));
+		assert_eq!(u.get_vertex(0, 0).x, 0.0);
+		assert!((c.bounds().center().x).abs() < 1e-6 && (c.bounds().center().z).abs() < 1e-6);
+
+		// Degenerate sample counts are promoted to a 2x2 grid.
+		let tiny = HeightfieldData::new(0, 1, 1.0, Vec::new(), false);
+		assert_eq!((tiny.width_samples(), tiny.length_samples()), (2, 2));
+	}
+
+	#[test]
+	fn triangle_query_covers_every_cell_and_respects_aabb() {
+		for centered in [false, true] {
+			let hf = sample_field(centered);
+			let tris = all_triangles(&hf);
+			assert_eq!(tris.len(), 2 * 5 * 4, "two triangles per cell");
+			for t in &tris {
+				let n = (t.v1 - t.v0).cross(t.v2 - t.v0);
+				assert!(n.y > 0.0, "terrain triangles must face up (+Y), got {n:?}");
+			}
+			// A query around one interior vertex returns only nearby triangles.
+			let v = hf.get_vertex(2, 2);
+			let q = Aabb::new(v - Vec3::new(0.1, 10.0, 0.1), v + Vec3::new(0.1, 10.0, 0.1));
+			let mut near = Vec::new();
+			hf.query_triangles(&q, |t| near.push(*t));
+			assert!(!near.is_empty() && near.len() <= 8, "got {} triangles", near.len());
+			assert!(near.iter().all(|t| t.bounds().expanded(Vec3::splat(1e-4)).intersects(&q)));
+			// Fully outside query.
+			let mut none = 0;
+			hf.query_triangles(&Aabb::new(Vec3::splat(100.0), Vec3::splat(101.0)), |_| none += 1);
+			assert_eq!(none, 0);
+		}
+	}
+
+	#[test]
+	fn closest_point_matches_brute_force_and_respects_radius() {
+		let hf = sample_field(true);
+		let tris = all_triangles(&hf);
+		let mut s = 3u32;
+		let mut rnd = || {
+			s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+			(s >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0
+		};
+		for _ in 0..150 {
+			let p = Vec3::new(rnd() * 6.0, rnd() * 2.0, rnd() * 5.0);
+			let brute = tris.iter().map(|t| (t.closest_point(p) - p).length()).fold(f32::MAX, f32::min);
+			let (cp, n, d) = hf.closest_point(p, 1e6).expect("must find a point");
+			assert!((d - brute).abs() < 1e-4, "hf d={d} brute={brute} at {p:?}");
+			assert!(((cp - p).length() - d).abs() < 1e-4);
+			assert!((n.length() - 1.0).abs() < 1e-3);
+			if brute > 0.05 {
+				assert!(hf.closest_point(p, (brute * 0.9) * (brute * 0.9)).is_none());
+			}
+		}
+		assert!(hf.closest_point(Vec3::splat(f32::NAN), 1.0).is_none());
+		assert!(hf.closest_point(Vec3::ZERO, -1.0).is_none());
+	}
+}

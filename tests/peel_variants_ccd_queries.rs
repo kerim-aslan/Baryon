@@ -11,9 +11,10 @@ use std::sync::Arc;
 
 fn new_world() -> PhysicsWorld {
 	let mut w = PhysicsWorld::new();
-	let mut s = SimulationSettings::default();
-	s.thread_count = 4;
-	w.set_settings(s);
+	w.set_settings(SimulationSettings {
+		thread_count: 4,
+		..Default::default()
+	});
 	w.set_acceleration_field(Vec3::new(0.0, -9.81, 0.0));
 	w
 }

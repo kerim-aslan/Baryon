@@ -11,9 +11,10 @@ use std::sync::Arc;
 
 fn new_world() -> PhysicsWorld {
 	let mut w = PhysicsWorld::new();
-	let mut s = SimulationSettings::default();
-	s.thread_count = 4;
-	w.set_settings(s);
+	w.set_settings(SimulationSettings {
+		thread_count: 4,
+		..Default::default()
+	});
 	w.set_acceleration_field(Vec3::new(0.0, -9.81, 0.0));
 	w
 }
@@ -384,7 +385,7 @@ fn peel_joints_limited_hinge_and_prismatic() {
 	}
 	assert_all_finite_above(&w, -2.0, "LimitedHingeAndPrismatic");
 	let sx = w.body(slider).unwrap().pose.position.x;
-	assert!(sx <= 1.75 && sx >= -1.75, "prismatic slider exceeded limit: x={sx}");
+	assert!((-1.75..=1.75).contains(&sx), "prismatic slider exceeded limit: x={sx}");
 }
 
 /// PEEL `TestScenes_Kinematics` (kinematic pusher sweeping dynamic boxes).
@@ -863,6 +864,7 @@ fn run_baryon_peel_h2h_suite() {
 
 #[test]
 #[ignore = "Runs 20 identical PEEL raw measurement tests in Baryon and writes docs/peel20_baryon.json"]
+#[allow(clippy::vec_init_then_push, reason = "sequential benchmark list reads clearer as pushes")]
 fn run_baryon_peel20_raw() {
 	use std::fmt::Write as _;
 	use std::fs;

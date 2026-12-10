@@ -8,9 +8,10 @@ use baryon::{BodyDesc, BodyType, JointDesc, PhysicsWorld, Shape, SimulationSetti
 
 fn world_default() -> PhysicsWorld {
 	let mut w = PhysicsWorld::new();
-	let mut s = SimulationSettings::default();
-	s.thread_count = 4;
-	w.set_settings(s);
+	w.set_settings(SimulationSettings {
+		thread_count: 4,
+		..Default::default()
+	});
 	w.set_acceleration_field(Vec3::new(0.0, -9.81, 0.0));
 	w
 }
@@ -205,7 +206,7 @@ fn peel_joints_spherical_net_5x5() {
 	let mut w = world_default();
 	let n = 5usize;
 	let mut grid = vec![vec![]; n];
-	for iz in 0..n {
+	for (iz, row) in grid.iter_mut().enumerate() {
 		for ix in 0..n {
 			let is_corner = (ix == 0 || ix == n - 1) && (iz == 0 || iz == n - 1);
 			let h = w
@@ -217,7 +218,7 @@ fn peel_joints_spherical_net_5x5() {
 					..Default::default()
 				})
 				.unwrap();
-			grid[iz].push(h);
+			row.push(h);
 		}
 	}
 	for iz in 0..n {

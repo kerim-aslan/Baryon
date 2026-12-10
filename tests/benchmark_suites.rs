@@ -252,9 +252,10 @@ fn jolt_convex_vs_mesh_is_bit_identical_1t_vs_4t() {
 
 	let run = |threads: usize| -> Vec<[u32; 7]> {
 		let mut w = PhysicsWorld::new();
-		let mut s = SimulationSettings::default();
-		s.thread_count = threads;
-		w.set_settings(s);
+		w.set_settings(SimulationSettings {
+			thread_count: threads,
+			..Default::default()
+		});
 		w.set_acceleration_field(Vec3::new(0.0, -9.81, 0.0));
 		w.create_body(BodyDesc {
 			pose: Pose::IDENTITY,

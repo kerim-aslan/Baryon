@@ -361,3 +361,128 @@ pub(crate) fn update_sleep(
 		}
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use crate::{BodyDesc, JointDesc, PhysicsWorld};
+	use baryon_collision::Shape;
+	use baryon_core::{BodyHandle, BodyType};
+	use baryon_math::{Pose, Vec3};
+
+	fn ground(w: &mut PhysicsWorld) {
+		w.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(0.0, -0.5, 0.0)),
+			shape: Shape::Box {
+				half_extents: Vec3::new(50.0, 0.5, 50.0),
+			},
+			body_type: BodyType::Static,
+			..Default::default()
+		})
+		.unwrap();
+	}
+
+	fn stack(w: &mut PhysicsWorld, x: f32, n: usize) -> Vec<BodyHandle> {
+		(0..n)
+			.map(|i| {
+				w.create_body(BodyDesc {
+					pose: Pose::from_position(Vec3::new(x, 0.5 + i as f32 * 1.0, 0.0)),
+					shape: Shape::Box {
+						half_extents: Vec3::splat(0.5),
+					},
+					mass: 1.0,
+					..Default::default()
+				})
+				.unwrap()
+			})
+			.collect()
+	}
+
+	fn islands(w: &mut PhysicsWorld) -> Vec<Vec<BodyHandle>> {
+		w.island_builder
+			.build_islands(&mut w.storage, &w.dynamic_handles, &w.manifolds, &w.joints, &w.joint_handles)
+	}
+
+	fn sorted(mut v: Vec<BodyHandle>) -> Vec<BodyHandle> {
+		v.sort_unstable();
+		v
+	}
+
+	#[test]
+	fn static_ground_does_not_merge_separate_stacks() {
+		let mut w = PhysicsWorld::new();
+		w.set_acceleration_field(Vec3::new(0.0, -9.81, 0.0));
+		ground(&mut w);
+		let s1 = stack(&mut w, -5.0, 3);
+		let s2 = stack(&mut w, 5.0, 3);
+		for _ in 0..10 {
+			w.step(1.0 / 60.0);
+		}
+		let mut isl: Vec<_> = islands(&mut w).into_iter().map(sorted).collect();
+		isl.sort();
+		assert_eq!(isl.len(), 2, "two stacks touching only static ground must form 2 islands: {isl:?}");
+		assert!(isl.contains(&sorted(s1)) && isl.contains(&sorted(s2)));
+	}
+
+	#[test]
+	fn joint_merges_islands_and_disabled_joint_does_not() {
+		let mut w = PhysicsWorld::new();
+		w.set_acceleration_field(Vec3::ZERO);
+		let a = stack(&mut w, -5.0, 1)[0];
+		let b = stack(&mut w, 5.0, 1)[0];
+		w.body_mut(a).unwrap().set_linear_velocity(Vec3::X).unwrap();
+		w.body_mut(b).unwrap().set_linear_velocity(Vec3::X).unwrap();
+		w.step(1.0 / 60.0);
+		assert_eq!(islands(&mut w).len(), 2);
+
+		let j = w.create_joint(JointDesc::distance(a, b, 10.0)).unwrap();
+		w.step(1.0 / 60.0);
+		let isl = islands(&mut w);
+		assert_eq!(isl.len(), 1);
+		assert_eq!(sorted(isl[0].clone()), sorted(vec![a, b]));
+
+		w.joint_mut(j).unwrap().set_enabled(false);
+		w.step(1.0 / 60.0);
+		assert_eq!(islands(&mut w).len(), 2, "disabled joint must not link islands");
+	}
+
+	#[test]
+	fn resting_stack_sleeps_as_a_whole_and_wakes_on_impact() {
+		let mut w = PhysicsWorld::new();
+		w.set_acceleration_field(Vec3::new(0.0, -9.81, 0.0));
+		ground(&mut w);
+		let s = stack(&mut w, 0.0, 3);
+		for _ in 0..600 {
+			w.step(1.0 / 60.0);
+		}
+		assert!(
+			s.iter().all(|&h| w.body(h).unwrap().state.is_sleeping()),
+			"a settled stack should fall asleep as one island"
+		);
+		assert!(islands(&mut w).is_empty(), "sleeping islands are not active");
+
+		// A fast projectile hits the top box. Wake-up propagates only through contacts that are
+		// actually disturbed (penetration > 0.04 or awake speed >= ~0.35 m/s), so the struck box
+		// and the box beneath it wake while the undisturbed bottom box may keep sleeping.
+		w.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(-3.0, 2.5, 0.0)),
+			shape: Shape::Sphere { radius: 0.3 },
+			mass: 5.0,
+			linear_velocity: Vec3::new(20.0, 0.0, 0.0),
+			..Default::default()
+		})
+		.unwrap();
+		for _ in 0..20 {
+			w.step(1.0 / 60.0);
+		}
+		let top = w.body(s[2]).unwrap();
+		assert!(!top.state.is_sleeping(), "struck box must wake");
+		assert!(top.pose.position.x > 1.0, "struck box must be knocked away, x={}", top.pose.position.x);
+		assert!(!w.body(s[1]).unwrap().state.is_sleeping(), "box under the impact must wake");
+		// Remaining stack must stay put and not sink, whether asleep or awake.
+		for &h in &s[..2] {
+			let p = w.body(h).unwrap().pose.position;
+			assert!(p.x.abs() < 0.05 && p.z.abs() < 0.05, "lower stack drifted: {p:?}");
+		}
+		assert!(w.body(s[0]).unwrap().pose.position.y > 0.45);
+	}
+}

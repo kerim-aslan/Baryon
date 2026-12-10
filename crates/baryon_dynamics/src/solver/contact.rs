@@ -666,6 +666,37 @@ pub(super) fn solve_contact_position_ngs(m: &ContactManifold, bodies: &mut [Solv
 	}
 }
 
+#[cfg(feature = "parallel")]
+#[inline]
+pub(super) fn solve_contact_position_ngs_split(
+	m: &ContactManifold,
+	ia: usize,
+	ib: usize,
+	bodies: &[SolverBody],
+	np: &mut NgsPair,
+) {
+	if ia == ib {
+		return;
+	}
+	let ba = &bodies[ia];
+	let bb = &bodies[ib];
+	solve_contact_position_ngs_core(
+		m,
+		&mut np.pose_a,
+		&mut np.inv_i_a,
+		ba.inv_mass_vec,
+		&ba.mass_props,
+		ba.locked_axes,
+		ba.is_dynamic,
+		&mut np.pose_b,
+		&mut np.inv_i_b,
+		bb.inv_mass_vec,
+		&bb.mass_props,
+		bb.locked_axes,
+		bb.is_dynamic,
+	);
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -683,8 +714,10 @@ mod tests {
 			..BodyState::default()
 		};
 		state.set_sleeping(false);
-		let mut motion = Motion::default();
-		motion.linear_velocity = vel;
+		let motion = Motion {
+			linear_velocity: vel,
+			..Motion::default()
+		};
 		let material = Material {
 			friction: 0.5,
 			restitution: 0.0,
@@ -766,35 +799,4 @@ mod tests {
 			pm.points[0].normal_impulse
 		);
 	}
-}
-
-#[cfg(feature = "parallel")]
-#[inline]
-pub(super) fn solve_contact_position_ngs_split(
-	m: &ContactManifold,
-	ia: usize,
-	ib: usize,
-	bodies: &[SolverBody],
-	np: &mut NgsPair,
-) {
-	if ia == ib {
-		return;
-	}
-	let ba = &bodies[ia];
-	let bb = &bodies[ib];
-	solve_contact_position_ngs_core(
-		m,
-		&mut np.pose_a,
-		&mut np.inv_i_a,
-		ba.inv_mass_vec,
-		&ba.mass_props,
-		ba.locked_axes,
-		ba.is_dynamic,
-		&mut np.pose_b,
-		&mut np.inv_i_b,
-		bb.inv_mass_vec,
-		&bb.mass_props,
-		bb.locked_axes,
-		bb.is_dynamic,
-	);
 }

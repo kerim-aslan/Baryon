@@ -570,3 +570,111 @@ fn ray_aabb_slab_t(origin: Vec3, dir: Vec3, inv_dir: Vec3, min: Vec3, max: Vec3,
 	}
 	Some(t_min)
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn bumpy_grid(g: usize) -> (Vec<Vec3>, Vec<u32>) {
+		let mut v = Vec::new();
+		for iz in 0..=g {
+			for ix in 0..=g {
+				let (x, z) = (ix as f32 - g as f32 * 0.5, iz as f32 - g as f32 * 0.5);
+				v.push(Vec3::new(x, 0.4 * (x * 0.9).sin() + 0.3 * (z * 0.6).cos(), z));
+			}
+		}
+		let w = (g + 1) as u32;
+		let mut idx = Vec::new();
+		for iz in 0..g as u32 {
+			for ix in 0..g as u32 {
+				let i = iz * w + ix;
+				idx.extend_from_slice(&[i, i + w, i + 1, i + 1, i + w, i + w + 1]);
+			}
+		}
+		(v, idx)
+	}
+
+	fn key(t: &Triangle) -> [i64; 9] {
+		let q = |f: f32| (f * 1e4).round() as i64;
+		[q(t.v0.x), q(t.v0.y), q(t.v0.z), q(t.v1.x), q(t.v1.y), q(t.v1.z), q(t.v2.x), q(t.v2.y), q(t.v2.z)]
+	}
+
+	struct Lcg(u32);
+	impl Lcg {
+		fn f(&mut self) -> f32 {
+			self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+			(self.0 >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0
+		}
+	}
+
+	#[test]
+	fn construction_validates_input() {
+		let v = [Vec3::ZERO, Vec3::X, Vec3::Z];
+		assert!(matches!(StaticMeshData::new(&v, &[0, 1, 3]), Err(PhysicsError::InvalidValue(_))));
+		let bad = [Vec3::ZERO, Vec3::new(f32::NAN, 0.0, 0.0), Vec3::Z];
+		assert!(matches!(StaticMeshData::new(&bad, &[0, 1, 2]), Err(PhysicsError::DegenerateGeometry)));
+
+		let empty = StaticMeshData::new(&v, &[]).unwrap();
+		let mut n = 0;
+		empty.query_triangles(&Aabb::new(Vec3::splat(-10.0), Vec3::splat(10.0)), |_| n += 1);
+		assert_eq!(n, 0);
+		assert!(empty.closest_point(Vec3::ZERO, 100.0).is_none());
+
+		let ok = StaticMeshData::new(&v, &[0, 1, 2]).unwrap();
+		assert!((ok.bounds().max - Vec3::new(1.0, 0.0, 1.0)).length() < 1e-6);
+	}
+
+	#[test]
+	fn bvh_aabb_query_matches_brute_force() {
+		let (v, idx) = bumpy_grid(12);
+		let mesh = StaticMeshData::new(&v, &idx).unwrap();
+		let all: Vec<Triangle> = idx
+			.as_chunks::<3>()
+			.0
+			.iter()
+			.map(|&[a, b, c]| Triangle::new(v[a as usize], v[b as usize], v[c as usize]))
+			.collect();
+		let mut rng = Lcg(7);
+		for _ in 0..100 {
+			let c = Vec3::new(rng.f() * 7.0, rng.f(), rng.f() * 7.0);
+			let he = Vec3::new(rng.f().abs() * 2.0, rng.f().abs(), rng.f().abs() * 2.0);
+			let q = Aabb::new(c - he, c + he);
+			let mut got: Vec<_> = Vec::new();
+			mesh.query_triangles(&q, |t| got.push(key(t)));
+			got.sort_unstable();
+			let mut expected: Vec<_> = all.iter().filter(|t| t.bounds().intersects(&q)).map(key).collect();
+			expected.sort_unstable();
+			// The BVH may report a few extra candidates but must never miss one.
+			for e in &expected {
+				assert!(got.binary_search(e).is_ok(), "BVH missed a triangle overlapping {q:?}");
+			}
+			got.dedup();
+			assert!(got.len() <= expected.len() + 8, "BVH returned far too many candidates");
+		}
+	}
+
+	#[test]
+	fn closest_point_matches_brute_force() {
+		let (v, idx) = bumpy_grid(10);
+		let mesh = StaticMeshData::new(&v, &idx).unwrap();
+		let all: Vec<Triangle> = idx
+			.as_chunks::<3>()
+			.0
+			.iter()
+			.map(|&[a, b, c]| Triangle::new(v[a as usize], v[b as usize], v[c as usize]))
+			.collect();
+		let mut rng = Lcg(99);
+		for _ in 0..150 {
+			let p = Vec3::new(rng.f() * 6.0, rng.f() * 2.0, rng.f() * 6.0);
+			let brute = all.iter().map(|t| (t.closest_point(p) - p).length()).fold(f32::MAX, f32::min);
+			let (cp, n, d) = mesh.closest_point(p, 1e6).expect("closest point within huge radius");
+			assert!((d - brute).abs() < 1e-4, "mesh d={d} brute={brute} at {p:?}");
+			assert!(((cp - p).length() - d).abs() < 1e-4);
+			assert!((n.length() - 1.0).abs() < 1e-3);
+			// A radius smaller than the true distance must yield nothing.
+			if brute > 0.05 {
+				assert!(mesh.closest_point(p, (brute * 0.9) * (brute * 0.9)).is_none());
+			}
+		}
+	}
+}

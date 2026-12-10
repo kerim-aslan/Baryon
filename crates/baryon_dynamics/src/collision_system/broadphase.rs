@@ -468,3 +468,152 @@ pub(crate) fn update_broadphase(
 	workspace.pairs.sort_unstable();
 	workspace.pairs.dedup();
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::{BodyDesc, PhysicsWorld};
+	use baryon_collision::Shape;
+	use baryon_math::Pose;
+	use std::collections::BTreeSet;
+
+	/// Deterministic LCG so the scene is reproducible without extra dependencies.
+	struct Lcg(u64);
+	impl Lcg {
+		fn next_f32(&mut self) -> f32 {
+			self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+			((self.0 >> 40) as f32) / ((1u64 << 24) as f32)
+		}
+		fn range(&mut self, lo: f32, hi: f32) -> f32 {
+			lo + (hi - lo) * self.next_f32()
+		}
+	}
+
+	/// Mixed scene: statics, dynamics, filtered-out layers, several shape kinds.
+	fn build_world() -> PhysicsWorld {
+		let mut w = PhysicsWorld::new();
+		w.set_acceleration_field(Vec3::ZERO);
+		let mut rng = Lcg(0x5EED);
+		for i in 0..220 {
+			let pos = Vec3::new(rng.range(-6.0, 6.0), rng.range(-6.0, 6.0), rng.range(-6.0, 6.0));
+			let shape = match i % 4 {
+				0 => Shape::Sphere {
+					radius: rng.range(0.2, 0.8),
+				},
+				1 => Shape::Box {
+					half_extents: Vec3::new(rng.range(0.1, 0.9), rng.range(0.1, 0.9), rng.range(0.1, 0.9)),
+				},
+				2 => Shape::Capsule {
+					radius: rng.range(0.1, 0.4),
+					height: rng.range(0.2, 1.2),
+				},
+				_ => Shape::Cylinder {
+					radius: rng.range(0.2, 0.6),
+					half_height: rng.range(0.2, 0.6),
+				},
+			};
+			let body_type = if i % 5 == 0 { BodyType::Static } else { BodyType::Dynamic };
+			// Every 7th body lives on layer 2 and only collides with layer 2.
+			let filter = if i % 7 == 0 {
+				CollisionFilter { layer: 0x2, mask: 0x2 }
+			} else {
+				CollisionFilter::default()
+			};
+			w.create_body(BodyDesc {
+				pose: Pose::from_position(pos),
+				shape,
+				body_type,
+				mass: 1.0,
+				filter,
+				linear_velocity: Vec3::new(rng.range(-2.0, 2.0), rng.range(-2.0, 2.0), rng.range(-2.0, 2.0)),
+				..Default::default()
+			})
+			.unwrap();
+		}
+		// One step populates handle caches and BVH leaves.
+		w.step(1.0 / 60.0);
+		w
+	}
+
+	fn run_broadphase(w: &mut PhysicsWorld, threads: usize) -> Vec<BodyPairKey> {
+		let mut ws = BroadphaseWorkspace::default();
+		ws.rebuild_slot_map(&w.ordered_handles);
+		update_broadphase(&mut w.storage, &w.ordered_handles, &mut w.bvh, &mut ws, 1.0 / 60.0, threads);
+		ws.pairs().to_vec()
+	}
+
+	#[test]
+	fn broadphase_finds_every_overlapping_pair_and_matches_across_threads() {
+		let mut w = build_world();
+		let serial = run_broadphase(&mut w, 1);
+		let parallel = run_broadphase(&mut w, 4);
+		assert_eq!(serial, parallel, "serial and parallel broadphase must produce identical pair lists");
+
+		// Output invariants: sorted, unique, no self pairs, no static-static pairs.
+		assert!(serial.windows(2).all(|p| p[0] < p[1]), "pairs must be sorted and deduplicated");
+		let reported: BTreeSet<BodyPairKey> = serial.iter().copied().collect();
+		for p in &serial {
+			assert_ne!(p.0, p.1, "self pair reported");
+			let a = w.storage.view(p.0).unwrap();
+			let b = w.storage.view(p.1).unwrap();
+			assert!(
+				a.state.body_type != BodyType::Static || b.state.body_type != BodyType::Static,
+				"static-static pair reported"
+			);
+			assert!(a.collider.filter.collides_with(b.collider.filter), "filtered pair reported");
+		}
+
+		// Completeness: every pair whose tight AABBs overlap must be reported (fat AABBs may add more).
+		let views: Vec<_> = w.ordered_handles.iter().map(|&h| (h, w.storage.view(h).unwrap())).collect();
+		let mut expected = 0usize;
+		for i in 0..views.len() {
+			for j in (i + 1)..views.len() {
+				let (ha, a) = views[i];
+				let (hb, b) = views[j];
+				if a.state.body_type == BodyType::Static && b.state.body_type == BodyType::Static {
+					continue;
+				}
+				if !a.collider.filter.collides_with(b.collider.filter) {
+					continue;
+				}
+				if a.collider.world_aabb(a.pose).intersects(&b.collider.world_aabb(b.pose)) {
+					expected += 1;
+					assert!(
+						reported.contains(&BodyPairKey::new(ha, hb)),
+						"broadphase missed overlapping pair {ha:?}-{hb:?}"
+					);
+				}
+			}
+		}
+		assert!(expected > 20, "scene should contain plenty of overlaps, got {expected}");
+	}
+
+	#[test]
+	fn broadphase_empty_world_and_isolated_body_yield_no_pairs() {
+		let mut empty = PhysicsWorld::new();
+		empty.step(1.0 / 60.0);
+		assert!(run_broadphase(&mut empty, 1).is_empty());
+
+		// A lone dynamic body far from everything yields no pairs.
+		let mut w = PhysicsWorld::new();
+		w.set_acceleration_field(Vec3::ZERO);
+		w.create_body(BodyDesc {
+			pose: Pose::from_position(Vec3::new(100.0, 0.0, 0.0)),
+			shape: Shape::Sphere { radius: 0.5 },
+			mass: 1.0,
+			..Default::default()
+		})
+		.unwrap();
+		w.create_body(BodyDesc {
+			pose: Pose::IDENTITY,
+			shape: Shape::Box {
+				half_extents: Vec3::splat(1.0),
+			},
+			body_type: BodyType::Static,
+			..Default::default()
+		})
+		.unwrap();
+		w.step(1.0 / 60.0);
+		assert!(run_broadphase(&mut w, 1).is_empty());
+	}
+}

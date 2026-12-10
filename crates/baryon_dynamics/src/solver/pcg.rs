@@ -698,8 +698,10 @@ mod tests {
 			..BodyState::default()
 		};
 		state.set_sleeping(false);
-		let mut motion = Motion::default();
-		motion.linear_velocity = vel;
+		let motion = Motion {
+			linear_velocity: vel,
+			..Motion::default()
+		};
 		SolverBody::from_components(
 			BodyHandle::default(),
 			&Pose::from_position(pos),

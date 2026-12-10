@@ -487,3 +487,169 @@ fn raycast_heightfield(hf: &HeightfieldData, pose: &Pose, ray: &Ray) -> Option<R
 		body: None,
 	})
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use baryon_math::Quat;
+	use std::sync::Arc;
+
+	fn ray(o: Vec3, d: Vec3, max: f32) -> Ray {
+		Ray::try_new(o, d, max).unwrap()
+	}
+
+	fn hit_dist(shape: &Shape, pose: &Pose, o: Vec3, d: Vec3) -> Option<f32> {
+		NarrowPhase::raycast(shape, pose, &ray(o, d, 100.0)).map(|h| h.distance)
+	}
+
+	fn grid_mesh() -> Arc<StaticMeshData> {
+		let g = 6usize;
+		let mut v = Vec::new();
+		for iz in 0..=g {
+			for ix in 0..=g {
+				let (x, z) = (ix as f32 - 3.0, iz as f32 - 3.0);
+				v.push(Vec3::new(x, 0.3 * (x * 0.7).sin() * (z * 0.5).cos(), z));
+			}
+		}
+		let mut idx = Vec::new();
+		for iz in 0..g {
+			for ix in 0..g {
+				let i = (iz * (g + 1) + ix) as u32;
+				let w = (g + 1) as u32;
+				idx.extend_from_slice(&[i, i + w, i + 1, i + 1, i + w, i + w + 1]);
+			}
+		}
+		Arc::new(StaticMeshData::new(&v, &idx).unwrap())
+	}
+
+	#[test]
+	fn analytic_distances_for_every_primitive() {
+		let o = Vec3::new(-10.0, 0.0, 0.0);
+		let d = Vec3::X;
+		let id = Pose::IDENTITY;
+		let close = |a: Option<f32>, b: f32, name: &str| {
+			let a = a.unwrap_or_else(|| panic!("{name}: expected hit at {b}"));
+			assert!((a - b).abs() < 1e-3, "{name}: expected {b}, got {a}");
+		};
+		close(hit_dist(&Shape::Sphere { radius: 1.0 }, &id, o, d), 9.0, "sphere");
+		close(hit_dist(&Shape::Box { half_extents: Vec3::new(2.0, 1.0, 1.0) }, &id, o, d), 8.0, "box");
+		// Capsule axis is local Y: a side hit is at radius, a top hit at height/2 + radius.
+		let cap = Shape::Capsule { radius: 0.5, height: 2.0 };
+		close(hit_dist(&cap, &id, o, d), 9.5, "capsule side");
+		close(hit_dist(&cap, &id, Vec3::new(0.0, 10.0, 0.0), Vec3::NEG_Y), 8.5, "capsule cap");
+		let cyl = Shape::Cylinder { radius: 0.5, half_height: 1.0 };
+		close(hit_dist(&cyl, &id, o, d), 9.5, "cylinder side");
+		close(hit_dist(&cyl, &id, Vec3::new(0.2, 10.0, 0.0), Vec3::NEG_Y), 9.0, "cylinder cap");
+		let tri = Shape::Triangle(Triangle::new(
+			Vec3::new(-1.0, 0.0, -1.0),
+			Vec3::new(1.0, 0.0, -1.0),
+			Vec3::new(0.0, 0.0, 1.0),
+		));
+		close(hit_dist(&tri, &id, Vec3::new(0.0, 5.0, 0.0), Vec3::NEG_Y), 5.0, "triangle");
+		let hull = Shape::convex_hull(vec![
+			Vec3::new(-1.0, -1.0, -1.0),
+			Vec3::new(1.0, -1.0, -1.0),
+			Vec3::new(1.0, 1.0, -1.0),
+			Vec3::new(-1.0, 1.0, -1.0),
+			Vec3::new(-1.0, -1.0, 1.0),
+			Vec3::new(1.0, -1.0, 1.0),
+			Vec3::new(1.0, 1.0, 1.0),
+			Vec3::new(-1.0, 1.0, 1.0),
+		]);
+		close(hit_dist(&hull, &id, o, d), 9.0, "hull cube");
+
+		// Rotated + translated box: 90 deg yaw swaps X and Z extents.
+		let rot = Pose::new(Vec3::new(3.0, 0.0, 0.0), Quat::from_rotation_y(core::f32::consts::FRAC_PI_2));
+		close(hit_dist(&Shape::Box { half_extents: Vec3::new(2.0, 1.0, 0.5) }, &rot, o, d), 12.5, "rotated box");
+	}
+
+	#[test]
+	fn misses_max_distance_inside_origin_and_normal_conventions() {
+		let s = Shape::Sphere { radius: 1.0 };
+		let id = Pose::IDENTITY;
+		assert!(hit_dist(&s, &id, Vec3::new(-10.0, 2.0, 0.0), Vec3::X).is_none(), "parallel offset ray must miss");
+		assert!(hit_dist(&s, &id, Vec3::new(-10.0, 0.0, 0.0), Vec3::NEG_X).is_none(), "ray pointing away must miss");
+		assert!(NarrowPhase::raycast(&s, &id, &ray(Vec3::new(-10.0, 0.0, 0.0), Vec3::X, 8.5)).is_none(), "out of range");
+
+		let inside = NarrowPhase::raycast(&s, &id, &ray(Vec3::new(0.2, 0.0, 0.0), Vec3::X, 10.0)).unwrap();
+		assert_eq!(inside.distance, 0.0, "origin inside reports an immediate hit");
+
+		let b = Shape::Box { half_extents: Vec3::splat(1.0) };
+		for dir in [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z] {
+			let h = NarrowPhase::raycast(&b, &id, &ray(-dir * 5.0, dir, 10.0)).unwrap();
+			assert!((h.normal - (-dir)).length() < 1e-5, "box normal for {dir:?} was {:?}", h.normal);
+			assert!((h.position - (-dir)).length() < 1e-4, "box hit point for {dir:?}");
+		}
+	}
+
+	/// Cross-validates every raycast implementation against the independent sweep code path:
+	/// a ray equals a sweep of a vanishingly small sphere.
+	#[test]
+	fn raycast_agrees_with_tiny_sphere_sweep_on_random_rays() {
+		let mesh = grid_mesh();
+		let hf = Arc::new(HeightfieldData::new(
+			5,
+			5,
+			1.5,
+			(0..25).map(|i| ((i * 7) % 5) as f32 * 0.2).collect(),
+			true,
+		));
+		let shapes: Vec<(&str, Shape)> = vec![
+			("sphere", Shape::Sphere { radius: 0.8 }),
+			("box", Shape::Box { half_extents: Vec3::new(0.6, 0.9, 0.4) }),
+			("capsule", Shape::Capsule { radius: 0.4, height: 1.2 }),
+			("cylinder", Shape::Cylinder { radius: 0.5, half_height: 0.7 }),
+			("cone", Shape::Cone { radius: 0.6, height: 1.4 }),
+			("hull", Shape::convex_hull(vec![
+				Vec3::new(0.0, 1.0, 0.0),
+				Vec3::new(-0.9, -0.6, 0.7),
+				Vec3::new(0.9, -0.6, 0.7),
+				Vec3::new(0.0, -0.6, -1.0),
+			])),
+			("mesh", Shape::StaticMesh(mesh)),
+			("heightfield", Shape::Heightfield(hf)),
+		];
+		let pose = Pose::new(Vec3::new(0.3, -0.2, 0.1), Quat::from_rotation_y(0.4) * Quat::from_rotation_x(0.2));
+		let probe = Shape::Sphere { radius: 1e-4 };
+		let mut seed = 12345u32;
+		let mut rnd = || {
+			seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+			((seed >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+		};
+		for (name, shape) in &shapes {
+			let mut hits = 0;
+			for _ in 0..200 {
+				let origin = Vec3::new(rnd(), rnd(), rnd()).normalize_or_zero() * 6.0;
+				let target = Vec3::new(rnd(), rnd(), rnd()) * 1.2;
+				let Some(r) = Ray::try_new(origin, target - origin, 20.0) else { continue };
+				let rc = NarrowPhase::raycast(shape, &pose, &r);
+				let sw = NarrowPhase::sweep_shape(&probe, &Pose::from_position(origin), r.direction, 20.0, shape, &pose);
+				match (rc, sw) {
+					(Some(a), Some(b)) => {
+						hits += 1;
+						// Skip grazing hits where tiny geometric differences legitimately flip the result.
+						if a.normal.dot(r.direction).abs() < 0.1 {
+							continue;
+						}
+						assert!(
+							(a.distance - b.distance).abs() < 5e-3,
+							"{name}: raycast={} sweep={} origin={origin:?} dir={:?}",
+							a.distance,
+							b.distance,
+							r.direction
+						);
+						assert!((a.normal.length() - 1.0).abs() < 1e-3, "{name}: non-unit normal");
+						assert!((a.position - r.point_at(a.distance)).length() < 1e-3, "{name}: hit point off ray");
+					}
+					(None, None) => {}
+					(a, b) => {
+						// Allow disagreement only on near-grazing rays.
+						let grazing = a.map(|h| h.normal).or(b.map(|h| h.normal)).is_some_and(|n| n.dot(r.direction).abs() < 0.1);
+						assert!(grazing, "{name}: raycast={a:?} sweep={b:?} origin={origin:?} dir={:?}", r.direction);
+					}
+				}
+			}
+			assert!(hits > 20, "{name}: too few hits ({hits}) for a meaningful comparison");
+		}
+	}
+}

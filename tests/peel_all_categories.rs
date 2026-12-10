@@ -1,5 +1,9 @@
+//! PEEL category runners (CCD, behavior, contact, joints, perf, queries, misc) with smoke
+//! invariants and ignored JSON benchmark writers.
+
 use std::sync::Arc;
 use std::time::Instant;
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_6};
 
 use baryon::collision::{CompoundChild, StaticMeshData};
 use baryon::math::{Pose, Quat, Vec3};
@@ -8,9 +12,10 @@ use serde_json::{json, Value};
 
 fn new_world(gravity: Vec3) -> PhysicsWorld {
 	let mut w = PhysicsWorld::new();
-	let mut s = SimulationSettings::default();
-	s.thread_count = 4;
-	w.set_settings(s);
+	w.set_settings(SimulationSettings {
+		thread_count: 4,
+		..Default::default()
+	});
 	w.set_acceleration_field(gravity);
 	w
 }
@@ -645,7 +650,7 @@ fn run_cat_behavior(out: &mut Vec<Value>) {
 				Vec3::new(i as f32 * 1.1, 1.0, 0.0)
 			};
 			let mut q = if curved {
-				Quat::from_rotation_y(-a + 1.5708)
+				Quat::from_rotation_y(-a + FRAC_PI_2)
 			} else {
 				Quat::IDENTITY
 			};
@@ -773,7 +778,7 @@ fn run_cat_behavior(out: &mut Vec<Value>) {
 		add_ground(&mut w, 50.0);
 		let mut top = None;
 		for i in 0..8 {
-			let q = Quat::from_rotation_z(1.5708) * Quat::from_rotation_x(if i & 1 != 0 { 1.5708 } else { 0.0 });
+			let q = Quat::from_rotation_z(FRAC_PI_2) * Quat::from_rotation_x(if i & 1 != 0 { FRAC_PI_2 } else { 0.0 });
 			top = Some(
 				w.create_body(BodyDesc {
 					pose: Pose::new(Vec3::new(0.0, 0.3 + i as f32 * 0.61, 0.0), q),
@@ -1009,7 +1014,7 @@ fn run_cat_behavior(out: &mut Vec<Value>) {
 		out.push(finish_res(id, "Behavior", "m", dx, s));
 	};
 	run_ramp("FrictionRamp", 0.349066, 0.05, 0.85, false);
-	run_ramp("FrictionRamp2", 0.523599, 0.2, 0.9, false);
+	run_ramp("FrictionRamp2", FRAC_PI_6, 0.2, 0.9, false);
 	run_ramp("FrictionRamp3", 0.436332, 0.5, 0.5, true);
 	// 17. Restitution
 	{
@@ -1271,7 +1276,7 @@ fn run_cat_contact(out: &mut Vec<Value>) {
 			height: 2.0,
 		},
 		0.5,
-		Quat::from_rotation_z(1.5708),
+		Quat::from_rotation_z(FRAC_PI_2),
 	);
 	// 7
 	{
@@ -1291,7 +1296,7 @@ fn run_cat_contact(out: &mut Vec<Value>) {
 		}
 		let b = w
 			.create_body(BodyDesc {
-				pose: Pose::new(Vec3::new(0.0, 0.5, 0.0), Quat::from_rotation_z(1.5708)),
+				pose: Pose::new(Vec3::new(0.0, 0.5, 0.0), Quat::from_rotation_z(FRAC_PI_2)),
 				shape: Shape::Capsule {
 					radius: 0.05,
 					height: 4.0,
@@ -2976,7 +2981,7 @@ fn run_cat_misc(out: &mut Vec<Value>) {
 			.create_body(BodyDesc {
 				pose: Pose::new(
 					Vec3::new(0.0, 5.0, 0.0) + q * Vec3::new(-12.0, 0.75, 0.0),
-					q * Quat::from_rotation_x(1.5708),
+					q * Quat::from_rotation_x(FRAC_PI_2),
 				),
 				shape: Shape::Cylinder {
 					radius: 0.5,
@@ -3110,7 +3115,7 @@ fn run_cat_misc(out: &mut Vec<Value>) {
 			.unwrap();
 		let mut s = Vec::with_capacity(60);
 		for _ in 0..60 {
-			w.body_mut(b).unwrap().apply_torque(Vec3::new(0.0, 10.0, 0.0));
+			w.body_mut(b).unwrap().apply_torque(Vec3::new(0.0, 10.0, 0.0)).unwrap();
 			let t0 = Instant::now();
 			w.step(1.0 / 60.0);
 			s.push(t0.elapsed().as_secs_f64() * 1000.0);
@@ -3204,6 +3209,49 @@ fn peel_all_categories_smoke_invariants() {
 	run_cat_misc(&mut out);
 	validate_peel_results(&out);
 	assert!(out.len() >= 10, "expected misc PEEL categories to run at least 10 tests");
+}
+
+#[test]
+fn peel_smoke_ccd() {
+	let mut out = Vec::new();
+	run_cat_ccd(&mut out);
+	validate_peel_results(&out);
+}
+
+#[test]
+fn peel_smoke_behavior() {
+	let mut out = Vec::new();
+	run_cat_behavior(&mut out);
+	validate_peel_results(&out);
+}
+
+#[test]
+fn peel_smoke_contact() {
+	let mut out = Vec::new();
+	run_cat_contact(&mut out);
+	validate_peel_results(&out);
+}
+
+#[test]
+fn peel_smoke_joints() {
+	let mut out = Vec::new();
+	run_cat_joints(&mut out);
+	validate_peel_results(&out);
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "~15 s unoptimized; runs under `cargo test --release`")]
+fn peel_smoke_perf() {
+	let mut out = Vec::new();
+	run_cat_perf(&mut out);
+	validate_peel_results(&out);
+}
+
+#[test]
+fn peel_smoke_queries() {
+	let mut out = Vec::new();
+	run_cat_queries(&mut out);
+	validate_peel_results(&out);
 }
 
 #[test]

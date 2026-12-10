@@ -437,3 +437,220 @@ pub(crate) fn integrate_positions(storage: &mut BodyStorage, dt: f32, thread_cou
 
 	integrate_positions_slice(poses, motions, masses, states, dt);
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use baryon_math::{Mat3, Quat};
+
+	fn dyn_state() -> BodyState {
+		let mut s = BodyState {
+			body_type: BodyType::Dynamic,
+			..BodyState::default()
+		};
+		s.set_sleeping(false);
+		s
+	}
+
+	fn box_mass(mass: f32, he: Vec3) -> MassProps {
+		let mut m = MassProps {
+			mass,
+			inverse_mass: 1.0 / mass,
+			..MassProps::default()
+		};
+		let k = mass / 3.0;
+		m.set_local_inertia(Mat3::from_diagonal(Vec3::new(
+			k * (he.y * he.y + he.z * he.z),
+			k * (he.x * he.x + he.z * he.z),
+			k * (he.x * he.x + he.y * he.y),
+		)))
+		.unwrap();
+		m.update_world_inertia(Quat::IDENTITY, BodyType::Dynamic, LockAxis::empty());
+		m
+	}
+
+	fn varied_motion(i: usize) -> Motion {
+		let f = i as f32;
+		Motion {
+			linear_velocity: Vec3::new(f * 0.3 - 1.0, 2.0 - f * 0.1, f * 0.05),
+			angular_velocity: Vec3::new(0.2 * f, -0.1, 0.05 * f),
+			linear_damping: 0.05 * f,
+			angular_damping: 0.02 * f,
+			gravity_scale: 1.0 - 0.1 * f,
+			external_force: Vec3::new(f, -2.0 * f, 0.5),
+			external_torque: Vec3::new(0.1, f * 0.2, -0.3),
+		}
+	}
+
+	#[test]
+	fn simd_velocity_batch_matches_scalar_path() {
+		let g = Vec3::new(0.0, -9.81, 0.0);
+		let dt = 1.0 / 60.0;
+		let masses: Vec<MassProps> = (0..4)
+			.map(|i| box_mass(1.0 + i as f32, Vec3::new(0.3, 0.5 + 0.1 * i as f32, 0.2)))
+			.collect();
+		let mut batch: Vec<Motion> = (0..4).map(varied_motion).collect();
+		let mut scalar = batch.clone();
+
+		integrate_velocity_batch4(&mut batch, &masses, g, true, dt);
+		for i in 0..4 {
+			integrate_velocity_one(&Pose::IDENTITY, &mut scalar[i], &masses[i], &dyn_state(), g, false, true, dt);
+		}
+		for i in 0..4 {
+			assert!(
+				(batch[i].linear_velocity - scalar[i].linear_velocity).length() < 1e-5,
+				"lane {i} linear: simd={:?} scalar={:?}",
+				batch[i].linear_velocity,
+				scalar[i].linear_velocity
+			);
+			assert!((batch[i].angular_velocity - scalar[i].angular_velocity).length() < 1e-5, "lane {i} angular");
+			assert_eq!(batch[i].external_force, Vec3::ZERO);
+			assert_eq!(batch[i].external_torque, Vec3::ZERO);
+		}
+	}
+
+	#[test]
+	fn simd_position_batch_matches_scalar_path() {
+		let dt = 1.0 / 60.0;
+		let motions: Vec<Motion> = (0..4).map(varied_motion).collect();
+		let mut m_batch: Vec<MassProps> = (0..4).map(|_| box_mass(2.0, Vec3::new(0.2, 0.4, 0.6))).collect();
+		let mut m_scalar = m_batch.clone();
+		let start: Vec<Pose> = (0..4)
+			.map(|i| Pose::new(Vec3::splat(i as f32), Quat::from_rotation_y(0.3 * i as f32)))
+			.collect();
+		let mut p_batch = start.clone();
+		let mut p_scalar = start;
+		let states = [dyn_state(); 4];
+		let mut states_scalar = states;
+
+		integrate_position_batch4(&mut p_batch, &motions, &mut m_batch, &states, dt);
+		for i in 0..4 {
+			integrate_position_one(&mut p_scalar[i], &motions[i], &mut m_scalar[i], &mut states_scalar[i], dt);
+		}
+		for i in 0..4 {
+			assert!((p_batch[i].position - p_scalar[i].position).length() < 1e-6, "lane {i} position");
+			assert!(p_batch[i].orientation.abs_diff_eq(p_scalar[i].orientation, 1e-6), "lane {i} orientation");
+		}
+	}
+
+	#[test]
+	fn velocity_integration_gravity_damping_locks_and_inactive_bodies() {
+		let dt = 0.01;
+		let g = Vec3::new(0.0, -10.0, 0.0);
+		let m = box_mass(2.0, Vec3::splat(0.5));
+
+		// Pure gravity, no damping: v = g*dt exactly.
+		let mut mo = Motion {
+			linear_damping: 0.0,
+			angular_damping: 0.0,
+			..Motion::default()
+		};
+		integrate_velocity_one(&Pose::IDENTITY, &mut mo, &m, &dyn_state(), g, false, true, dt);
+		assert!((mo.linear_velocity - Vec3::new(0.0, -0.1, 0.0)).length() < 1e-7);
+
+		// Implicit damping: v' = v / (1 + c*dt).
+		let mut md = Motion {
+			linear_velocity: Vec3::new(10.0, 0.0, 0.0),
+			linear_damping: 5.0,
+			gravity_scale: 0.0,
+			..Motion::default()
+		};
+		integrate_velocity_one(&Pose::IDENTITY, &mut md, &m, &dyn_state(), g, false, true, dt);
+		assert!((md.linear_velocity.x - 10.0 / 1.05).abs() < 1e-5);
+
+		// External force: a = F/m, then cleared.
+		let mut mf = Motion {
+			linear_damping: 0.0,
+			gravity_scale: 0.0,
+			external_force: Vec3::new(4.0, 0.0, 0.0),
+			..Motion::default()
+		};
+		integrate_velocity_one(&Pose::IDENTITY, &mut mf, &m, &dyn_state(), g, false, true, dt);
+		assert!((mf.linear_velocity.x - 0.02).abs() < 1e-7);
+		assert_eq!(mf.external_force, Vec3::ZERO);
+
+		// Locked axes stay zero.
+		let mut locked = dyn_state();
+		locked.locked_axes = LockAxis::LINEAR_Y | LockAxis::ANGULAR_X;
+		let mut ml = Motion {
+			angular_velocity: Vec3::new(3.0, 1.0, 0.0),
+			..Motion::default()
+		};
+		integrate_velocity_one(&Pose::IDENTITY, &mut ml, &m, &locked, g, false, true, dt);
+		assert_eq!(ml.linear_velocity.y, 0.0);
+		assert_eq!(ml.angular_velocity.x, 0.0);
+
+		// Sleeping / static / kinematic bodies are untouched.
+		for (bt, sleeping) in [(BodyType::Dynamic, true), (BodyType::Static, false), (BodyType::Kinematic, false)] {
+			let mut st = dyn_state();
+			st.body_type = bt;
+			st.set_sleeping(sleeping);
+			let before = Motion {
+				linear_velocity: Vec3::new(1.0, 2.0, 3.0),
+				..Motion::default()
+			};
+			let mut after = before;
+			integrate_velocity_one(&Pose::IDENTITY, &mut after, &m, &st, g, false, true, dt);
+			assert_eq!(after.linear_velocity, before.linear_velocity, "{bt:?} sleeping={sleeping}");
+		}
+	}
+
+	#[test]
+	fn position_integration_skips_ccd_and_static_and_clears_ccd_flag() {
+		let mo = Motion {
+			linear_velocity: Vec3::new(1.0, 0.0, 0.0),
+			angular_velocity: Vec3::new(0.0, 2.0, 0.0),
+			..Motion::default()
+		};
+		let mut m = box_mass(1.0, Vec3::splat(0.5));
+
+		let mut st = dyn_state();
+		st.set_ccd_integrated(true);
+		let mut p = Pose::IDENTITY;
+		integrate_position_one(&mut p, &mo, &mut m, &mut st, 0.1);
+		assert_eq!(p, Pose::IDENTITY, "CCD-integrated body must not be advanced twice");
+		assert!(!st.is_ccd_integrated(), "CCD flag must be consumed");
+
+		integrate_position_one(&mut p, &mo, &mut m, &mut st, 0.1);
+		assert!((p.position.x - 0.1).abs() < 1e-7);
+		assert!((p.orientation * Vec3::X - Quat::from_rotation_y(0.2) * Vec3::X).length() < 1e-5);
+
+		let mut st_static = dyn_state();
+		st_static.body_type = BodyType::Static;
+		let mut ps = Pose::IDENTITY;
+		integrate_position_one(&mut ps, &mo, &mut m, &mut st_static, 0.1);
+		assert_eq!(ps, Pose::IDENTITY);
+	}
+
+	#[test]
+	fn gyroscopic_rk4_never_gains_energy_and_conserves_momentum_magnitude() {
+		// Intermediate-axis (Dzhanibekov) spin is the hardest case for explicit integrators.
+		let m = box_mass(1.0, Vec3::new(0.1, 0.4, 0.8));
+		let mut pose = Pose::IDENTITY;
+		let mut mo = Motion {
+			angular_velocity: Vec3::new(0.01, 12.0, 0.01),
+			..Motion::default()
+		};
+		let energy = |p: &Pose, w: Vec3| {
+			let wb = p.orientation.inverse() * w;
+			0.5 * wb.dot(m.local_inertia_tensor * wb)
+		};
+		let momentum = |p: &Pose, w: Vec3| {
+			let wb = p.orientation.inverse() * w;
+			(m.local_inertia_tensor * wb).length()
+		};
+		let e0 = energy(&pose, mo.angular_velocity);
+		let l0 = momentum(&pose, mo.angular_velocity);
+		let mut prev = e0;
+		for _ in 0..2000 {
+			step_gyroscopic_rk4(&pose, &mut mo, &m, 1.0 / 240.0);
+			pose.orientation = integrate_quat_delta(pose.orientation, mo.angular_velocity / 240.0);
+			let e = energy(&pose, mo.angular_velocity);
+			assert!(e <= prev * (1.0 + 1e-5), "rotational energy grew: {prev} -> {e}");
+			prev = e;
+		}
+		assert!(prev > 0.5 * e0, "energy should not collapse: {e0} -> {prev}");
+		let l = momentum(&pose, mo.angular_velocity);
+		assert!((l - l0).abs() / l0 < 0.1, "|L| drifted too far: {l0} -> {l}");
+	}
+}
