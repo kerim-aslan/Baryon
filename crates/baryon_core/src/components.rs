@@ -131,7 +131,20 @@ impl MassProps {
 		}
 		let rot = Mat3::from_quat(orientation.normalize());
 		if !locked_axes.intersects(LockAxis::ANGULAR_ALL) {
-			self.inverse_inertia_tensor = rot * self.inverse_local_inertia_tensor * rot.transpose();
+			let il = &self.inverse_local_inertia_tensor;
+			if il.x_axis.y == 0.0
+				&& il.x_axis.z == 0.0
+				&& il.y_axis.x == 0.0
+				&& il.y_axis.z == 0.0
+				&& il.z_axis.x == 0.0
+				&& il.z_axis.y == 0.0
+			{
+				self.inverse_inertia_tensor =
+					baryon_math::SymMat3::rotate_diagonal(&rot, Vec3::new(il.x_axis.x, il.y_axis.y, il.z_axis.z))
+						.to_mat3();
+			} else {
+				self.inverse_inertia_tensor = rot * self.inverse_local_inertia_tensor * rot.transpose();
+			}
 			return;
 		}
 

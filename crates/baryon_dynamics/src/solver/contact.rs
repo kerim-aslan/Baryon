@@ -9,7 +9,7 @@ use super::types::{
 use super::types::AtomicSolverVel;
 use baryon_collision::ContactManifold;
 use baryon_core::PhysicsConstants;
-use baryon_math::{Mat3, Pose, Vec3, integrate_quat_delta};
+use baryon_math::{F32x4, Mask32x4, Mat3, Pose, Vec3, Vec3x4, integrate_quat_delta};
 
 pub(super) fn prestep_contact(
 	m: &ContactManifold,
@@ -479,6 +479,736 @@ pub(super) fn solve_contact_velocity_atomic(
 	}
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct PrecomputedPoint4 {
+	r_a: Vec3x4,
+	r_b: Vec3x4,
+	normal_mass: F32x4,
+	tangent_mass1: F32x4,
+	tangent_mass2: F32x4,
+	velocity_bias: F32x4,
+	normal_impulse: F32x4,
+	tangent_impulse1: F32x4,
+	tangent_impulse2: F32x4,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Block2x2x4 {
+	k00: F32x4,
+	k11: F32x4,
+	k01: F32x4,
+	m00: F32x4,
+	m11: F32x4,
+	m01: F32x4,
+}
+
+impl Block2x2x4 {
+	#[inline]
+	fn from_blocks(b: [Block2x2; 4], valid: [bool; 4]) -> Self {
+		let pack_or = |idx: usize, f: fn(&Block2x2) -> f32, fallback: f32| {
+			if valid[idx] { f(&b[idx]) } else { fallback }
+		};
+		Self {
+			k00: F32x4::new(
+				pack_or(0, |x| x.k00, 1.0),
+				pack_or(1, |x| x.k00, 1.0),
+				pack_or(2, |x| x.k00, 1.0),
+				pack_or(3, |x| x.k00, 1.0),
+			),
+			k11: F32x4::new(
+				pack_or(0, |x| x.k11, 1.0),
+				pack_or(1, |x| x.k11, 1.0),
+				pack_or(2, |x| x.k11, 1.0),
+				pack_or(3, |x| x.k11, 1.0),
+			),
+			k01: F32x4::new(
+				pack_or(0, |x| x.k01, 0.0),
+				pack_or(1, |x| x.k01, 0.0),
+				pack_or(2, |x| x.k01, 0.0),
+				pack_or(3, |x| x.k01, 0.0),
+			),
+			m00: F32x4::new(
+				pack_or(0, |x| x.m00, 0.0),
+				pack_or(1, |x| x.m00, 0.0),
+				pack_or(2, |x| x.m00, 0.0),
+				pack_or(3, |x| x.m00, 0.0),
+			),
+			m11: F32x4::new(
+				pack_or(0, |x| x.m11, 0.0),
+				pack_or(1, |x| x.m11, 0.0),
+				pack_or(2, |x| x.m11, 0.0),
+				pack_or(3, |x| x.m11, 0.0),
+			),
+			m01: F32x4::new(
+				pack_or(0, |x| x.m01, 0.0),
+				pack_or(1, |x| x.m01, 0.0),
+				pack_or(2, |x| x.m01, 0.0),
+				pack_or(3, |x| x.m01, 0.0),
+			),
+		}
+	}
+
+	#[inline]
+	fn solve_lcp_4wide(&self, b0: F32x4, b1: F32x4) -> (F32x4, F32x4) {
+		let x0_c1 = -(self.m00 * b0 + self.m01 * b1);
+		let x1_c1 = -(self.m01 * b0 + self.m11 * b1);
+		let c1 = x0_c1.cmp_ge_mask(F32x4::ZERO) & x1_c1.cmp_ge_mask(F32x4::ZERO);
+		if c1.all() {
+			return (x0_c1, x1_c1);
+		}
+		let x1_c2 = -b1 / self.k11;
+		let c2 = !c1 & x1_c2.cmp_ge_mask(F32x4::ZERO) & (self.k01 * x1_c2 + b0).cmp_ge_mask(F32x4::ZERO);
+		let x0_c3 = -b0 / self.k00;
+		let c3 = !c1 & !c2 & x0_c3.cmp_ge_mask(F32x4::ZERO) & (self.k01 * x0_c3 + b1).cmp_ge_mask(F32x4::ZERO);
+		let out0 = F32x4::select_mask(c1, x0_c1, F32x4::select_mask(c3, x0_c3, F32x4::ZERO));
+		let out1 = F32x4::select_mask(c1, x1_c1, F32x4::select_mask(c2, x1_c2, F32x4::ZERO));
+		(out0, out1)
+	}
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Mat3x4 {
+	x_axis: Vec3x4,
+	y_axis: Vec3x4,
+	z_axis: Vec3x4,
+}
+
+impl Mat3x4 {
+	#[inline]
+	fn from_mats(m: [Mat3; 4]) -> Self {
+		Self {
+			x_axis: Vec3x4::from_vecs([m[0].x_axis, m[1].x_axis, m[2].x_axis, m[3].x_axis]),
+			y_axis: Vec3x4::from_vecs([m[0].y_axis, m[1].y_axis, m[2].y_axis, m[3].y_axis]),
+			z_axis: Vec3x4::from_vecs([m[0].z_axis, m[1].z_axis, m[2].z_axis, m[3].z_axis]),
+		}
+	}
+
+	#[inline]
+	fn mul_vec3x4(&self, rhs: Vec3x4) -> Vec3x4 {
+		(self.x_axis * rhs.x + self.y_axis * rhs.y) + self.z_axis * rhs.z
+	}
+
+	#[inline]
+	fn as_mats(&self) -> [Mat3; 4] {
+		let xs = self.x_axis.to_vecs();
+		let ys = self.y_axis.to_vecs();
+		let zs = self.z_axis.to_vecs();
+		[
+			Mat3::from_cols(xs[0], ys[0], zs[0]),
+			Mat3::from_cols(xs[1], ys[1], zs[1]),
+			Mat3::from_cols(xs[2], ys[2], zs[2]),
+			Mat3::from_cols(xs[3], ys[3], zs[3]),
+		]
+	}
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct ContactBatch4 {
+	pub(super) cached_base: usize,
+	idx_a: [usize; 4],
+	idx_b: [usize; 4],
+	dyn_a_mask: Mask32x4,
+	dyn_b_mask: Mask32x4,
+	dyn_a_bits: [bool; 4],
+	dyn_b_bits: [bool; 4],
+	inv_mass_a: Vec3x4,
+	inv_mass_b: Vec3x4,
+	inv_i_a: Mat3x4,
+	inv_i_b: Mat3x4,
+	normal: Vec3x4,
+	tangent1: Vec3x4,
+	tangent2: Vec3x4,
+	tangent_velocity: Vec3x4,
+	friction: F32x4,
+	counts: [u8; 4],
+	max_count: usize,
+	active_pt_mask: [Mask32x4; 4],
+	block_01_mask: Mask32x4,
+	block_23_mask: Mask32x4,
+	block_01: Block2x2x4,
+	block_23: Block2x2x4,
+	rem_pt_mask: [Mask32x4; 4],
+	rem_pt_any: [bool; 4],
+	points: [PrecomputedPoint4; 4],
+	has_rolling: bool,
+	rolling_friction: [f32; 4],
+	rolling_impulse: [Vec3; 4],
+}
+
+impl ContactBatch4 {
+	pub(super) fn pack(cached_base: usize, pms: &[PrecomputedManifold; 4], bodies: &[SolverBody]) -> Self {
+		let lane_valid = [
+			pms[0].idx_a != pms[0].idx_b,
+			pms[1].idx_a != pms[1].idx_b,
+			pms[2].idx_a != pms[2].idx_b,
+			pms[3].idx_a != pms[3].idx_b,
+		];
+		let idx_a = [pms[0].idx_a, pms[1].idx_a, pms[2].idx_a, pms[3].idx_a];
+		let idx_b = [pms[0].idx_b, pms[1].idx_b, pms[2].idx_b, pms[3].idx_b];
+		let dyn_a_bits = [
+			lane_valid[0] && bodies[idx_a[0]].is_dynamic,
+			lane_valid[1] && bodies[idx_a[1]].is_dynamic,
+			lane_valid[2] && bodies[idx_a[2]].is_dynamic,
+			lane_valid[3] && bodies[idx_a[3]].is_dynamic,
+		];
+		let dyn_b_bits = [
+			lane_valid[0] && bodies[idx_b[0]].is_dynamic,
+			lane_valid[1] && bodies[idx_b[1]].is_dynamic,
+			lane_valid[2] && bodies[idx_b[2]].is_dynamic,
+			lane_valid[3] && bodies[idx_b[3]].is_dynamic,
+		];
+		let counts = [
+			if lane_valid[0] { pms[0].contact_count.min(4) as u8 } else { 0 },
+			if lane_valid[1] { pms[1].contact_count.min(4) as u8 } else { 0 },
+			if lane_valid[2] { pms[2].contact_count.min(4) as u8 } else { 0 },
+			if lane_valid[3] { pms[3].contact_count.min(4) as u8 } else { 0 },
+		];
+		let max_count = counts.iter().copied().max().unwrap_or(0) as usize;
+
+		let b01_valid = [
+			lane_valid[0] && pms[0].contact_count >= 2 && pms[0].block_01.valid,
+			lane_valid[1] && pms[1].contact_count >= 2 && pms[1].block_01.valid,
+			lane_valid[2] && pms[2].contact_count >= 2 && pms[2].block_01.valid,
+			lane_valid[3] && pms[3].contact_count >= 2 && pms[3].block_01.valid,
+		];
+		let b23_valid = [
+			lane_valid[0] && pms[0].contact_count == 4 && pms[0].block_23.valid,
+			lane_valid[1] && pms[1].contact_count == 4 && pms[1].block_23.valid,
+			lane_valid[2] && pms[2].contact_count == 4 && pms[2].block_23.valid,
+			lane_valid[3] && pms[3].contact_count == 4 && pms[3].block_23.valid,
+		];
+
+		let mut active_pt_mask = [Mask32x4::FALSE; 4];
+		let mut rem_pt_mask = [Mask32x4::FALSE; 4];
+		let mut rem_pt_any = [false; 4];
+		let mut points = [PrecomputedPoint4::default(); 4];
+		for i in 0..max_count {
+			let act = [
+				i < counts[0] as usize,
+				i < counts[1] as usize,
+				i < counts[2] as usize,
+				i < counts[3] as usize,
+			];
+			active_pt_mask[i] = Mask32x4::from_bools(act);
+			let solved_in_block = match i {
+				0 | 1 => b01_valid,
+				2 | 3 => b23_valid,
+				_ => [false; 4],
+			};
+			let rem = [
+				act[0] && !solved_in_block[0] && pms[0].points[i].normal_mass > 0.0,
+				act[1] && !solved_in_block[1] && pms[1].points[i].normal_mass > 0.0,
+				act[2] && !solved_in_block[2] && pms[2].points[i].normal_mass > 0.0,
+				act[3] && !solved_in_block[3] && pms[3].points[i].normal_mass > 0.0,
+			];
+			rem_pt_mask[i] = Mask32x4::from_bools(rem);
+			rem_pt_any[i] = rem[0] || rem[1] || rem[2] || rem[3];
+
+			let pt = |k: usize| {
+				if act[k] {
+					pms[k].points[i]
+				} else {
+					PrecomputedPoint::default()
+				}
+			};
+			let (pt0, pt1, pt2, pt3) = (pt(0), pt(1), pt(2), pt(3));
+			points[i] = PrecomputedPoint4 {
+				r_a: Vec3x4::from_vecs([pt0.r_a, pt1.r_a, pt2.r_a, pt3.r_a]),
+				r_b: Vec3x4::from_vecs([pt0.r_b, pt1.r_b, pt2.r_b, pt3.r_b]),
+				normal_mass: F32x4::new(pt0.normal_mass, pt1.normal_mass, pt2.normal_mass, pt3.normal_mass),
+				tangent_mass1: F32x4::new(
+					pt0.tangent_mass1,
+					pt1.tangent_mass1,
+					pt2.tangent_mass1,
+					pt3.tangent_mass1,
+				),
+				tangent_mass2: F32x4::new(
+					pt0.tangent_mass2,
+					pt1.tangent_mass2,
+					pt2.tangent_mass2,
+					pt3.tangent_mass2,
+				),
+				velocity_bias: F32x4::new(
+					pt0.velocity_bias,
+					pt1.velocity_bias,
+					pt2.velocity_bias,
+					pt3.velocity_bias,
+				),
+				normal_impulse: F32x4::new(
+					pt0.normal_impulse,
+					pt1.normal_impulse,
+					pt2.normal_impulse,
+					pt3.normal_impulse,
+				),
+				tangent_impulse1: F32x4::new(
+					pt0.tangent_impulse1,
+					pt1.tangent_impulse1,
+					pt2.tangent_impulse1,
+					pt3.tangent_impulse1,
+				),
+				tangent_impulse2: F32x4::new(
+					pt0.tangent_impulse2,
+					pt1.tangent_impulse2,
+					pt2.tangent_impulse2,
+					pt3.tangent_impulse2,
+				),
+			};
+		}
+
+		let rolling_friction = [
+			if lane_valid[0] { pms[0].rolling_friction } else { 0.0 },
+			if lane_valid[1] { pms[1].rolling_friction } else { 0.0 },
+			if lane_valid[2] { pms[2].rolling_friction } else { 0.0 },
+			if lane_valid[3] { pms[3].rolling_friction } else { 0.0 },
+		];
+		let has_rolling = rolling_friction.iter().any(|&rf| rf > 0.0);
+
+		Self {
+			cached_base,
+			idx_a,
+			idx_b,
+			dyn_a_mask: Mask32x4::from_bools(dyn_a_bits),
+			dyn_b_mask: Mask32x4::from_bools(dyn_b_bits),
+			dyn_a_bits,
+			dyn_b_bits,
+			inv_mass_a: Vec3x4::from_vecs([
+				bodies[idx_a[0]].inv_mass_vec,
+				bodies[idx_a[1]].inv_mass_vec,
+				bodies[idx_a[2]].inv_mass_vec,
+				bodies[idx_a[3]].inv_mass_vec,
+			]),
+			inv_mass_b: Vec3x4::from_vecs([
+				bodies[idx_b[0]].inv_mass_vec,
+				bodies[idx_b[1]].inv_mass_vec,
+				bodies[idx_b[2]].inv_mass_vec,
+				bodies[idx_b[3]].inv_mass_vec,
+			]),
+			inv_i_a: Mat3x4::from_mats([
+				bodies[idx_a[0]].inv_inertia,
+				bodies[idx_a[1]].inv_inertia,
+				bodies[idx_a[2]].inv_inertia,
+				bodies[idx_a[3]].inv_inertia,
+			]),
+			inv_i_b: Mat3x4::from_mats([
+				bodies[idx_b[0]].inv_inertia,
+				bodies[idx_b[1]].inv_inertia,
+				bodies[idx_b[2]].inv_inertia,
+				bodies[idx_b[3]].inv_inertia,
+			]),
+			normal: Vec3x4::from_vecs([pms[0].normal, pms[1].normal, pms[2].normal, pms[3].normal]),
+			tangent1: Vec3x4::from_vecs([pms[0].tangent1, pms[1].tangent1, pms[2].tangent1, pms[3].tangent1]),
+			tangent2: Vec3x4::from_vecs([pms[0].tangent2, pms[1].tangent2, pms[2].tangent2, pms[3].tangent2]),
+			tangent_velocity: Vec3x4::from_vecs([
+				pms[0].tangent_velocity,
+				pms[1].tangent_velocity,
+				pms[2].tangent_velocity,
+				pms[3].tangent_velocity,
+			]),
+			friction: F32x4::new(pms[0].friction, pms[1].friction, pms[2].friction, pms[3].friction),
+			counts,
+			max_count,
+			active_pt_mask,
+			block_01_mask: Mask32x4::from_bools(b01_valid),
+			block_23_mask: Mask32x4::from_bools(b23_valid),
+			block_01: Block2x2x4::from_blocks(
+				[pms[0].block_01, pms[1].block_01, pms[2].block_01, pms[3].block_01],
+				b01_valid,
+			),
+			block_23: Block2x2x4::from_blocks(
+				[pms[0].block_23, pms[1].block_23, pms[2].block_23, pms[3].block_23],
+				b23_valid,
+			),
+			rem_pt_mask,
+			rem_pt_any,
+			points,
+			has_rolling,
+			rolling_friction,
+			rolling_impulse: [
+				pms[0].rolling_impulse,
+				pms[1].rolling_impulse,
+				pms[2].rolling_impulse,
+				pms[3].rolling_impulse,
+			],
+		}
+	}
+}
+
+pub(super) fn unpack_contact_batches_impulses(batches: &[ContactBatch4], cached: &mut [PrecomputedManifold]) {
+	for batch in batches {
+		for i in 0..batch.max_count {
+			let n_arr = batch.points[i].normal_impulse.to_array();
+			let t1_arr = batch.points[i].tangent_impulse1.to_array();
+			let t2_arr = batch.points[i].tangent_impulse2.to_array();
+			for k in 0..4 {
+				if i < batch.counts[k] as usize {
+					let pt = &mut cached[batch.cached_base + k].points[i];
+					pt.normal_impulse = n_arr[k];
+					pt.tangent_impulse1 = t1_arr[k];
+					pt.tangent_impulse2 = t2_arr[k];
+				}
+			}
+		}
+		if batch.has_rolling {
+			for k in 0..4 {
+				if batch.rolling_friction[k] > 0.0 {
+					cached[batch.cached_base + k].rolling_impulse = batch.rolling_impulse[k];
+				}
+			}
+		}
+	}
+}
+
+#[inline]
+fn apply_vel_4wide(
+	lin_vel: &mut Vec3x4,
+	ang_vel: &mut Vec3x4,
+	inv_mass_vec: Vec3x4,
+	inv_inertia: &Mat3x4,
+	active_dyn_mask: Mask32x4,
+	lin_imp: Vec3x4,
+	ang_imp: Vec3x4,
+) {
+	let next_lin = *lin_vel + lin_imp.mul_components(inv_mass_vec);
+	let next_ang = *ang_vel + inv_inertia.mul_vec3x4(ang_imp);
+	*lin_vel = Vec3x4::select_mask(active_dyn_mask, next_lin, *lin_vel);
+	*ang_vel = Vec3x4::select_mask(active_dyn_mask, next_ang, *ang_vel);
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn solve_contact_normal_pair_block_4wide(
+	batch: &mut ContactBatch4,
+	va: &mut Vec3x4,
+	wa: &mut Vec3x4,
+	vb: &mut Vec3x4,
+	wb: &mut Vec3x4,
+	block: Block2x2x4,
+	block_mask: Mask32x4,
+	indices: (usize, usize),
+	use_bias: bool,
+) {
+	if !block_mask.any() {
+		return;
+	}
+	let (i0, i1) = indices;
+	let p0 = batch.points[i0];
+	let p1 = batch.points[i1];
+	let n = batch.normal;
+	let bias0 = if use_bias {
+		p0.velocity_bias
+	} else {
+		F32x4::select_mask(
+			p0.velocity_bias.cmp_ne_mask(F32x4::ZERO),
+			p0.velocity_bias,
+			F32x4::ZERO,
+		)
+	};
+	let bias1 = if use_bias {
+		p1.velocity_bias
+	} else {
+		F32x4::select_mask(
+			p1.velocity_bias.cmp_ne_mask(F32x4::ZERO),
+			p1.velocity_bias,
+			F32x4::ZERO,
+		)
+	};
+
+	let vn0 = ((*va + wa.cross(p0.r_a)) - (*vb + wb.cross(p0.r_b))).dot(n);
+	let vn1 = ((*va + wa.cross(p1.r_a)) - (*vb + wb.cross(p1.r_b))).dot(n);
+
+	let a0 = p0.normal_impulse;
+	let a1 = p1.normal_impulse;
+	let b0 = (vn0 - bias0) - (block.k00 * a0 + block.k01 * a1);
+	let b1 = (vn1 - bias1) - (block.k01 * a0 + block.k11 * a1);
+
+	let (x0, x1) = block.solve_lcp_4wide(b0, b1);
+	let d0 = x0 - a0;
+	let d1 = x1 - a1;
+	batch.points[i0].normal_impulse = F32x4::select_mask(block_mask, x0, a0);
+	batch.points[i1].normal_impulse = F32x4::select_mask(block_mask, x1, a1);
+
+	let imp0 = n * d0;
+	let imp1 = n * d1;
+	let total_imp = imp0 + imp1;
+	apply_vel_4wide(
+		va,
+		wa,
+		batch.inv_mass_a,
+		&batch.inv_i_a,
+		block_mask & batch.dyn_a_mask,
+		total_imp,
+		p0.r_a.cross(imp0) + p1.r_a.cross(imp1),
+	);
+	apply_vel_4wide(
+		vb,
+		wb,
+		batch.inv_mass_b,
+		&batch.inv_i_b,
+		block_mask & batch.dyn_b_mask,
+		-total_imp,
+		-(p0.r_b.cross(imp0) + p1.r_b.cross(imp1)),
+	);
+}
+
+#[inline]
+fn solve_contact_velocity_4wide_core(
+	batch: &mut ContactBatch4,
+	va: &mut Vec3x4,
+	wa: &mut Vec3x4,
+	vb: &mut Vec3x4,
+	wb: &mut Vec3x4,
+	use_bias: bool,
+) {
+	let n = batch.normal;
+	let t1 = batch.tangent1;
+	let t2 = batch.tangent2;
+
+	for i in 0..batch.max_count {
+		let act = batch.active_pt_mask[i];
+		let pt = &mut batch.points[i];
+		let max_friction = batch.friction * pt.normal_impulse;
+		let rel_vel_tan = ((*va + wa.cross(pt.r_a)) - (*vb + wb.cross(pt.r_b))) - batch.tangent_velocity;
+		let old_t1 = pt.tangent_impulse1;
+		let old_t2 = pt.tangent_impulse2;
+
+		let cand_t1 = old_t1 - rel_vel_tan.dot(t1) * pt.tangent_mass1;
+		let cand_t2 = old_t2 - rel_vel_tan.dot(t2) * pt.tangent_mass2;
+		let mut new_t1 = F32x4::select_mask(pt.tangent_mass1.cmp_gt_mask(F32x4::ZERO), cand_t1, old_t1);
+		let mut new_t2 = F32x4::select_mask(pt.tangent_mass2.cmp_gt_mask(F32x4::ZERO), cand_t2, old_t2);
+
+		let mag_sq = new_t1 * new_t1 + new_t2 * new_t2;
+		let max_f_sq = max_friction * max_friction;
+		let exceeded = act & mag_sq.cmp_gt_mask(max_f_sq);
+		if exceeded.any() {
+			let can_scale = max_friction.cmp_gt_mask(F32x4::ZERO) & mag_sq.cmp_gt_mask(F32x4::splat(1e-12));
+			let scale = max_friction / mag_sq.sqrt();
+			let clamped_t1 = F32x4::select_mask(can_scale, new_t1 * scale, F32x4::ZERO);
+			let clamped_t2 = F32x4::select_mask(can_scale, new_t2 * scale, F32x4::ZERO);
+			new_t1 = F32x4::select_mask(exceeded, clamped_t1, new_t1);
+			new_t2 = F32x4::select_mask(exceeded, clamped_t2, new_t2);
+		}
+
+		pt.tangent_impulse1 = F32x4::select_mask(act, new_t1, old_t1);
+		pt.tangent_impulse2 = F32x4::select_mask(act, new_t2, old_t2);
+		let fric_imp = t1 * (new_t1 - old_t1) + t2 * (new_t2 - old_t2);
+		apply_vel_4wide(
+			va,
+			wa,
+			batch.inv_mass_a,
+			&batch.inv_i_a,
+			act & batch.dyn_a_mask,
+			fric_imp,
+			pt.r_a.cross(fric_imp),
+		);
+		apply_vel_4wide(
+			vb,
+			wb,
+			batch.inv_mass_b,
+			&batch.inv_i_b,
+			act & batch.dyn_b_mask,
+			-fric_imp,
+			-pt.r_b.cross(fric_imp),
+		);
+	}
+
+	if batch.max_count >= 2 {
+		let b01 = batch.block_01;
+		let m01 = batch.block_01_mask;
+		solve_contact_normal_pair_block_4wide(batch, va, wa, vb, wb, b01, m01, (0, 1), use_bias);
+	}
+	if batch.max_count == 4 {
+		let b23 = batch.block_23;
+		let m23 = batch.block_23_mask;
+		solve_contact_normal_pair_block_4wide(batch, va, wa, vb, wb, b23, m23, (2, 3), use_bias);
+	}
+
+	for idx in 0..batch.max_count {
+		if !batch.rem_pt_any[idx] {
+			continue;
+		}
+		let rem_mask = batch.rem_pt_mask[idx];
+		let pt = &mut batch.points[idx];
+		let bias = if use_bias {
+			pt.velocity_bias
+		} else {
+			F32x4::select_mask(
+				pt.velocity_bias.cmp_ne_mask(F32x4::ZERO),
+				pt.velocity_bias,
+				F32x4::ZERO,
+			)
+		};
+		let rel_vel = (*va + wa.cross(pt.r_a)) - (*vb + wb.cross(pt.r_b));
+		let jn_cand = (bias - rel_vel.dot(n)) * pt.normal_mass;
+		let old_n = pt.normal_impulse;
+		let next_n = (old_n + jn_cand).max(F32x4::ZERO);
+		pt.normal_impulse = F32x4::select_mask(rem_mask, next_n, old_n);
+		let jn = pt.normal_impulse - old_n;
+
+		let imp = n * jn;
+		apply_vel_4wide(
+			va,
+			wa,
+			batch.inv_mass_a,
+			&batch.inv_i_a,
+			rem_mask & batch.dyn_a_mask,
+			imp,
+			pt.r_a.cross(imp),
+		);
+		apply_vel_4wide(
+			vb,
+			wb,
+			batch.inv_mass_b,
+			&batch.inv_i_b,
+			rem_mask & batch.dyn_b_mask,
+			-imp,
+			-pt.r_b.cross(imp),
+		);
+	}
+
+	if batch.has_rolling {
+		let mut wa_arr = wa.to_vecs();
+		let mut wb_arr = wb.to_vecs();
+		let inv_ia_arr = batch.inv_i_a.as_mats();
+		let inv_ib_arr = batch.inv_i_b.as_mats();
+		let n_imp = [
+			batch.points[0].normal_impulse.to_array(),
+			batch.points[1].normal_impulse.to_array(),
+			batch.points[2].normal_impulse.to_array(),
+			batch.points[3].normal_impulse.to_array(),
+		];
+		for k in 0..4 {
+			let rf = batch.rolling_friction[k];
+			if rf <= 0.0 {
+				continue;
+			}
+			let mut total_normal = 0.0_f32;
+			for col in n_imp.iter().take(batch.counts[k] as usize) {
+				total_normal += col[k];
+			}
+			if total_normal > 0.0 {
+				let max_roll = rf * total_normal;
+				let rel_ang = wa_arr[k] - wb_arr[k];
+				let rel_speed = rel_ang.length();
+				let step_j = if rel_speed > PhysicsConstants::ROLLING_FRICTION_ANGULAR_VELOCITY_THRESHOLD {
+					let dir = rel_ang / rel_speed;
+					let inv_ang = (inv_ia_arr[k] * dir).dot(dir) + (inv_ib_arr[k] * dir).dot(dir);
+					if inv_ang > 1e-15 {
+						-dir * (rel_speed / inv_ang)
+					} else {
+						Vec3::ZERO
+					}
+				} else {
+					Vec3::ZERO
+				};
+				let mut new_roll = batch.rolling_impulse[k] + step_j;
+				let len = new_roll.length();
+				if len > max_roll {
+					new_roll = if len > 1e-12 {
+						new_roll * (max_roll / len)
+					} else {
+						Vec3::ZERO
+					};
+				}
+				let d_roll = new_roll - batch.rolling_impulse[k];
+				batch.rolling_impulse[k] = new_roll;
+				if batch.dyn_a_bits[k] {
+					wa_arr[k] += inv_ia_arr[k] * d_roll;
+				}
+				if batch.dyn_b_bits[k] {
+					wb_arr[k] += inv_ib_arr[k] * (-d_roll);
+				}
+			}
+		}
+		*wa = Vec3x4::from_vecs(wa_arr);
+		*wb = Vec3x4::from_vecs(wb_arr);
+	}
+}
+
+pub(super) fn solve_contact_velocity_4wide(batch: &mut ContactBatch4, bodies: &mut [SolverBody], use_bias: bool) {
+	let ia = batch.idx_a;
+	let ib = batch.idx_b;
+	let mut va = Vec3x4::from_vecs([
+		bodies[ia[0]].linear_velocity,
+		bodies[ia[1]].linear_velocity,
+		bodies[ia[2]].linear_velocity,
+		bodies[ia[3]].linear_velocity,
+	]);
+	let mut wa = Vec3x4::from_vecs([
+		bodies[ia[0]].angular_velocity,
+		bodies[ia[1]].angular_velocity,
+		bodies[ia[2]].angular_velocity,
+		bodies[ia[3]].angular_velocity,
+	]);
+	let mut vb = Vec3x4::from_vecs([
+		bodies[ib[0]].linear_velocity,
+		bodies[ib[1]].linear_velocity,
+		bodies[ib[2]].linear_velocity,
+		bodies[ib[3]].linear_velocity,
+	]);
+	let mut wb = Vec3x4::from_vecs([
+		bodies[ib[0]].angular_velocity,
+		bodies[ib[1]].angular_velocity,
+		bodies[ib[2]].angular_velocity,
+		bodies[ib[3]].angular_velocity,
+	]);
+
+	solve_contact_velocity_4wide_core(batch, &mut va, &mut wa, &mut vb, &mut wb, use_bias);
+
+	let va_arr = va.to_vecs();
+	let wa_arr = wa.to_vecs();
+	let vb_arr = vb.to_vecs();
+	let wb_arr = wb.to_vecs();
+	for k in 0..4 {
+		if batch.dyn_a_bits[k] {
+			bodies[ia[k]].linear_velocity = va_arr[k];
+			bodies[ia[k]].angular_velocity = wa_arr[k];
+		}
+		if batch.dyn_b_bits[k] {
+			bodies[ib[k]].linear_velocity = vb_arr[k];
+			bodies[ib[k]].angular_velocity = wb_arr[k];
+		}
+	}
+}
+
+#[cfg(feature = "parallel")]
+#[inline]
+pub(super) fn solve_contact_velocity_4wide_atomic(
+	batch: &mut ContactBatch4,
+	atomic_vels: &[AtomicSolverVel],
+	use_bias: bool,
+) {
+	let ia = batch.idx_a;
+	let ib = batch.idx_b;
+	let (va0, wa0) = atomic_vels[ia[0]].load();
+	let (va1, wa1) = atomic_vels[ia[1]].load();
+	let (va2, wa2) = atomic_vels[ia[2]].load();
+	let (va3, wa3) = atomic_vels[ia[3]].load();
+	let (vb0, wb0) = atomic_vels[ib[0]].load();
+	let (vb1, wb1) = atomic_vels[ib[1]].load();
+	let (vb2, wb2) = atomic_vels[ib[2]].load();
+	let (vb3, wb3) = atomic_vels[ib[3]].load();
+
+	let mut va = Vec3x4::from_vecs([va0, va1, va2, va3]);
+	let mut wa = Vec3x4::from_vecs([wa0, wa1, wa2, wa3]);
+	let mut vb = Vec3x4::from_vecs([vb0, vb1, vb2, vb3]);
+	let mut wb = Vec3x4::from_vecs([wb0, wb1, wb2, wb3]);
+
+	solve_contact_velocity_4wide_core(batch, &mut va, &mut wa, &mut vb, &mut wb, use_bias);
+
+	let va_arr = va.to_vecs();
+	let wa_arr = wa.to_vecs();
+	let vb_arr = vb.to_vecs();
+	let wb_arr = wb.to_vecs();
+	for k in 0..4 {
+		if batch.dyn_a_bits[k] {
+			atomic_vels[ia[k]].store(va_arr[k], wa_arr[k]);
+		}
+		if batch.dyn_b_bits[k] {
+			atomic_vels[ib[k]].store(vb_arr[k], wb_arr[k]);
+		}
+	}
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct NgsManifold {
 	pub(super) idx_a: u32,
@@ -574,6 +1304,55 @@ pub(super) fn build_ngs_manifold(
 		dyn_a,
 		dyn_b,
 	})
+}
+
+/// Returns `true` iff any active contact in `m` has live geometric penetration exceeding `LINEAR_SLOP`
+/// and would therefore generate a nonzero NGS correction.
+#[inline]
+pub(super) fn manifold_exceeds_ngs_slop(m: &ContactManifold, ba: &SolverBody, bb: &SolverBody) -> bool {
+	if m.is_trigger_pair || m.contact_count == 0 || (!ba.is_dynamic && !bb.is_dynamic) {
+		return false;
+	}
+	let count = m.contact_count.min(4);
+	let n = m.normal;
+	let dyn_a = ba.is_dynamic;
+	let dyn_b = bb.is_dynamic;
+	let n_la = if dyn_a {
+		ba.pose.orientation.conjugate() * n
+	} else {
+		Vec3::ZERO
+	};
+	let n_lb = if dyn_b {
+		bb.pose.orientation.conjugate() * n
+	} else {
+		Vec3::ZERO
+	};
+	let p_base_n = match (dyn_a, dyn_b) {
+		(true, true) => (ba.pose.position - bb.pose.position).dot(n),
+		(true, false) => ba.pose.position.dot(n),
+		(false, true) => -bb.pose.position.dot(n),
+		(false, false) => 0.0,
+	};
+	for cp in &m.contacts[..count] {
+		if cp.penetration < 0.0 {
+			continue;
+		}
+		let term_a = if dyn_a {
+			cp.local_point_a.dot(n_la)
+		} else {
+			(ba.pose.position + ba.pose.orientation * cp.local_point_a).dot(n)
+		};
+		let term_b = if dyn_b {
+			cp.local_point_b.dot(n_lb)
+		} else {
+			(bb.pose.position + bb.pose.orientation * cp.local_point_b).dot(n)
+		};
+		let pen_live = -(p_base_n + term_a - term_b);
+		if pen_live > PhysicsConstants::LINEAR_SLOP {
+			return true;
+		}
+	}
+	false
 }
 
 #[inline]
@@ -867,9 +1646,9 @@ fn solve_ngs_manifold_core(
 }
 
 #[inline]
-pub(super) fn solve_ngs_manifold(nm: &NgsManifold, poses: &mut [Pose], inv_inertias: &[Mat3]) {
+pub(super) fn solve_ngs_manifold(nm: &NgsManifold, poses: &mut [Pose], inv_inertias: &[Mat3]) -> bool {
 	if nm.valid_mask == 0 {
-		return;
+		return false;
 	}
 	let ia = nm.idx_a as usize;
 	let ib = nm.idx_b as usize;
@@ -882,6 +1661,9 @@ pub(super) fn solve_ngs_manifold(nm: &NgsManifold, poses: &mut [Pose], inv_inert
 		if nm.dyn_b {
 			poses[ib] = pose_b;
 		}
+		true
+	} else {
+		false
 	}
 }
 
@@ -1005,5 +1787,140 @@ mod tests {
 			pm.friction,
 			pm.points[0].normal_impulse
 		);
+	}
+
+	#[test]
+	fn solve_contact_velocity_4wide_is_bit_identical_to_scalar() {
+		let mut scalar_bodies = vec![
+			make_solver_body(Vec3::new(0.0, 0.98, 0.0), Vec3::new(3.5, -5.0, -1.2), true),
+			make_solver_body(Vec3::ZERO, Vec3::ZERO, false),
+			make_solver_body(Vec3::new(5.0, 1.0, 0.0), Vec3::new(-2.0, -3.0, 4.0), true),
+			make_solver_body(Vec3::new(5.0, 0.0, 0.0), Vec3::new(1.0, 2.0, -0.5), true),
+			make_solver_body(Vec3::new(10.0, 1.0, 0.0), Vec3::new(0.5, -4.0, 0.2), true),
+			make_solver_body(Vec3::new(10.0, 0.0, 0.0), Vec3::ZERO, false),
+			make_solver_body(Vec3::new(15.0, 1.0, 0.0), Vec3::new(-1.0, -2.5, 1.5), true),
+			make_solver_body(Vec3::new(15.0, 0.0, 0.0), Vec3::new(0.2, 0.1, -0.3), true),
+		];
+		scalar_bodies[6].rolling_friction = 0.05;
+		scalar_bodies[7].rolling_friction = 0.05;
+		scalar_bodies[6].angular_velocity = Vec3::new(2.0, -3.0, 1.0);
+		let mut wide_bodies = scalar_bodies.clone();
+
+		let make_manifold = |count: usize, pen: f32, rolling: Option<f32>| {
+			let mut m = ContactManifold::new(BodyHandle::default(), BodyHandle::default());
+			m.normal = Vec3::new(0.1, 0.99, -0.05).normalize();
+			m.penetration = pen;
+			m.compute_tangents();
+			m.rolling_friction_override = rolling;
+			let pts = [
+				(Vec3::new(-0.3, -0.5, -0.3), Vec3::new(-0.3, 0.5, -0.3)),
+				(Vec3::new(0.3, -0.5, -0.3), Vec3::new(0.3, 0.5, -0.3)),
+				(Vec3::new(0.3, -0.5, 0.3), Vec3::new(0.3, 0.5, 0.3)),
+				(Vec3::new(-0.3, -0.5, 0.3), Vec3::new(-0.3, 0.5, 0.3)),
+			];
+			for &(la, lb) in &pts[..count] {
+				m.add_contact(ContactPoint {
+					world_position: la,
+					local_point_a: la,
+					local_point_b: lb,
+					penetration: pen,
+					normal_impulse: if pen >= 0.0 { 1.5 } else { 0.0 },
+					tangent_impulse1: 0.4,
+					tangent_impulse2: -0.2,
+					..Default::default()
+				});
+			}
+			m
+		};
+
+		let manifolds = [
+			make_manifold(1, -0.01, None),
+			make_manifold(2, 0.02, None),
+			make_manifold(3, 0.01, None),
+			make_manifold(4, 0.03, Some(0.05)),
+		];
+		let pairs = [(0usize, 1usize), (2, 3), (4, 5), (6, 7)];
+		let mut scalar_pms: [PrecomputedManifold; 4] = core::array::from_fn(|k| {
+			let (ia, ib) = pairs[k];
+			prestep_contact(
+				&manifolds[k],
+				k,
+				ia,
+				ib,
+				&scalar_bodies[ia],
+				&scalar_bodies[ib],
+				60.0,
+			)
+		});
+		let mut wide_pms = scalar_pms.clone();
+
+		for pm in &mut scalar_pms {
+			if pm.idx_a != pm.idx_b {
+				let (ba, bb) = (&scalar_bodies[pm.idx_a], &scalar_bodies[pm.idx_b]);
+				let mut va = ba.linear_velocity;
+				let mut wa = ba.angular_velocity;
+				let mut vb = bb.linear_velocity;
+				let mut wb = bb.angular_velocity;
+				warm_start_contact_core(pm, ba, bb, &mut va, &mut wa, &mut vb, &mut wb);
+				if scalar_bodies[pm.idx_a].is_dynamic {
+					scalar_bodies[pm.idx_a].linear_velocity = va;
+					scalar_bodies[pm.idx_a].angular_velocity = wa;
+				}
+				if scalar_bodies[pm.idx_b].is_dynamic {
+					scalar_bodies[pm.idx_b].linear_velocity = vb;
+					scalar_bodies[pm.idx_b].angular_velocity = wb;
+				}
+			}
+		}
+		for pm in &wide_pms {
+			if pm.idx_a != pm.idx_b {
+				let (ba, bb) = (&wide_bodies[pm.idx_a], &wide_bodies[pm.idx_b]);
+				let mut va = ba.linear_velocity;
+				let mut wa = ba.angular_velocity;
+				let mut vb = bb.linear_velocity;
+				let mut wb = bb.angular_velocity;
+				warm_start_contact_core(pm, ba, bb, &mut va, &mut wa, &mut vb, &mut wb);
+				if wide_bodies[pm.idx_a].is_dynamic {
+					wide_bodies[pm.idx_a].linear_velocity = va;
+					wide_bodies[pm.idx_a].angular_velocity = wa;
+				}
+				if wide_bodies[pm.idx_b].is_dynamic {
+					wide_bodies[pm.idx_b].linear_velocity = vb;
+					wide_bodies[pm.idx_b].angular_velocity = wb;
+				}
+			}
+		}
+
+		let mut batch = ContactBatch4::pack(0, &wide_pms, &wide_bodies);
+		for iter in 0..8 {
+			let use_bias = iter < 6;
+			for pm in &mut scalar_pms {
+				solve_contact_velocity(pm, &mut scalar_bodies, use_bias);
+			}
+			solve_contact_velocity_4wide(&mut batch, &mut wide_bodies, use_bias);
+		}
+		unpack_contact_batches_impulses(&[batch], &mut wide_pms);
+
+		for (sb, wb) in scalar_bodies.iter().zip(wide_bodies.iter()) {
+			assert_eq!(sb.linear_velocity.x.to_bits(), wb.linear_velocity.x.to_bits());
+			assert_eq!(sb.linear_velocity.y.to_bits(), wb.linear_velocity.y.to_bits());
+			assert_eq!(sb.linear_velocity.z.to_bits(), wb.linear_velocity.z.to_bits());
+			assert_eq!(sb.angular_velocity.x.to_bits(), wb.angular_velocity.x.to_bits());
+			assert_eq!(sb.angular_velocity.y.to_bits(), wb.angular_velocity.y.to_bits());
+			assert_eq!(sb.angular_velocity.z.to_bits(), wb.angular_velocity.z.to_bits());
+		}
+		for (sp, wp) in scalar_pms.iter().zip(wide_pms.iter()) {
+			for i in 0..sp.contact_count {
+				assert_eq!(sp.points[i].normal_impulse.to_bits(), wp.points[i].normal_impulse.to_bits());
+				assert_eq!(
+					sp.points[i].tangent_impulse1.to_bits(),
+					wp.points[i].tangent_impulse1.to_bits()
+				);
+				assert_eq!(
+					sp.points[i].tangent_impulse2.to_bits(),
+					wp.points[i].tangent_impulse2.to_bits()
+				);
+			}
+		}
 	}
 }

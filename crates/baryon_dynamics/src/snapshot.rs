@@ -33,6 +33,9 @@ pub struct WorldSnapshot {
 	pub joints: SlotMap<JointHandle, Joint>,
 	/// Adjacency mapping from bodies to attached joints.
 	pub body_to_joints: SecondaryMap<BodyHandle, Vec<JointHandle>>,
+	/// Broadphase static BVH state.
+	#[serde(default)]
+	pub static_bvh: DynamicBvh<BodyHandle>,
 	/// Broadphase dynamic BVH state.
 	pub bvh: DynamicBvh<BodyHandle>,
 	/// Persistent contact manifolds.

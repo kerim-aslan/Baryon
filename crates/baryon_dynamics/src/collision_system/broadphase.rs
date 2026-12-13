@@ -12,9 +12,9 @@ use rayon::prelude::*;
 use slotmap::Key;
 
 #[cfg(feature = "parallel")]
-const BROADPHASE_EXTRACT_PAR_THRESHOLD: usize = 2048;
+const BROADPHASE_EXTRACT_PAR_THRESHOLD: usize = 256;
 #[cfg(feature = "parallel")]
-const BROADPHASE_QUERY_PAR_THRESHOLD: usize = 256;
+const BROADPHASE_QUERY_PAR_THRESHOLD: usize = 128;
 
 const ACTIVE_QUERY_BASE_EPS: f32 = 0.001;
 const BLOAT_SHRINK_EXCESS: f32 = 0.25;
@@ -58,7 +58,8 @@ struct SyncBvhBody {
 pub(crate) fn sync_dirty_bodies(
 	storage: &mut BodyStorage,
 	ordered_handles: &[BodyHandle],
-	bvh: &mut DynamicBvh<BodyHandle>,
+	static_bvh: &mut DynamicBvh<BodyHandle>,
+	dynamic_bvh: &mut DynamicBvh<BodyHandle>,
 ) {
 	let mut to_wake: Vec<BodyHandle> = Vec::new();
 	for &h in ordered_handles {
@@ -69,15 +70,23 @@ pub(crate) fn sync_dirty_bodies(
 		if !collider.aabb_dirty {
 			continue;
 		}
-		if let Some(node_idx) = collider.tree_node
-			&& let Some(old_aabb) = bvh.node_aabb(node_idx)
-		{
-			let query = old_aabb.expanded(Vec3::splat(0.05));
-			bvh.query_aabb(&query, |other| {
-				if other != h {
-					to_wake.push(other);
+		let is_static = storage.states[d].body_type == BodyType::Static;
+		if let Some(node_idx) = collider.tree_node {
+			let old_aabb = if is_static {
+				static_bvh.node_aabb(node_idx)
+			} else {
+				dynamic_bvh.node_aabb(node_idx)
+			};
+			if let Some(old_aabb) = old_aabb {
+				let query = old_aabb.expanded(Vec3::splat(0.05));
+				if !dynamic_bvh.is_empty() {
+					dynamic_bvh.query_aabb(&query, |other| {
+						if other != h {
+							to_wake.push(other);
+						}
+					});
 				}
-			});
+			}
 		}
 	}
 
@@ -99,15 +108,15 @@ pub(crate) fn sync_dirty_bodies(
 		let is_static = storage.states[d].body_type == BodyType::Static;
 		if let Some(node_idx) = storage.colliders[d].tree_node {
 			storage.colliders[d].tree_node = Some(if is_static {
-				bvh.update_leaf_with_margin(node_idx, &world_aabb, DynamicBvh::<BodyHandle>::STATIC_FAT_MARGIN)
+				static_bvh.update_leaf_with_margin(node_idx, &world_aabb, DynamicBvh::<BodyHandle>::STATIC_FAT_MARGIN)
 			} else {
-				bvh.update_leaf(node_idx, &world_aabb)
+				dynamic_bvh.update_leaf_refit_with_displacement(node_idx, &world_aabb, Vec3::ZERO)
 			});
 		} else {
 			storage.colliders[d].tree_node = Some(if is_static {
-				bvh.insert_leaf_with_margin(h, &world_aabb, DynamicBvh::<BodyHandle>::STATIC_FAT_MARGIN)
+				static_bvh.insert_leaf_with_margin(h, &world_aabb, DynamicBvh::<BodyHandle>::STATIC_FAT_MARGIN)
 			} else {
-				bvh.insert_leaf(h, &world_aabb)
+				dynamic_bvh.insert_leaf(h, &world_aabb)
 			});
 		}
 	}
@@ -119,7 +128,7 @@ pub(crate) fn sync_dirty_bodies(
 pub(crate) fn sync_bvh_for_queries(
 	storage: &mut BodyStorage,
 	non_static_handles: &[BodyHandle],
-	bvh: &mut DynamicBvh<BodyHandle>,
+	dynamic_bvh: &mut DynamicBvh<BodyHandle>,
 	workspace: &mut BroadphaseWorkspace,
 	expansion: f32,
 	thread_count: usize,
@@ -138,7 +147,7 @@ pub(crate) fn sync_bvh_for_queries(
 		let world_aabb = collider.world_aabb(&storage.poses[dense]);
 		let contained = collider
 			.tree_node
-			.and_then(|node_idx| bvh.node_aabb(node_idx))
+			.and_then(|node_idx| dynamic_bvh.node_aabb(node_idx))
 			.is_some_and(|fat| fat.contains(&world_aabb));
 		let needs_bvh_update = !contained;
 		let clear_dirty = collider.aabb_dirty;
@@ -186,38 +195,36 @@ pub(crate) fn sync_bvh_for_queries(
 		}
 		if item.needs_bvh_update {
 			if let Some(node_idx) = collider.tree_node {
-				collider.tree_node = Some(bvh.update_leaf_with_displacement(node_idx, &item.world_aabb, item.disp));
+				collider.tree_node = Some(dynamic_bvh.update_leaf_refit_with_displacement(
+					node_idx,
+					&item.world_aabb,
+					item.disp,
+				));
 			} else {
 				let expanded = expand_aabb_by_displacement(item.world_aabb, item.disp);
-				collider.tree_node = Some(bvh.insert_leaf(item.handle, &expanded));
+				collider.tree_node = Some(dynamic_bvh.insert_leaf(item.handle, &expanded));
 			}
 		}
 	}
 }
 
-/// Lazily refreshes BVH leaf bounds for `&self` spatial queries without mutating `BodyStorage`.
+/// Lazily refreshes dynamic BVH leaf bounds for `&self` spatial queries without mutating `BodyStorage`.
 ///
 /// Relies on in-place BVH leaf updates preserving every body's `tree_node` index.
 pub(crate) fn sync_bvh_for_queries_readonly(
 	storage: &BodyStorage,
-	ordered_handles: &[BodyHandle],
 	non_static_handles: &[BodyHandle],
 	handles_dirty: bool,
-	has_dirty_aabbs: bool,
-	bvh: &mut DynamicBvh<BodyHandle>,
+	dynamic_bvh: &mut DynamicBvh<BodyHandle>,
 	expansion: f32,
 ) {
 	let mut temp_handles: Vec<BodyHandle>;
 	let handles: &[BodyHandle] = if !handles_dirty {
-		if has_dirty_aabbs {
-			ordered_handles
-		} else {
-			non_static_handles
-		}
+		non_static_handles
 	} else {
 		temp_handles = Vec::with_capacity(storage.handles.len());
 		for (dense, &h) in storage.handles.iter().enumerate() {
-			if has_dirty_aabbs || storage.states[dense].body_type != BodyType::Static {
+			if storage.states[dense].body_type != BodyType::Static {
 				temp_handles.push(h);
 			}
 		}
@@ -230,25 +237,23 @@ pub(crate) fn sync_bvh_for_queries_readonly(
 			continue;
 		};
 		let state = &storage.states[dense];
-		let collider = &storage.colliders[dense];
-		if state.body_type == BodyType::Static && !collider.aabb_dirty {
+		if state.body_type == BodyType::Static {
 			continue;
 		}
+		let collider = &storage.colliders[dense];
 		let Some(node_idx) = collider.tree_node else {
 			continue;
 		};
 		let world_aabb = collider.world_aabb(&storage.poses[dense]);
-		if bvh.node_aabb(node_idx).is_some_and(|fat| fat.contains(&world_aabb)) {
+		if dynamic_bvh.node_aabb(node_idx).is_some_and(|fat| fat.contains(&world_aabb)) {
 			continue;
 		}
-		if state.body_type == BodyType::Static {
-			bvh.update_leaf_with_margin(node_idx, &world_aabb, DynamicBvh::<BodyHandle>::STATIC_FAT_MARGIN);
-		} else if state.is_sleeping() {
-			bvh.update_leaf_with_displacement(node_idx, &world_aabb, Vec3::ZERO);
+		let disp = if state.is_sleeping() {
+			Vec3::ZERO
 		} else {
-			let disp = storage.motions[dense].linear_velocity * expansion;
-			bvh.update_leaf_with_displacement(node_idx, &world_aabb, disp);
-		}
+			storage.motions[dense].linear_velocity * expansion
+		};
+		dynamic_bvh.update_leaf_refit_with_displacement(node_idx, &world_aabb, disp);
 	}
 }
 
@@ -257,9 +262,9 @@ struct BvhDirtyUpdate {
 	meta_idx: usize,
 	storage_dense: usize,
 	handle: BodyHandle,
-	is_static: bool,
 	clear_dirty: bool,
 	needs_bvh_update: bool,
+	is_bloated: bool,
 	disp: Vec3,
 }
 
@@ -273,6 +278,7 @@ pub(crate) struct BroadphaseWorkspace {
 	pair_chunks: Vec<Vec<BodyPairKey>>,
 	pairs: Vec<BodyPairKey>,
 	sync_updates: Vec<SyncBvhBody>,
+	any_speculative: bool,
 }
 
 impl BroadphaseWorkspace {
@@ -287,21 +293,22 @@ impl BroadphaseWorkspace {
 		}
 		self.pairs.clear();
 		self.sync_updates.clear();
+		self.any_speculative = false;
 	}
 
-	pub(crate) fn rebuild_slot_map(&mut self, ordered_handles: &[BodyHandle]) {
+	pub(crate) fn rebuild_slot_map(&mut self, non_static_handles: &[BodyHandle]) {
 		self.slot_to_dense.clear();
-		if ordered_handles.is_empty() {
+		if non_static_handles.is_empty() {
 			return;
 		}
-		let max_slot_idx = ordered_handles
+		let max_slot_idx = non_static_handles
 			.iter()
 			.map(|h| (h.data().as_ffi() & 0xFFFF_FFFF) as usize)
 			.max()
 			.unwrap_or(0);
-		if max_slot_idx <= ordered_handles.len().saturating_mul(8).max(4096) {
+		if max_slot_idx <= non_static_handles.len().saturating_mul(8).max(4096) {
 			self.slot_to_dense.resize(max_slot_idx + 1, u32::MAX);
-			for (dense_idx, &h) in ordered_handles.iter().enumerate() {
+			for (dense_idx, &h) in non_static_handles.iter().enumerate() {
 				let slot_idx = (h.data().as_ffi() & 0xFFFF_FFFF) as usize;
 				self.slot_to_dense[slot_idx] = dense_idx as u32;
 			}
@@ -333,10 +340,10 @@ struct BroadphaseBodyMeta {
 #[derive(Debug, Clone, Copy)]
 struct ExtractedBroadphaseBody {
 	meta: BroadphaseBodyMeta,
-	is_static: bool,
 	clear_dirty: bool,
 	disp: Vec3,
 	needs_bvh_update: bool,
+	is_bloated: bool,
 }
 
 #[inline]
@@ -344,7 +351,7 @@ fn resolve_dense_idx(
 	other: BodyHandle,
 	meta: &[BroadphaseBodyMeta],
 	slot_to_dense: &[u32],
-	ordered_handles: &[BodyHandle],
+	non_static_handles: &[BodyHandle],
 ) -> Option<usize> {
 	if !slot_to_dense.is_empty() {
 		let slot_idx = (other.data().as_ffi() & 0xFFFF_FFFF) as usize;
@@ -359,8 +366,31 @@ fn resolve_dense_idx(
 			None
 		}
 	} else {
-		ordered_handles.binary_search(&other).ok()
+		non_static_handles.binary_search(&other).ok()
 	}
+}
+
+#[inline]
+fn compute_active_query_aabb_and_disp(
+	world_aabb: Aabb,
+	vel: Vec3,
+	any_speculative: bool,
+	config: BroadphaseConfig,
+) -> (Aabb, Vec3) {
+	let spec_margin = if any_speculative {
+		let speed_sq = vel.length_squared();
+		if speed_sq > 1e-4 {
+			(speed_sq.sqrt() * config.sub_dt + ACTIVE_QUERY_BASE_EPS)
+				.min(config.max_speculative_distance + ACTIVE_QUERY_BASE_EPS)
+		} else {
+			ACTIVE_QUERY_BASE_EPS
+		}
+	} else {
+		ACTIVE_QUERY_BASE_EPS
+	};
+	let query_aabb = world_aabb.expanded(Vec3::splat(spec_margin));
+	let disp = vel * config.velocity_expansion;
+	(query_aabb, disp)
 }
 
 #[inline]
@@ -385,20 +415,23 @@ fn expand_aabb_by_displacement(world_aabb: Aabb, disp: Vec3) -> Aabb {
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn query_broadphase_one(
 	dense_a: usize,
 	meta: &[BroadphaseBodyMeta],
 	slot_to_dense: &[u32],
-	ordered_handles: &[BodyHandle],
-	bvh: &DynamicBvh<BodyHandle>,
+	non_static_handles: &[BodyHandle],
+	storage: &BodyStorage,
+	static_bvh: &DynamicBvh<BodyHandle>,
+	dynamic_bvh: &DynamicBvh<BodyHandle>,
 	out: &mut Vec<BodyPairKey>,
 ) {
 	let ma = &meta[dense_a];
-	bvh.query_aabb_4wide(&ma.query_aabb, |other| {
+	dynamic_bvh.query_aabb_4wide(&ma.query_aabb, |other| {
 		if other == ma.handle {
 			return;
 		}
-		let Some(dense_b) = resolve_dense_idx(other, meta, slot_to_dense, ordered_handles) else {
+		let Some(dense_b) = resolve_dense_idx(other, meta, slot_to_dense, non_static_handles) else {
 			return;
 		};
 		let mb = &meta[dense_b];
@@ -416,27 +449,51 @@ fn query_broadphase_one(
 		}
 		out.push(BodyPairKey::new(ma.handle, mb.handle));
 	});
+	if !static_bvh.is_empty() {
+		static_bvh.query_aabb_4wide(&ma.query_aabb, |other| {
+			let Some(sd_b) = storage.dense_index(other) else {
+				return;
+			};
+			if storage.states[sd_b].body_type != BodyType::Static {
+				return;
+			}
+			let col_b = &storage.colliders[sd_b];
+			if !ma.filter.collides_with(col_b.filter) {
+				return;
+			}
+			let b_aabb = if storage.poses[sd_b] == baryon_math::Pose::IDENTITY {
+				col_b.local_aabb
+			} else {
+				col_b.world_aabb(&storage.poses[sd_b])
+			};
+			if !ma.query_aabb.intersects(&b_aabb) {
+				return;
+			}
+			out.push(BodyPairKey::new(ma.handle, other));
+		});
+	}
 }
 
 #[cfg_attr(not(feature = "parallel"), allow(unused_variables))]
-pub(crate) fn update_broadphase(
+pub(crate) fn prepare_broadphase_dynamic(
 	storage: &mut BodyStorage,
-	ordered_handles: &[BodyHandle],
-	bvh: &mut DynamicBvh<BodyHandle>,
+	non_static_handles: &[BodyHandle],
+	dynamic_bvh: &mut DynamicBvh<BodyHandle>,
 	workspace: &mut BroadphaseWorkspace,
 	config: BroadphaseConfig,
 ) {
 	workspace.pairs.clear();
-	if ordered_handles.is_empty() {
+	workspace.meta.clear();
+	workspace.dirty_updates.clear();
+	workspace.active_indices.clear();
+	workspace.any_speculative =
+		config.enable_speculative || storage.states.iter().any(|s| s.uses_speculative_contacts());
+	if non_static_handles.is_empty() {
 		return;
 	}
 
-	let any_speculative =
-		config.enable_speculative || storage.states.iter().any(|s| s.uses_speculative_contacts());
-
-	workspace.meta.clear();
-	workspace.dirty_updates.clear();
-	workspace.meta.reserve(ordered_handles.len());
+	let any_speculative = workspace.any_speculative;
+	workspace.meta.reserve(non_static_handles.len());
 
 	let extract_one = |&h: &BodyHandle| -> ExtractedBroadphaseBody {
 		let invalid = ExtractedBroadphaseBody {
@@ -449,22 +506,24 @@ pub(crate) fn update_broadphase(
 				filter: CollisionFilter::default(),
 				query_aabb: Aabb::default(),
 			},
-			is_static: false,
 			clear_dirty: false,
 			disp: Vec3::ZERO,
 			needs_bvh_update: false,
+			is_bloated: false,
 		};
 		let Some(sd) = storage.dense_index(h) else {
 			return invalid;
 		};
 		let state = &storage.states[sd];
+		if state.body_type == BodyType::Static {
+			return invalid;
+		}
 		let collider = &storage.colliders[sd];
 		let world_aabb = collider.world_aabb(&storage.poses[sd]);
-		let is_static = state.body_type == BodyType::Static;
-		let is_active_moving = !is_static && !state.is_sleeping();
+		let is_active_moving = !state.is_sleeping();
 		let clear_dirty = collider.aabb_dirty;
 		if !is_active_moving {
-			let fat = collider.tree_node.and_then(|n| bvh.node_aabb(n));
+			let fat = collider.tree_node.and_then(|n| dynamic_bvh.node_aabb(n));
 			let needs_bvh_update = fat.is_none_or(|f| !f.contains(&world_aabb));
 			return ExtractedBroadphaseBody {
 				meta: BroadphaseBodyMeta {
@@ -476,30 +535,19 @@ pub(crate) fn update_broadphase(
 					filter: collider.filter,
 					query_aabb: world_aabb,
 				},
-				is_static,
 				clear_dirty,
 				disp: Vec3::ZERO,
 				needs_bvh_update,
+				is_bloated: false,
 			};
 		}
 
 		let vel = storage.motions[sd].linear_velocity;
-		let spec_margin = if any_speculative {
-			let speed_sq = vel.length_squared();
-			if speed_sq > 1e-4 {
-				(speed_sq.sqrt() * config.sub_dt + ACTIVE_QUERY_BASE_EPS)
-					.min(config.max_speculative_distance + ACTIVE_QUERY_BASE_EPS)
-			} else {
-				ACTIVE_QUERY_BASE_EPS
-			}
-		} else {
-			ACTIVE_QUERY_BASE_EPS
-		};
-		let query_aabb = world_aabb.expanded(Vec3::splat(spec_margin));
-		let disp = vel * config.velocity_expansion;
+		let (query_aabb, disp) = compute_active_query_aabb_and_disp(world_aabb, vel, any_speculative, config);
 		let mut needs_bvh_update = true;
+		let mut is_bloated = false;
 		if let Some(node_idx) = collider.tree_node
-			&& let Some(fat) = bvh.node_aabb(node_idx)
+			&& let Some(fat) = dynamic_bvh.node_aabb(node_idx)
 			&& fat.contains(&query_aabb)
 		{
 			let bloated = disp.length_squared() < BLOAT_SHRINK_DISP_SQ && {
@@ -508,7 +556,9 @@ pub(crate) fn update_broadphase(
 					|| excess.y > BLOAT_SHRINK_EXCESS
 					|| excess.z > BLOAT_SHRINK_EXCESS
 			};
-			if !bloated {
+			if bloated {
+				is_bloated = true;
+			} else {
 				needs_bvh_update = false;
 			}
 		}
@@ -523,16 +573,16 @@ pub(crate) fn update_broadphase(
 				filter: collider.filter,
 				query_aabb,
 			},
-			is_static: false,
 			clear_dirty,
 			disp,
 			needs_bvh_update,
+			is_bloated,
 		}
 	};
 
 	#[cfg(feature = "parallel")]
 	let use_par_extract = config.thread_count > 1
-		&& ordered_handles.len() >= BROADPHASE_EXTRACT_PAR_THRESHOLD
+		&& non_static_handles.len() >= BROADPHASE_EXTRACT_PAR_THRESHOLD
 		&& has_at_least_awake_non_static(&storage.states, BROADPHASE_QUERY_PAR_THRESHOLD);
 	#[cfg(not(feature = "parallel"))]
 	let use_par_extract = false;
@@ -540,7 +590,7 @@ pub(crate) fn update_broadphase(
 	#[cfg(feature = "parallel")]
 	if use_par_extract {
 		workspace.extracted.clear();
-		ordered_handles
+		non_static_handles
 			.par_iter()
 			.map(extract_one)
 			.collect_into_vec(&mut workspace.extracted);
@@ -550,9 +600,9 @@ pub(crate) fn update_broadphase(
 					meta_idx: i,
 					storage_dense: ext.meta.storage_dense,
 					handle: ext.meta.handle,
-					is_static: ext.is_static,
 					clear_dirty: ext.clear_dirty,
 					needs_bvh_update: ext.needs_bvh_update,
+					is_bloated: ext.is_bloated,
 					disp: ext.disp,
 				});
 			}
@@ -561,16 +611,16 @@ pub(crate) fn update_broadphase(
 	}
 
 	if !use_par_extract {
-		for (i, h) in ordered_handles.iter().enumerate() {
+		for (i, h) in non_static_handles.iter().enumerate() {
 			let ext = extract_one(h);
 			if ext.needs_bvh_update || ext.clear_dirty {
 				workspace.dirty_updates.push(BvhDirtyUpdate {
 					meta_idx: i,
 					storage_dense: ext.meta.storage_dense,
 					handle: ext.meta.handle,
-					is_static: ext.is_static,
 					clear_dirty: ext.clear_dirty,
 					needs_bvh_update: ext.needs_bvh_update,
+					is_bloated: ext.is_bloated,
 					disp: ext.disp,
 				});
 			}
@@ -579,9 +629,9 @@ pub(crate) fn update_broadphase(
 	}
 
 	if !workspace.dirty_updates.is_empty() {
-		let use_batch = workspace.dirty_updates.len() >= 16;
+		let use_batch = workspace.dirty_updates.len() >= 64;
 		if use_batch {
-			bvh.begin_batch_update();
+			dynamic_bvh.begin_batch_update();
 		}
 		for u in &workspace.dirty_updates {
 			let collider = &mut storage.colliders[u.storage_dense];
@@ -591,52 +641,131 @@ pub(crate) fn update_broadphase(
 			if u.needs_bvh_update {
 				let meta_entry = &mut workspace.meta[u.meta_idx];
 				let new_node = if let Some(node_idx) = collider.tree_node {
-					if meta_entry.is_active_moving {
-						bvh.reinsert_leaf_with_displacement(node_idx, &meta_entry.query_aabb, u.disp)
-					} else if u.is_static {
-						bvh.reinsert_leaf_with_margin(
+					if u.is_bloated {
+						dynamic_bvh.reinsert_leaf_with_displacement(node_idx, &meta_entry.query_aabb, u.disp)
+					} else if meta_entry.is_active_moving {
+						dynamic_bvh.reinsert_or_refit_leaf_with_displacement(node_idx, &meta_entry.query_aabb, u.disp)
+					} else {
+						dynamic_bvh.reinsert_or_refit_leaf_with_displacement(
 							node_idx,
 							&meta_entry.query_aabb,
-							DynamicBvh::<BodyHandle>::STATIC_FAT_MARGIN,
+							Vec3::ZERO,
 						)
-					} else {
-						bvh.reinsert_leaf_with_displacement(node_idx, &meta_entry.query_aabb, Vec3::ZERO)
 					}
-				} else if u.is_static {
-					bvh.insert_leaf_with_margin(
-						u.handle,
-						&meta_entry.query_aabb,
-						DynamicBvh::<BodyHandle>::STATIC_FAT_MARGIN,
-					)
 				} else {
 					let expanded = expand_aabb_by_displacement(meta_entry.query_aabb, u.disp);
-					bvh.insert_leaf(u.handle, &expanded)
+					dynamic_bvh.insert_leaf(u.handle, &expanded)
 				};
 				collider.tree_node = Some(new_node);
 				meta_entry.has_node = true;
 			}
 		}
 		if use_batch {
-			bvh.end_batch_update();
+			dynamic_bvh.end_batch_update();
 		}
 	}
 
-	workspace.active_indices.clear();
 	for (i, m) in workspace.meta.iter().enumerate() {
 		if m.is_valid && m.is_active_moving && m.has_node {
 			workspace.active_indices.push(i as u32);
 		}
 	}
+}
+
+pub(crate) fn refresh_broadphase_ccd_bodies(
+	storage: &mut BodyStorage,
+	non_static_handles: &[BodyHandle],
+	ccd_candidates: &[(BodyHandle, usize)],
+	dynamic_bvh: &mut DynamicBvh<BodyHandle>,
+	workspace: &mut BroadphaseWorkspace,
+	config: BroadphaseConfig,
+) {
+	if ccd_candidates.is_empty() {
+		return;
+	}
+	let dirty_count = ccd_candidates
+		.iter()
+		.filter(|&&(_, sd)| storage.colliders[sd].aabb_dirty)
+		.count();
+	if dirty_count == 0 {
+		return;
+	}
+	let use_batch = dirty_count >= 16;
+	if use_batch {
+		dynamic_bvh.begin_batch_update();
+	}
+	let any_speculative = workspace.any_speculative;
+	for &(h, sd) in ccd_candidates {
+		if !storage.colliders[sd].aabb_dirty {
+			continue;
+		}
+		storage.colliders[sd].aabb_dirty = false;
+		let Some(meta_idx) = resolve_dense_idx(h, &workspace.meta, &workspace.slot_to_dense, non_static_handles)
+		else {
+			continue;
+		};
+		let world_aabb = storage.colliders[sd].world_aabb(&storage.poses[sd]);
+		let vel = storage.motions[sd].linear_velocity;
+		let (query_aabb, disp) = compute_active_query_aabb_and_disp(world_aabb, vel, any_speculative, config);
+		let collider = &mut storage.colliders[sd];
+		if let Some(node_idx) = collider.tree_node {
+			let mut needs_update = true;
+			let mut is_bloated = false;
+			if let Some(fat) = dynamic_bvh.node_aabb(node_idx)
+				&& fat.contains(&query_aabb)
+			{
+				let bloated = disp.length_squared() < BLOAT_SHRINK_DISP_SQ && {
+					let excess = fat.size() - query_aabb.size();
+					excess.x > BLOAT_SHRINK_EXCESS
+						|| excess.y > BLOAT_SHRINK_EXCESS
+						|| excess.z > BLOAT_SHRINK_EXCESS
+				};
+				if bloated {
+					is_bloated = true;
+				} else {
+					needs_update = false;
+				}
+			}
+			if needs_update {
+				let new_node = if is_bloated {
+					dynamic_bvh.reinsert_leaf_with_displacement(node_idx, &query_aabb, disp)
+				} else {
+					dynamic_bvh.reinsert_or_refit_leaf_with_displacement(node_idx, &query_aabb, disp)
+				};
+				collider.tree_node = Some(new_node);
+			}
+		} else {
+			let expanded = expand_aabb_by_displacement(query_aabb, disp);
+			collider.tree_node = Some(dynamic_bvh.insert_leaf(h, &expanded));
+		}
+		workspace.meta[meta_idx].query_aabb = query_aabb;
+		workspace.meta[meta_idx].has_node = true;
+	}
+	if use_batch {
+		dynamic_bvh.end_batch_update();
+	}
+}
+
+#[cfg_attr(not(feature = "parallel"), allow(unused_variables))]
+pub(crate) fn collect_broadphase_pairs(
+	storage: &BodyStorage,
+	non_static_handles: &[BodyHandle],
+	static_bvh: &DynamicBvh<BodyHandle>,
+	dynamic_bvh: &DynamicBvh<BodyHandle>,
+	workspace: &mut BroadphaseWorkspace,
+	thread_count: usize,
+) {
+	workspace.pairs.clear();
 	if workspace.active_indices.is_empty() {
 		return;
 	}
 
 	#[cfg(feature = "parallel")]
-	if config.thread_count > 1 && workspace.active_indices.len() >= BROADPHASE_QUERY_PAR_THRESHOLD {
+	if thread_count > 1 && workspace.active_indices.len() >= BROADPHASE_QUERY_PAR_THRESHOLD {
 		let chunk_size = workspace
 			.active_indices
 			.len()
-			.div_ceil(config.thread_count.max(1) * 4)
+			.div_ceil(thread_count.max(1) * 4)
 			.clamp(16, 256);
 		let num_chunks = workspace.active_indices.len().div_ceil(chunk_size);
 		if workspace.pair_chunks.len() < num_chunks {
@@ -652,7 +781,16 @@ pub(crate) fn update_broadphase(
 				local.clear();
 				local.reserve(chunk.len() * 4);
 				for &da in chunk {
-					query_broadphase_one(da as usize, meta, slot_to_dense, ordered_handles, bvh, local);
+					query_broadphase_one(
+						da as usize,
+						meta,
+						slot_to_dense,
+						non_static_handles,
+						storage,
+						static_bvh,
+						dynamic_bvh,
+						local,
+					);
 				}
 			});
 		let total_len: usize = workspace.pair_chunks[..num_chunks].iter().map(Vec::len).sum();
@@ -680,8 +818,10 @@ pub(crate) fn update_broadphase(
 			da as usize,
 			meta,
 			slot_to_dense,
-			ordered_handles,
-			bvh,
+			non_static_handles,
+			storage,
+			static_bvh,
+			dynamic_bvh,
 			&mut workspace.pairs,
 		);
 	}
@@ -689,6 +829,25 @@ pub(crate) fn update_broadphase(
 		workspace.pairs.sort_unstable();
 		workspace.pairs.dedup();
 	}
+}
+
+pub(crate) fn update_broadphase(
+	storage: &mut BodyStorage,
+	non_static_handles: &[BodyHandle],
+	static_bvh: &DynamicBvh<BodyHandle>,
+	dynamic_bvh: &mut DynamicBvh<BodyHandle>,
+	workspace: &mut BroadphaseWorkspace,
+	config: BroadphaseConfig,
+) {
+	prepare_broadphase_dynamic(storage, non_static_handles, dynamic_bvh, workspace, config);
+	collect_broadphase_pairs(
+		storage,
+		non_static_handles,
+		static_bvh,
+		dynamic_bvh,
+		workspace,
+		config.thread_count,
+	);
 }
 
 #[cfg(test)]
@@ -759,7 +918,7 @@ mod tests {
 
 	fn run_broadphase(w: &mut PhysicsWorld, threads: usize) -> Vec<BodyPairKey> {
 		let mut ws = BroadphaseWorkspace::default();
-		ws.rebuild_slot_map(&w.ordered_handles);
+		ws.rebuild_slot_map(&w.non_static_handles);
 		let settings = *w.settings();
 		let config = BroadphaseConfig {
 			velocity_expansion: settings.broad_phase_velocity_expansion.max(1.0 / 60.0),
@@ -768,8 +927,15 @@ mod tests {
 			max_speculative_distance: settings.max_speculative_distance,
 			thread_count: threads,
 		};
-		let bvh = w.bvh.get_mut().unwrap();
-		update_broadphase(&mut w.storage, &w.ordered_handles, bvh, &mut ws, config);
+		let dynamic_bvh = w.dynamic_bvh.get_mut().unwrap();
+		update_broadphase(
+			&mut w.storage,
+			&w.non_static_handles,
+			&w.static_bvh,
+			dynamic_bvh,
+			&mut ws,
+			config,
+		);
 		ws.pairs().to_vec()
 	}
 
@@ -950,8 +1116,7 @@ mod tests {
 			})
 			.unwrap();
 
-		w.ordered_handles = vec![a, b];
-		w.ordered_handles.sort_unstable();
+		w.refresh_handle_caches();
 		let pairs = run_broadphase(&mut w, 1);
 		assert!(
 			pairs.contains(&BodyPairKey::new(a, b)),
@@ -1027,6 +1192,80 @@ mod tests {
 		assert_eq!(
 			w_queries.body(m_q).unwrap().motion.linear_velocity,
 			w_clean.body(m_c).unwrap().motion.linear_velocity
+		);
+	}
+
+	#[test]
+	fn set_body_type_migrates_between_static_and_dynamic_bvh() {
+		let mut w = PhysicsWorld::new();
+		w.set_acceleration_field(Vec3::ZERO);
+		let ground = w
+			.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(0.0, -1.0, 0.0)),
+				shape: Shape::Box {
+					half_extents: Vec3::new(5.0, 0.5, 5.0),
+				},
+				body_type: BodyType::Static,
+				..Default::default()
+			})
+			.unwrap();
+		let body = w
+			.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(0.0, 0.0, 0.0)),
+				shape: Shape::Sphere { radius: 0.75 },
+				body_type: BodyType::Static,
+				..Default::default()
+			})
+			.unwrap();
+
+		// Raycast static vs dynamic filter before migration.
+		assert!(w
+			.raycast_filtered(
+				Vec3::new(0.0, 3.0, 0.0),
+				Vec3::NEG_Y,
+				5.0,
+				crate::QueryFilter::default().with_static(false),
+			)
+			.is_none());
+		assert_eq!(
+			w.raycast(Vec3::new(0.0, 3.0, 0.0), Vec3::NEG_Y, 5.0, u32::MAX)
+				.unwrap()
+				.body,
+			Some(body)
+		);
+
+		// Convert Static -> Dynamic and check raycast & broadphase.
+		w.body_mut(body).unwrap().set_body_type(BodyType::Dynamic);
+		assert_eq!(
+			w.raycast_filtered(
+				Vec3::new(0.0, 3.0, 0.0),
+				Vec3::NEG_Y,
+				5.0,
+				crate::QueryFilter::default().with_static(false),
+			)
+			.unwrap()
+			.body,
+			Some(body)
+		);
+		w.refresh_handle_caches();
+		let pairs = run_broadphase(&mut w, 1);
+		assert!(pairs.contains(&BodyPairKey::new(ground, body)));
+
+		// Convert back Dynamic -> Static and verify dynamic-only filter excludes it while static sees it.
+		w.body_mut(body).unwrap().set_body_type(BodyType::Static);
+		assert!(w
+			.raycast_filtered(
+				Vec3::new(0.0, 3.0, 0.0),
+				Vec3::NEG_Y,
+				5.0,
+				crate::QueryFilter::default().with_static(false),
+			)
+			.is_none());
+		assert_eq!(
+			w.raycast(Vec3::new(0.0, 3.0, 0.0), Vec3::NEG_Y, 5.0, u32::MAX)
+				.unwrap()
+				.body,
+			Some(body)
 		);
 	}
 }

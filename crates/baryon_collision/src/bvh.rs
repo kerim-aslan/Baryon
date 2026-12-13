@@ -83,6 +83,8 @@ pub struct DynamicBvh<T: Copy + Eq> {
 	free_list: Option<u32>,
 	update_leaf_calls: u64,
 	#[cfg_attr(feature = "serde", serde(skip))]
+	refit_counter: u64,
+	#[cfg_attr(feature = "serde", serde(skip))]
 	defer_quad_refresh: bool,
 	#[cfg_attr(feature = "serde", serde(skip))]
 	quads_dirty: bool,
@@ -110,9 +112,17 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 			root: None,
 			free_list: None,
 			update_leaf_calls: 0,
+			refit_counter: 0,
 			defer_quad_refresh: false,
 			quads_dirty: false,
 		}
+	}
+
+	/// Returns `true` if the BVH contains no leaves.
+	#[inline]
+	#[must_use]
+	pub const fn is_empty(&self) -> bool {
+		self.root.is_none()
 	}
 
 	/// Removes all leaves and resets internal nodes while preserving allocated capacity.
@@ -121,6 +131,7 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 		self.quads.clear();
 		self.root = None;
 		self.free_list = None;
+		self.refit_counter = 0;
 		self.defer_quad_refresh = false;
 		self.quads_dirty = false;
 	}
@@ -154,6 +165,13 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 	#[must_use]
 	pub const fn update_leaf_calls(&self) -> u64 {
 		self.update_leaf_calls
+	}
+
+	/// Returns the AABB of the tree root, or `None` if the tree is empty.
+	#[inline]
+	#[must_use]
+	pub fn root_aabb(&self) -> Option<Aabb> {
+		self.root.map(|r| self.nodes[r as usize].aabb)
 	}
 
 	/// Returns the fattened AABB stored at `node_index`, if valid.
@@ -351,6 +369,65 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 		node_index
 	}
 
+	/// Updates `node_index`'s AABB in place without removing/reinserting the leaf,
+	/// refitting ancestor AABBs and refreshing 4-wide quad caches up to two levels past the last change.
+	///
+	/// # Panics
+	///
+	/// Panics if `node_index` does not refer to a leaf carrying a payload.
+	pub fn refit_leaf_in_place(&mut self, node_index: u32, fat_aabb: Aabb) -> u32 {
+		let _ = self.nodes[node_index as usize]
+			.payload
+			.expect("leaf must carry payload");
+		self.nodes[node_index as usize].aabb = fat_aabb;
+		let mut idx = self.nodes[node_index as usize].parent;
+		// Track ancestors whose merged AABB did not change; QuadAabb4 caches two levels down,
+		// so we must still refresh quad caches up to two unchanged ancestors above the last changed node.
+		let mut unchanged_above = 0u32;
+		while idx != NONE {
+			let left = self.nodes[idx as usize].left;
+			let right = self.nodes[idx as usize].right;
+			let merged = self.nodes[left as usize].aabb.merged(&self.nodes[right as usize].aabb);
+			let changed = merged != self.nodes[idx as usize].aabb;
+			if changed {
+				self.nodes[idx as usize].aabb = merged;
+				unchanged_above = 0;
+			} else {
+				unchanged_above += 1;
+			}
+			self.refresh_quad_node(idx);
+			if !changed && unchanged_above >= 2 {
+				break;
+			}
+			idx = self.nodes[idx as usize].parent;
+		}
+		node_index
+	}
+
+	#[inline]
+	fn apply_refit_or_reinsert(&mut self, node_index: u32, fat_aabb: Aabb) -> u32 {
+		self.refit_counter = self.refit_counter.wrapping_add(1);
+		let parent = self.nodes[node_index as usize].parent;
+		if parent == NONE {
+			self.nodes[node_index as usize].aabb = fat_aabb;
+			return node_index;
+		}
+		let parent_node = self.nodes[parent as usize];
+		let sibling = if parent_node.left == node_index {
+			parent_node.right
+		} else {
+			parent_node.left
+		};
+		let sibling_aabb = self.nodes[sibling as usize].aabb;
+		let old_parent_area = parent_node.aabb.surface_area();
+		let combined_area = fat_aabb.merged(&sibling_aabb).surface_area();
+		if combined_area <= old_parent_area * 1.15 && (self.refit_counter & 7) != 0 {
+			self.refit_leaf_in_place(node_index, fat_aabb)
+		} else {
+			self.reinsert_leaf_in_place(node_index, fat_aabb)
+		}
+	}
+
 	/// Updates `node_index` to enclose `new_aabb`, reinserting in place with `margin` only when escaping fat bounds.
 	///
 	/// # Panics
@@ -418,6 +495,44 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 			.expect("leaf must carry payload");
 		let fat = Self::expand_with_displacement(new_aabb, displacement, Self::DEFAULT_FAT_MARGIN);
 		self.reinsert_leaf_in_place(node_index, fat)
+	}
+
+	/// Updates `node_index` using velocity-predicted `displacement` when escaping fat bounds,
+	/// preferring in-place ancestor refitting unless SAH degradation or periodic rebalancing triggers reinsertion.
+	///
+	/// # Panics
+	///
+	/// Panics if `node_index` does not refer to a leaf carrying a payload.
+	pub fn update_leaf_refit_with_displacement(&mut self, node_index: u32, new_aabb: &Aabb, displacement: Vec3) -> u32 {
+		self.update_leaf_calls += 1;
+		if self.nodes[node_index as usize].aabb.contains(new_aabb) {
+			return node_index;
+		}
+		let _ = self.nodes[node_index as usize]
+			.payload
+			.expect("leaf must carry payload");
+		let fat = Self::expand_with_displacement(new_aabb, displacement, Self::DEFAULT_FAT_MARGIN);
+		self.apply_refit_or_reinsert(node_index, fat)
+	}
+
+	/// Updates `node_index` unconditionally without re-checking fat-bound containment,
+	/// choosing in-place refit or SAH-guided reinsertion based on sibling surface area and periodic cadence.
+	///
+	/// # Panics
+	///
+	/// Panics if `node_index` does not refer to a leaf carrying a payload.
+	pub fn reinsert_or_refit_leaf_with_displacement(
+		&mut self,
+		node_index: u32,
+		new_aabb: &Aabb,
+		displacement: Vec3,
+	) -> u32 {
+		self.update_leaf_calls += 1;
+		let _ = self.nodes[node_index as usize]
+			.payload
+			.expect("leaf must carry payload");
+		let fat = Self::expand_with_displacement(new_aabb, displacement, Self::DEFAULT_FAT_MARGIN);
+		self.apply_refit_or_reinsert(node_index, fat)
 	}
 
 	/// Visits all leaves whose fattened AABB intersects `query`.
@@ -605,6 +720,9 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 		}
 
 		if parallel_mask == 0 {
+			let quads = &self.quads;
+			let orig4 = Vec3x4::splat(origin);
+			let inv_dir4 = Vec3x4::splat(inv_dir);
 			loop {
 				let (idx, node_t) = if sp > 0 {
 					sp -= 1;
@@ -624,6 +742,35 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 						let next_max = callback(payload, t_max);
 						if next_max < t_max {
 							t_max = next_max;
+						}
+					}
+				} else if let Some(quad) = quads.get(idx as usize)
+					&& quad.valid_mask != 0
+				{
+					let (t_enters, raw_mask) = Vec3x4::ray_slab_4wide(quad.min, quad.max, orig4, inv_dir4, t_max);
+					let mut mask = raw_mask & quad.valid_mask;
+					if mask != 0 {
+						let mut hits = [(0u32, 0.0_f32); 4];
+						let mut count = 0usize;
+						while mask != 0 {
+							let lane = mask.trailing_zeros() as usize;
+							mask &= mask - 1;
+							hits[count] = (quad.children[lane], t_enters[lane]);
+							count += 1;
+						}
+						if count > 1 {
+							for i in 1..count {
+								let key = hits[i];
+								let mut j = i;
+								while j > 0 && hits[j - 1].1 < key.1 {
+									hits[j] = hits[j - 1];
+									j -= 1;
+								}
+								hits[j] = key;
+							}
+						}
+						for &(c, t) in &hits[..count] {
+							push_node!((c, t));
 						}
 					}
 				} else {
@@ -1201,5 +1348,62 @@ mod tests {
 			actual.sort_unstable();
 			assert_eq!(actual, expected);
 		}
+	}
+
+	#[test]
+	fn refit_leaf_in_place_and_sah_reinsert_keep_quad_cache_exact() {
+		let mut bvh: DynamicBvh<u32> = DynamicBvh::new();
+		assert!(bvh.is_empty());
+		let mut nodes = Vec::new();
+		for i in 0..32u32 {
+			let x = (i % 8) as f32 * 2.0;
+			let z = (i / 8) as f32 * 2.0;
+			let aabb = Aabb::from_center_half_extents(Vec3::new(x, 0.0, z), Vec3::splat(0.5));
+			nodes.push(bvh.insert_leaf(i, &aabb));
+		}
+		assert!(!bvh.is_empty());
+
+		// Non-batch incremental in-place refits followed by far moves (triggering SAH reinsert).
+		for step in 0..10u32 {
+			for (i, &node) in nodes.iter().enumerate() {
+				let far_offset = if i == 0 && step == 5 { 120.0 } else { step as f32 * 0.15 };
+				let x = (i % 8) as f32 * 2.0 + far_offset;
+				let z = (i / 8) as f32 * 2.0 + (step as f32 * 0.08);
+				let moved = Aabb::from_center_half_extents(Vec3::new(x, 0.0, z), Vec3::splat(0.5));
+				assert_eq!(
+					bvh.update_leaf_refit_with_displacement(node, &moved, Vec3::new(0.15, 0.0, 0.08)),
+					node
+				);
+			}
+			for qx in [-1.0_f32, 3.0, 7.0, 120.0] {
+				let q = Aabb::from_center_half_extents(Vec3::new(qx, 0.0, 2.5), Vec3::splat(3.5));
+				let mut expected = Vec::new();
+				bvh.query_aabb(&q, |p| expected.push(p));
+				expected.sort_unstable();
+				let mut actual = Vec::new();
+				bvh.query_aabb_4wide(&q, |p| actual.push(p));
+				actual.sort_unstable();
+				assert_eq!(actual, expected);
+			}
+		}
+
+		// Batch mode refit + reinsert consistency.
+		bvh.begin_batch_update();
+		for (i, &node) in nodes.iter().enumerate() {
+			let aabb = Aabb::from_center_half_extents(
+				Vec3::new((i % 8) as f32 * 2.2, 1.0, (i / 8) as f32 * 2.2),
+				Vec3::splat(0.6),
+			);
+			bvh.reinsert_or_refit_leaf_with_displacement(node, &aabb, Vec3::ZERO);
+		}
+		bvh.end_batch_update();
+		let q = Aabb::from_center_half_extents(Vec3::new(5.0, 1.0, 3.0), Vec3::splat(6.0));
+		let mut expected = Vec::new();
+		bvh.query_aabb(&q, |p| expected.push(p));
+		expected.sort_unstable();
+		let mut actual = Vec::new();
+		bvh.query_aabb_4wide(&q, |p| actual.push(p));
+		actual.sort_unstable();
+		assert_eq!(actual, expected);
 	}
 }

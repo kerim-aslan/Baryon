@@ -2,15 +2,20 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::coloring::{COLORING_THRESHOLD, ColorBuckets, apply_permutation_in_place, color_constraints};
-use super::contact::{prestep_contact, solve_contact_velocity, warm_start_contact_core};
+use super::contact::{
+	ContactBatch4, prestep_contact, solve_contact_velocity, solve_contact_velocity_4wide,
+	unpack_contact_batches_impulses, warm_start_contact_core,
+};
 use super::joints::{evaluate_joint_reactions_and_breakage, prepare_and_warm_start_joint, solve_joint_velocity};
 use super::pcg::{solve_ball_socket_velocity_pcg, solve_distance_velocity_pcg};
 use super::types::{IslandWork, PrecomputedManifold, SolverBody};
 #[cfg(feature = "parallel")]
-use super::types::VelPair;
+use super::types::AtomicSolverVel;
 use crate::joint::{Joint, JointKind};
 use baryon_collision::ContactManifold;
 use baryon_core::{LockAxis, PhysicsConstants};
+#[cfg(feature = "parallel")]
+use core::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use std::time::Instant;
@@ -18,9 +23,9 @@ use std::time::Instant;
 #[cfg(feature = "parallel")]
 use super::coloring::{MIN_RAYON_BUCKET_SIZE, MIN_RAYON_CHUNK_SIZE};
 #[cfg(feature = "parallel")]
-use super::contact::solve_contact_velocity_split;
+use super::contact::{solve_contact_velocity_4wide_atomic, solve_contact_velocity_atomic, warm_start_contact_atomic};
 #[cfg(feature = "parallel")]
-use super::joints::{prepare_and_warm_start_joint_split, solve_joint_velocity_split};
+use super::joints::{prepare_and_warm_start_joint_atomic, solve_joint_velocity_atomic};
 
 #[derive(Clone)]
 struct ColoredJoint {
@@ -32,19 +37,42 @@ struct ColoredJoint {
 
 #[cfg(feature = "parallel")]
 #[inline]
-fn scatter_vel_pairs_to_indices(bodies: &mut [SolverBody], indices: &[(usize, usize)], vel_pairs: &[VelPair]) {
-	for (vp, &(ia, ib)) in vel_pairs.iter().zip(indices.iter()) {
-		if ia == ib {
-			continue;
+fn sync_bodies_to_atomic_vels(bodies: &[SolverBody], atomic_vels: &mut Vec<AtomicSolverVel>) {
+	if atomic_vels.len() < bodies.len() {
+		atomic_vels.resize_with(bodies.len(), AtomicSolverVel::default);
+	}
+	for (sb, av) in bodies.iter().zip(atomic_vels[..bodies.len()].iter_mut()) {
+		av.store_mut(sb.linear_velocity, sb.angular_velocity);
+	}
+}
+
+#[cfg(feature = "parallel")]
+#[inline]
+fn sync_atomic_vels_to_bodies(atomic_vels: &mut [AtomicSolverVel], bodies: &mut [SolverBody]) {
+	for (av, sb) in atomic_vels[..bodies.len()].iter_mut().zip(bodies.iter_mut()) {
+		if sb.is_dynamic {
+			let (lin, ang) = av.load_mut();
+			sb.linear_velocity = lin;
+			sb.angular_velocity = ang;
 		}
-		if bodies[ia].is_dynamic {
-			bodies[ia].linear_velocity = vp.va;
-			bodies[ia].angular_velocity = vp.wa;
-		}
-		if bodies[ib].is_dynamic {
-			bodies[ib].linear_velocity = vp.vb;
-			bodies[ib].angular_velocity = vp.wb;
-		}
+	}
+}
+
+#[cfg(feature = "parallel")]
+#[inline]
+fn ensure_atomic_vels(vels_in_atomic: &mut bool, bodies: &[SolverBody], atomic_vels: &mut Vec<AtomicSolverVel>) {
+	if !*vels_in_atomic {
+		sync_bodies_to_atomic_vels(bodies, atomic_vels);
+		*vels_in_atomic = true;
+	}
+}
+
+#[cfg(feature = "parallel")]
+#[inline]
+fn ensure_body_vels(vels_in_atomic: &mut bool, atomic_vels: &mut [AtomicSolverVel], bodies: &mut [SolverBody]) {
+	if *vels_in_atomic {
+		sync_atomic_vels_to_bodies(atomic_vels, bodies);
+		*vels_in_atomic = false;
 	}
 }
 
@@ -80,6 +108,43 @@ fn apply_body_cleanup(sb: &mut SolverBody) {
 	}
 }
 
+#[cfg(feature = "parallel")]
+struct SpinBarrier {
+	arrived: AtomicUsize,
+	phase: AtomicUsize,
+	total: usize,
+}
+
+#[cfg(feature = "parallel")]
+impl SpinBarrier {
+	#[inline]
+	fn new(total: usize) -> Self {
+		Self {
+			arrived: AtomicUsize::new(0),
+			phase: AtomicUsize::new(0),
+			total,
+		}
+	}
+
+	#[inline]
+	fn wait(&self) {
+		let cur_phase = self.phase.load(Ordering::Acquire);
+		if self.arrived.fetch_add(1, Ordering::AcqRel) + 1 == self.total {
+			self.arrived.store(0, Ordering::Release);
+			self.phase.store(cur_phase.wrapping_add(1), Ordering::Release);
+		} else {
+			let mut spins = 0u32;
+			while self.phase.load(Ordering::Acquire) == cur_phase {
+				core::hint::spin_loop();
+				spins = spins.wrapping_add(1);
+				if (spins & 255) == 0 {
+					std::thread::yield_now();
+				}
+			}
+		}
+	}
+}
+
 #[allow(clippy::too_many_lines)]
 #[cfg_attr(not(feature = "parallel"), allow(unused_variables, unused_mut))]
 pub(super) fn solve_single_island_velocities(
@@ -103,11 +168,16 @@ pub(super) fn solve_single_island_velocities(
 		.count();
 
 	#[cfg(feature = "parallel")]
-	let mut vel_pairs = core::mem::take(&mut work.vel_pairs);
+	let mut atomic_vels = core::mem::take(&mut work.atomic_vels);
 	#[cfg(not(feature = "parallel"))]
-	let mut vel_pairs: Vec<()> = Vec::new();
+	let mut atomic_vels: Vec<()> = Vec::new();
+	let mut vels_in_atomic = false;
 	let mut cached = core::mem::take(&mut work.cached_contacts);
 	cached.clear();
+	let mut contact_batches = core::mem::take(&mut work.contact_batches);
+	let mut bucket_batch_ranges = core::mem::take(&mut work.bucket_batch_ranges);
+	contact_batches.clear();
+	bucket_batch_ranges.clear();
 
 	let contact_colors: Option<ColorBuckets> = if active_count < COLORING_THRESHOLD {
 		cached.reserve(active_count);
@@ -176,10 +246,6 @@ pub(super) fn solve_single_island_velocities(
 		work.perm = perm;
 
 		cached.resize(active_count, PrecomputedManifold::default());
-		#[cfg(feature = "parallel")]
-		if vel_pairs.len() < colors.max_bucket_len {
-			vel_pairs.resize(colors.max_bucket_len, VelPair::default());
-		}
 
 		#[cfg(feature = "parallel")]
 		if thread_count > 1 && active_count >= MIN_RAYON_BUCKET_SIZE {
@@ -232,32 +298,51 @@ pub(super) fn solve_single_island_velocities(
 			);
 		}
 
-		for &(start, end) in &colors.ranges {
-			#[cfg(feature = "parallel")]
-			let len = end - start;
-			#[cfg(feature = "parallel")]
-			if thread_count > 1 && len >= MIN_RAYON_BUCKET_SIZE {
-				let chunk = len.div_ceil(thread_count.max(1)).max(MIN_RAYON_CHUNK_SIZE);
-				let bodies_ref = &work.bodies;
-				cached[start..end]
-					.par_chunks(chunk)
-					.zip(vel_pairs[..len].par_chunks_mut(chunk))
-					.for_each(|(pms, vps)| {
-						for (pm, out_vp) in pms.iter().zip(vps.iter_mut()) {
-							let (ba, bb) = (&bodies_ref[pm.idx_a], &bodies_ref[pm.idx_b]);
-							let mut vp = VelPair {
-								va: ba.linear_velocity,
-								wa: ba.angular_velocity,
-								vb: bb.linear_velocity,
-								wb: bb.angular_velocity,
-							};
-							warm_start_contact_core(pm, ba, bb, &mut vp.va, &mut vp.wa, &mut vp.vb, &mut vp.wb);
-							*out_vp = vp;
+		#[cfg(feature = "parallel")]
+		if thread_count > 1 && colors.max_bucket_len >= MIN_RAYON_BUCKET_SIZE {
+			ensure_atomic_vels(&mut vels_in_atomic, &work.bodies, &mut atomic_vels);
+			let bodies_ref: &[SolverBody] = &work.bodies;
+			let vels_ref: &[AtomicSolverVel] = &atomic_vels[..work.bodies.len()];
+			for &(start, end) in &colors.ranges {
+				let len = end - start;
+				if len >= MIN_RAYON_BUCKET_SIZE {
+					let chunk = len.div_ceil(thread_count.max(1)).max(MIN_RAYON_CHUNK_SIZE);
+					cached[start..end].par_chunks(chunk).for_each(|pms| {
+						for pm in pms {
+							warm_start_contact_atomic(pm, bodies_ref, vels_ref);
 						}
 					});
-				scatter_vel_pairs_to_indices(&mut work.bodies, &work.manifold_indices[start..end], &vel_pairs[..len]);
-				continue;
+				} else {
+					for pm in &cached[start..end] {
+						warm_start_contact_atomic(pm, bodies_ref, vels_ref);
+					}
+				}
 			}
+		} else {
+			for &(start, end) in &colors.ranges {
+				for pm in &cached[start..end] {
+					if pm.idx_a == pm.idx_b {
+						continue;
+					}
+					let (ba, bb) = (&work.bodies[pm.idx_a], &work.bodies[pm.idx_b]);
+					let mut va = ba.linear_velocity;
+					let mut wa = ba.angular_velocity;
+					let mut vb = bb.linear_velocity;
+					let mut wb = bb.angular_velocity;
+					warm_start_contact_core(pm, ba, bb, &mut va, &mut wa, &mut vb, &mut wb);
+					if work.bodies[pm.idx_a].is_dynamic {
+						work.bodies[pm.idx_a].linear_velocity = va;
+						work.bodies[pm.idx_a].angular_velocity = wa;
+					}
+					if work.bodies[pm.idx_b].is_dynamic {
+						work.bodies[pm.idx_b].linear_velocity = vb;
+						work.bodies[pm.idx_b].angular_velocity = wb;
+					}
+				}
+			}
+		}
+		#[cfg(not(feature = "parallel"))]
+		for &(start, end) in &colors.ranges {
 			for pm in &cached[start..end] {
 				if pm.idx_a == pm.idx_b {
 					continue;
@@ -281,9 +366,68 @@ pub(super) fn solve_single_island_velocities(
 		Some(colors)
 	};
 
+	if let Some(ref colors) = contact_colors {
+		bucket_batch_ranges.reserve(colors.ranges.len());
+		let mut total_batches = 0usize;
+		for &(start, end) in &colors.ranges {
+			let len = end - start;
+			let full_batches = len / 4;
+			let tail_start = start + full_batches * 4;
+			let b_start = total_batches;
+			total_batches += full_batches;
+			bucket_batch_ranges.push((b_start, total_batches, tail_start, end));
+		}
+		if total_batches > 0 {
+			contact_batches.resize(total_batches, ContactBatch4::default());
+			#[cfg(feature = "parallel")]
+			let pack_parallel = thread_count > 1 && total_batches >= MIN_RAYON_BUCKET_SIZE / 4;
+			#[cfg(not(feature = "parallel"))]
+			let pack_parallel = false;
+			let bodies_ref: &[SolverBody] = &work.bodies;
+			if pack_parallel {
+				#[cfg(feature = "parallel")]
+				{
+					let cached_ref: &[PrecomputedManifold] = &cached;
+					for (&(start, _), &(b_start, b_end, _, _)) in colors.ranges.iter().zip(bucket_batch_ranges.iter()) {
+						if b_end == b_start {
+							continue;
+						}
+						let count = b_end - b_start;
+						let chunk = count
+							.div_ceil(thread_count.max(1))
+							.max((MIN_RAYON_CHUNK_SIZE / 4).max(1));
+						contact_batches[b_start..b_end]
+							.par_chunks_mut(chunk)
+							.enumerate()
+							.for_each(|(c_idx, out)| {
+								let local_base = c_idx * chunk;
+								for (i, slot) in out.iter_mut().enumerate() {
+									let base = start + (local_base + i) * 4;
+									let pms: &[PrecomputedManifold; 4] =
+										cached_ref[base..base + 4].try_into().expect("4-wide batch slice");
+									*slot = ContactBatch4::pack(base, pms, bodies_ref);
+								}
+							});
+					}
+				}
+			} else {
+				for (&(start, _), &(b_start, b_end, _, _)) in colors.ranges.iter().zip(bucket_batch_ranges.iter()) {
+					for i in 0..(b_end - b_start) {
+						let base = start + i * 4;
+						let pms: &[PrecomputedManifold; 4] =
+							cached[base..base + 4].try_into().expect("4-wide batch slice");
+						contact_batches[b_start + i] = ContactBatch4::pack(base, pms, bodies_ref);
+					}
+				}
+			}
+		}
+	}
+
 	let has_joints = !work.joints.is_empty();
 	if has_joints {
 		if work.joints.len() < COLORING_THRESHOLD {
+			#[cfg(feature = "parallel")]
+			ensure_body_vels(&mut vels_in_atomic, &mut atomic_vels, &mut work.bodies);
 			for (j_idx, (_, joint)) in work.joints.iter_mut().enumerate() {
 				let (ia, ib) = work.joint_indices[j_idx];
 				prepare_and_warm_start_joint(joint, &mut work.bodies, ia, ib, delta_time);
@@ -298,51 +442,57 @@ pub(super) fn solve_single_island_velocities(
 			);
 			work.last_vel_coloring_ms += t_col0.elapsed().as_secs_f64() * 1000.0;
 			#[cfg(feature = "parallel")]
-			if vel_pairs.len() < ws_colors.max_bucket_len {
-				vel_pairs.resize(ws_colors.max_bucket_len, VelPair::default());
-			}
-			#[cfg(feature = "parallel")]
-			let mut ws_joints: Vec<Joint> = Vec::new();
-			#[cfg(feature = "parallel")]
-			let mut ws_indices: Vec<(usize, usize)> = Vec::new();
-			for &(start, end) in &ws_colors.ranges {
-				#[cfg(feature = "parallel")]
-				let len = end - start;
-				#[cfg(feature = "parallel")]
-				if thread_count > 1 && len >= MIN_RAYON_BUCKET_SIZE {
-					ws_joints.clear();
-					ws_indices.clear();
-					ws_joints.reserve(len);
-					ws_indices.reserve(len);
-					for &orig_j_idx in &ws_colors.order[start..end] {
-						ws_joints.push(work.joints[orig_j_idx].1.clone());
-						ws_indices.push(work.joint_indices[orig_j_idx]);
-					}
-					let chunk = len.div_ceil(thread_count.max(1)).max(MIN_RAYON_CHUNK_SIZE);
-					let bodies_ref = &work.bodies;
-					ws_joints
-						.par_chunks_mut(chunk)
-						.zip(ws_indices.par_chunks(chunk))
-						.zip(vel_pairs[..len].par_chunks_mut(chunk))
-						.for_each(|((js, idxs), vps)| {
-							for ((joint, &(ia, ib)), out_vp) in js.iter_mut().zip(idxs.iter()).zip(vps.iter_mut()) {
-								let (ba, bb) = (&bodies_ref[ia], &bodies_ref[ib]);
-								let mut vp = VelPair {
-									va: ba.linear_velocity,
-									wa: ba.angular_velocity,
-									vb: bb.linear_velocity,
-									wb: bb.angular_velocity,
-								};
-								prepare_and_warm_start_joint_split(joint, ia, ib, bodies_ref, &mut vp, delta_time);
-								*out_vp = vp;
+			if thread_count > 1 && ws_colors.max_bucket_len >= MIN_RAYON_BUCKET_SIZE {
+				ensure_atomic_vels(&mut vels_in_atomic, &work.bodies, &mut atomic_vels);
+				let bodies_ref: &[SolverBody] = &work.bodies;
+				let vels_ref: &[AtomicSolverVel] = &atomic_vels[..work.bodies.len()];
+				let mut ws_joints: Vec<Joint> = Vec::new();
+				let mut ws_indices: Vec<(usize, usize)> = Vec::new();
+				for &(start, end) in &ws_colors.ranges {
+					let len = end - start;
+					if len >= MIN_RAYON_BUCKET_SIZE {
+						ws_joints.clear();
+						ws_indices.clear();
+						ws_joints.reserve(len);
+						ws_indices.reserve(len);
+						for &orig_j_idx in &ws_colors.order[start..end] {
+							ws_joints.push(work.joints[orig_j_idx].1.clone());
+							ws_indices.push(work.joint_indices[orig_j_idx]);
+						}
+						let chunk = len.div_ceil(thread_count.max(1)).max(MIN_RAYON_CHUNK_SIZE);
+						ws_joints.par_chunks_mut(chunk).zip(ws_indices.par_chunks(chunk)).for_each(|(js, idxs)| {
+							for (joint, &(ia, ib)) in js.iter_mut().zip(idxs.iter()) {
+								prepare_and_warm_start_joint_atomic(joint, ia, ib, bodies_ref, vels_ref, delta_time);
 							}
 						});
-					scatter_vel_pairs_to_indices(&mut work.bodies, &ws_indices, &vel_pairs[..len]);
-					for (&orig_j_idx, j) in ws_colors.order[start..end].iter().zip(ws_joints.drain(..)) {
-						work.joints[orig_j_idx].1 = j;
+						for (&orig_j_idx, j) in ws_colors.order[start..end].iter().zip(ws_joints.drain(..)) {
+							work.joints[orig_j_idx].1 = j;
+						}
+					} else {
+						for &orig_j_idx in &ws_colors.order[start..end] {
+							let (ia, ib) = work.joint_indices[orig_j_idx];
+							prepare_and_warm_start_joint_atomic(
+								&mut work.joints[orig_j_idx].1,
+								ia,
+								ib,
+								bodies_ref,
+								vels_ref,
+								delta_time,
+							);
+						}
 					}
-					continue;
 				}
+			} else {
+				ensure_body_vels(&mut vels_in_atomic, &mut atomic_vels, &mut work.bodies);
+				for &(start, end) in &ws_colors.ranges {
+					for &orig_j_idx in &ws_colors.order[start..end] {
+						let (ia, ib) = work.joint_indices[orig_j_idx];
+						prepare_and_warm_start_joint(&mut work.joints[orig_j_idx].1, &mut work.bodies, ia, ib, delta_time);
+					}
+				}
+			}
+			#[cfg(not(feature = "parallel"))]
+			for &(start, end) in &ws_colors.ranges {
 				for &orig_j_idx in &ws_colors.order[start..end] {
 					let (ia, ib) = work.joint_indices[orig_j_idx];
 					prepare_and_warm_start_joint(&mut work.joints[orig_j_idx].1, &mut work.bodies, ia, ib, delta_time);
@@ -394,10 +544,6 @@ pub(super) fn solve_single_island_velocities(
 				);
 				work.last_vel_coloring_ms += t_col0.elapsed().as_secs_f64() * 1000.0;
 				work.last_vel_color_buckets += colors.ranges.len();
-				#[cfg(feature = "parallel")]
-				if vel_pairs.len() < colors.max_bucket_len {
-					vel_pairs.resize(colors.max_bucket_len, VelPair::default());
-				}
 				let items: Vec<ColoredJoint> = colors
 					.order
 					.iter()
@@ -422,70 +568,78 @@ pub(super) fn solve_single_island_velocities(
 			solve_contact_buckets(
 				&mut cached,
 				contact_colors.as_ref(),
+				&mut contact_batches,
+				&bucket_batch_ranges,
 				&mut work.bodies,
-				&mut vel_pairs,
+				&mut atomic_vels,
+				&mut vels_in_atomic,
 				true,
 				thread_count,
 			);
 
 			if use_bs_pcg {
+				#[cfg(feature = "parallel")]
+				ensure_body_vels(&mut vels_in_atomic, &mut atomic_vels, &mut work.bodies);
 				solve_ball_socket_velocity_pcg(&mut work.joints, &work.joint_indices, &mut work.bodies, &mut scratch);
 			}
 			if use_dist_pcg {
+				#[cfg(feature = "parallel")]
+				ensure_body_vels(&mut vels_in_atomic, &mut atomic_vels, &mut work.bodies);
 				solve_distance_velocity_pcg(&mut work.joints, &work.joint_indices, &mut work.bodies, &mut scratch);
 			}
 
 			if let Some((ref colors, ref mut items)) = non_pcg_colored {
-				for &(start, end) in &colors.ranges {
-					#[cfg(feature = "parallel")]
-					let len = end - start;
-					#[cfg(feature = "parallel")]
-					if thread_count > 1 && len >= MIN_RAYON_BUCKET_SIZE {
-						let chunk = len.div_ceil(thread_count.max(1)).max(MIN_RAYON_CHUNK_SIZE);
-						let bodies_ref = &work.bodies;
-						items[start..end]
-							.par_chunks_mut(chunk)
-							.zip(vel_pairs[..len].par_chunks_mut(chunk))
-							.for_each(|(js, vps)| {
-								for (cj, out_vp) in js.iter_mut().zip(vps.iter_mut()) {
-									let (ba, bb) = (&bodies_ref[cj.ia], &bodies_ref[cj.ib]);
-									let mut vp = VelPair {
-										va: ba.linear_velocity,
-										wa: ba.angular_velocity,
-										vb: bb.linear_velocity,
-										wb: bb.angular_velocity,
-									};
-									solve_joint_velocity_split(
+				#[cfg(feature = "parallel")]
+				if thread_count > 1 && colors.max_bucket_len >= MIN_RAYON_BUCKET_SIZE {
+					ensure_atomic_vels(&mut vels_in_atomic, &work.bodies, &mut atomic_vels);
+					let bodies_ref: &[SolverBody] = &work.bodies;
+					let vels_ref: &[AtomicSolverVel] = &atomic_vels[..work.bodies.len()];
+					for &(start, end) in &colors.ranges {
+						let len = end - start;
+						if len >= MIN_RAYON_BUCKET_SIZE {
+							let chunk = len.div_ceil(thread_count.max(1)).max(MIN_RAYON_CHUNK_SIZE);
+							items[start..end].par_chunks_mut(chunk).for_each(|js| {
+								for cj in js {
+									solve_joint_velocity_atomic(
 										&mut cj.joint,
 										cj.ia,
 										cj.ib,
 										bodies_ref,
-										&mut vp,
+										vels_ref,
 										delta_time,
 									);
-									*out_vp = vp;
 								}
 							});
-						for (vp, cj) in vel_pairs[..len].iter().zip(&items[start..end]) {
-							if cj.ia == cj.ib {
-								continue;
-							}
-							if work.bodies[cj.ia].is_dynamic {
-								work.bodies[cj.ia].linear_velocity = vp.va;
-								work.bodies[cj.ia].angular_velocity = vp.wa;
-							}
-							if work.bodies[cj.ib].is_dynamic {
-								work.bodies[cj.ib].linear_velocity = vp.vb;
-								work.bodies[cj.ib].angular_velocity = vp.wb;
+						} else {
+							for cj in &mut items[start..end] {
+								solve_joint_velocity_atomic(
+									&mut cj.joint,
+									cj.ia,
+									cj.ib,
+									bodies_ref,
+									vels_ref,
+									delta_time,
+								);
 							}
 						}
-						continue;
 					}
+				} else {
+					ensure_body_vels(&mut vels_in_atomic, &mut atomic_vels, &mut work.bodies);
+					for &(start, end) in &colors.ranges {
+						for cj in &mut items[start..end] {
+							solve_joint_velocity(&mut cj.joint, &mut work.bodies, cj.ia, cj.ib, delta_time);
+						}
+					}
+				}
+				#[cfg(not(feature = "parallel"))]
+				for &(start, end) in &colors.ranges {
 					for cj in &mut items[start..end] {
 						solve_joint_velocity(&mut cj.joint, &mut work.bodies, cj.ia, cj.ib, delta_time);
 					}
 				}
-			} else {
+			} else if !non_pcg_orig_indices.is_empty() {
+				#[cfg(feature = "parallel")]
+				ensure_body_vels(&mut vels_in_atomic, &mut atomic_vels, &mut work.bodies);
 				for &j_idx in &non_pcg_orig_indices {
 					let (ia, ib) = work.joint_indices[j_idx];
 					solve_joint_velocity(&mut work.joints[j_idx].1, &mut work.bodies, ia, ib, delta_time);
@@ -503,8 +657,11 @@ pub(super) fn solve_single_island_velocities(
 			solve_contact_buckets(
 				&mut cached,
 				contact_colors.as_ref(),
+				&mut contact_batches,
+				&bucket_batch_ranges,
 				&mut work.bodies,
-				&mut vel_pairs,
+				&mut atomic_vels,
+				&mut vels_in_atomic,
 				false,
 				thread_count,
 			);
@@ -520,31 +677,137 @@ pub(super) fn solve_single_island_velocities(
 
 		work.pcg_scratch = scratch;
 	} else {
-		for _ in 0..velocity_iterations {
-			solve_contact_buckets(
-				&mut cached,
-				contact_colors.as_ref(),
-				&mut work.bodies,
-				&mut vel_pairs,
-				true,
-				thread_count,
-			);
+		#[cfg(feature = "parallel")]
+		let mut unpacked_from_workers = false;
+		#[cfg(feature = "parallel")]
+		if thread_count > 1
+			&& velocity_iterations > 0
+			&& rayon::current_thread_index().is_none()
+			&& let Some(ref colors) = contact_colors
+			&& colors.max_bucket_len >= MIN_RAYON_BUCKET_SIZE
+			&& !bucket_batch_ranges.is_empty()
+		{
+			let num_workers = thread_count.min(rayon::current_num_threads()).max(1);
+			if num_workers > 1 {
+				ensure_atomic_vels(&mut vels_in_atomic, &work.bodies, &mut atomic_vels);
+				let mut worker_batches = core::mem::take(&mut work.worker_batches);
+				let mut worker_bucket_ranges = core::mem::take(&mut work.worker_bucket_ranges);
+				if worker_batches.len() < num_workers {
+					worker_batches.resize_with(num_workers, Vec::new);
+				}
+				if worker_bucket_ranges.len() < num_workers {
+					worker_bucket_ranges.resize_with(num_workers, Vec::new);
+				}
+				for wb in &mut worker_batches[..num_workers] {
+					wb.clear();
+				}
+				for wr in &mut worker_bucket_ranges[..num_workers] {
+					wr.clear();
+				}
+				for &(b_start, b_end, _, _) in &bucket_batch_ranges {
+					let total = b_end - b_start;
+					for tid in 0..num_workers {
+						let lo = b_start + (tid * total) / num_workers;
+						let hi = b_start + ((tid + 1) * total) / num_workers;
+						let s_idx = worker_batches[tid].len();
+						worker_batches[tid].extend_from_slice(&contact_batches[lo..hi]);
+						let e_idx = worker_batches[tid].len();
+						worker_bucket_ranges[tid].push((s_idx, e_idx));
+					}
+				}
+
+				let barrier = SpinBarrier::new(num_workers);
+				let barrier_ref = &barrier;
+				let bodies_ref: &[SolverBody] = &work.bodies;
+				let vels_ref: &[AtomicSolverVel] = &atomic_vels[..work.bodies.len()];
+				let bbr: &[(usize, usize, usize, usize)] = &bucket_batch_ranges;
+				let total_passes = velocity_iterations + 2;
+				let (wb0, wb_rest) = worker_batches[..num_workers].split_first_mut().unwrap();
+				let (wr0, wr_rest) = worker_bucket_ranges[..num_workers].split_first().unwrap();
+
+				rayon::scope(|s| {
+					for (wb, wr) in wb_rest.iter_mut().zip(wr_rest.iter()) {
+						s.spawn(move |_| {
+							for pass in 0..total_passes {
+								let use_bias = pass < velocity_iterations;
+								for &(s_idx, e_idx) in wr {
+									for b in &mut wb[s_idx..e_idx] {
+										solve_contact_velocity_4wide_atomic(b, vels_ref, use_bias);
+									}
+									barrier_ref.wait();
+								}
+							}
+						});
+					}
+					for pass in 0..total_passes {
+						let use_bias = pass < velocity_iterations;
+						for (&(s_idx, e_idx), &(_, _, tail_start, tail_end)) in wr0.iter().zip(bbr.iter()) {
+							for b in &mut wb0[s_idx..e_idx] {
+								solve_contact_velocity_4wide_atomic(b, vels_ref, use_bias);
+							}
+							for pm in &mut cached[tail_start..tail_end] {
+								solve_contact_velocity_atomic(pm, bodies_ref, vels_ref, use_bias);
+							}
+							barrier_ref.wait();
+						}
+					}
+				});
+
+				for wb in &worker_batches[..num_workers] {
+					unpack_contact_batches_impulses(wb, &mut cached);
+				}
+				unpacked_from_workers = true;
+				work.worker_batches = worker_batches;
+				work.worker_bucket_ranges = worker_bucket_ranges;
+			}
 		}
-		for _ in 0..2 {
-			solve_contact_buckets(
-				&mut cached,
-				contact_colors.as_ref(),
-				&mut work.bodies,
-				&mut vel_pairs,
-				false,
-				thread_count,
-			);
+		#[cfg(feature = "parallel")]
+		let run_fallback = !unpacked_from_workers;
+		#[cfg(not(feature = "parallel"))]
+		let run_fallback = true;
+		if run_fallback {
+			for _ in 0..velocity_iterations {
+				solve_contact_buckets(
+					&mut cached,
+					contact_colors.as_ref(),
+					&mut contact_batches,
+					&bucket_batch_ranges,
+					&mut work.bodies,
+					&mut atomic_vels,
+					&mut vels_in_atomic,
+					true,
+					thread_count,
+				);
+			}
+			for _ in 0..2 {
+				solve_contact_buckets(
+					&mut cached,
+					contact_colors.as_ref(),
+					&mut contact_batches,
+					&bucket_batch_ranges,
+					&mut work.bodies,
+					&mut atomic_vels,
+					&mut vels_in_atomic,
+					false,
+					thread_count,
+				);
+			}
+			if !contact_batches.is_empty() {
+				unpack_contact_batches_impulses(&contact_batches, &mut cached);
+			}
 		}
 	}
+	if !work.joints.is_empty() && !contact_batches.is_empty() {
+		unpack_contact_batches_impulses(&contact_batches, &mut cached);
+	}
+	#[cfg(feature = "parallel")]
+	ensure_body_vels(&mut vels_in_atomic, &mut atomic_vels, &mut work.bodies);
 	work.cached_contacts = cached;
+	work.contact_batches = contact_batches;
+	work.bucket_batch_ranges = bucket_batch_ranges;
 	#[cfg(feature = "parallel")]
 	{
-		work.vel_pairs = vel_pairs;
+		work.atomic_vels = atomic_vels;
 	}
 	work.contact_colors = contact_colors;
 	work.active_contact_count = active_count;
@@ -569,64 +832,64 @@ pub(super) fn solve_single_island_velocities(
 }
 
 #[cfg(feature = "parallel")]
-type ContactBucketScratch = VelPair;
+type ContactBucketScratch = AtomicSolverVel;
 #[cfg(not(feature = "parallel"))]
 type ContactBucketScratch = ();
 
+#[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(feature = "parallel"), allow(unused_variables, unused_mut))]
 fn solve_contact_buckets(
 	cached: &mut [PrecomputedManifold],
 	contact_colors: Option<&ColorBuckets>,
+	contact_batches: &mut [ContactBatch4],
+	bucket_batch_ranges: &[(usize, usize, usize, usize)],
 	bodies: &mut [SolverBody],
-	vel_pairs: &mut [ContactBucketScratch],
+	atomic_vels: &mut Vec<ContactBucketScratch>,
+	vels_in_atomic: &mut bool,
 	use_bias: bool,
 	thread_count: usize,
 ) {
 	if let Some(colors) = contact_colors {
-		for &(start, end) in &colors.ranges {
-			#[cfg(feature = "parallel")]
-			let len = end - start;
-			#[cfg(feature = "parallel")]
-			if thread_count > 1 && len >= MIN_RAYON_BUCKET_SIZE {
-				let chunk = len.div_ceil(thread_count.max(1)).max(MIN_RAYON_CHUNK_SIZE);
-				let bodies_ref: &[SolverBody] = bodies;
-				cached[start..end]
-					.par_chunks_mut(chunk)
-					.zip(vel_pairs[..len].par_chunks_mut(chunk))
-					.for_each(|(pms, vps)| {
-						for (pm, out_vp) in pms.iter_mut().zip(vps.iter_mut()) {
-							let ba = &bodies_ref[pm.idx_a];
-							let bb = &bodies_ref[pm.idx_b];
-							let mut vp = VelPair {
-								va: ba.linear_velocity,
-								wa: ba.angular_velocity,
-								vb: bb.linear_velocity,
-								wb: bb.angular_velocity,
-							};
-							solve_contact_velocity_split(pm, bodies_ref, &mut vp, use_bias);
-							*out_vp = vp;
+		#[cfg(feature = "parallel")]
+		if thread_count > 1 && colors.max_bucket_len >= MIN_RAYON_BUCKET_SIZE {
+			ensure_atomic_vels(vels_in_atomic, bodies, atomic_vels);
+			let bodies_ref: &[SolverBody] = bodies;
+			let vels_ref: &[AtomicSolverVel] = &atomic_vels[..bodies.len()];
+			for &(b_start, b_end, tail_start, tail_end) in bucket_batch_ranges {
+				let bucket_len = (b_end - b_start) * 4 + (tail_end - tail_start);
+				if bucket_len >= MIN_RAYON_BUCKET_SIZE && b_end > b_start {
+					let batch_chunk = (b_end - b_start)
+						.div_ceil(thread_count.max(1))
+						.max((MIN_RAYON_CHUNK_SIZE / 4).max(1));
+					contact_batches[b_start..b_end].par_chunks_mut(batch_chunk).for_each(|bs| {
+						for b in bs {
+							solve_contact_velocity_4wide_atomic(b, vels_ref, use_bias);
 						}
 					});
-				for (vp, pm) in vel_pairs[..len].iter().zip(&cached[start..end]) {
-					if pm.idx_a == pm.idx_b {
-						continue;
-					}
-					if bodies[pm.idx_a].is_dynamic {
-						bodies[pm.idx_a].linear_velocity = vp.va;
-						bodies[pm.idx_a].angular_velocity = vp.wa;
-					}
-					if bodies[pm.idx_b].is_dynamic {
-						bodies[pm.idx_b].linear_velocity = vp.vb;
-						bodies[pm.idx_b].angular_velocity = vp.wb;
+				} else {
+					for b in &mut contact_batches[b_start..b_end] {
+						solve_contact_velocity_4wide_atomic(b, vels_ref, use_bias);
 					}
 				}
-				continue;
+				for pm in &mut cached[tail_start..tail_end] {
+					solve_contact_velocity_atomic(pm, bodies_ref, vels_ref, use_bias);
+				}
 			}
-			for pm in &mut cached[start..end] {
+			return;
+		}
+		#[cfg(feature = "parallel")]
+		ensure_body_vels(vels_in_atomic, atomic_vels, bodies);
+		for &(b_start, b_end, tail_start, tail_end) in bucket_batch_ranges {
+			for b in &mut contact_batches[b_start..b_end] {
+				solve_contact_velocity_4wide(b, bodies, use_bias);
+			}
+			for pm in &mut cached[tail_start..tail_end] {
 				solve_contact_velocity(pm, bodies, use_bias);
 			}
 		}
 	} else {
+		#[cfg(feature = "parallel")]
+		ensure_body_vels(vels_in_atomic, atomic_vels, bodies);
 		for pm in cached {
 			solve_contact_velocity(pm, bodies, use_bias);
 		}

@@ -1,7 +1,7 @@
 // Copyright (C) 2025-2026 Kerim Aslan
 // SPDX-License-Identifier: GPL-3.0-only
 
-use crate::{DVec3, Quat, Vec3};
+use crate::{DVec3, Quat, Vec3, Vec3A};
 use core::ops::{Add, Mul, Sub};
 
 /// Column-major 3x3 `f32` matrix.
@@ -404,6 +404,329 @@ impl Mul<f64> for DMat3 {
 	#[inline]
 	fn mul(self, rhs: f64) -> Self {
 		Self::from_cols(self.x_axis * rhs, self.y_axis * rhs, self.z_axis * rhs)
+	}
+}
+
+/// 16-byte aligned column-major 3x3 `f32` matrix using [`Vec3A`] columns.
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Mat3A {
+	/// First column.
+	pub x_axis: Vec3A,
+	/// Second column.
+	pub y_axis: Vec3A,
+	/// Third column.
+	pub z_axis: Vec3A,
+}
+
+impl Default for Mat3A {
+	#[inline]
+	fn default() -> Self {
+		Self::IDENTITY
+	}
+}
+
+impl From<Mat3> for Mat3A {
+	#[inline]
+	fn from(m: Mat3) -> Self {
+		Self::from_mat3(&m)
+	}
+}
+
+impl From<Mat3A> for Mat3 {
+	#[inline]
+	fn from(m: Mat3A) -> Self {
+		m.to_mat3()
+	}
+}
+
+impl Mat3A {
+	/// Zero matrix.
+	pub const ZERO: Self = Self {
+		x_axis: Vec3A::ZERO,
+		y_axis: Vec3A::ZERO,
+		z_axis: Vec3A::ZERO,
+	};
+
+	/// 3x3 identity matrix.
+	pub const IDENTITY: Self = Self {
+		x_axis: Vec3A::X,
+		y_axis: Vec3A::Y,
+		z_axis: Vec3A::Z,
+	};
+
+	/// Constructs a `Mat3A` from three [`Vec3A`] columns.
+	#[inline]
+	#[must_use]
+	pub const fn from_cols(x_axis: Vec3A, y_axis: Vec3A, z_axis: Vec3A) -> Self {
+		Self { x_axis, y_axis, z_axis }
+	}
+
+	/// Promotes a compact [`Mat3`] into a [`Mat3A`].
+	#[inline]
+	#[must_use]
+	pub const fn from_mat3(m: &Mat3) -> Self {
+		Self::from_cols(
+			Vec3A::from_vec3(m.x_axis),
+			Vec3A::from_vec3(m.y_axis),
+			Vec3A::from_vec3(m.z_axis),
+		)
+	}
+
+	/// Extracts a compact [`Mat3`] from `self`.
+	#[inline]
+	#[must_use]
+	pub fn to_mat3(&self) -> Mat3 {
+		Mat3::from_cols(self.x_axis.to_vec3(), self.y_axis.to_vec3(), self.z_axis.to_vec3())
+	}
+
+	/// Constructs a diagonal `Mat3A`.
+	#[inline]
+	#[must_use]
+	pub fn from_diagonal(diag: Vec3A) -> Self {
+		let d = diag.to_array();
+		Self {
+			x_axis: Vec3A::new(d[0], 0.0, 0.0),
+			y_axis: Vec3A::new(0.0, d[1], 0.0),
+			z_axis: Vec3A::new(0.0, 0.0, d[2]),
+		}
+	}
+
+	/// Constructs a rotation matrix from a unit quaternion.
+	#[inline]
+	#[must_use]
+	pub fn from_quat(q: Quat) -> Self {
+		Self::from_mat3(&Mat3::from_quat(q))
+	}
+
+	/// Returns the transpose of `self`.
+	#[inline]
+	#[must_use]
+	pub fn transpose(&self) -> Self {
+		let x = self.x_axis.to_array();
+		let y = self.y_axis.to_array();
+		let z = self.z_axis.to_array();
+		Self::from_cols(
+			Vec3A::new(x[0], y[0], z[0]),
+			Vec3A::new(x[1], y[1], z[1]),
+			Vec3A::new(x[2], y[2], z[2]),
+		)
+	}
+
+	/// Computes the determinant `det(M)`.
+	#[inline]
+	#[must_use]
+	pub fn determinant(&self) -> f32 {
+		self.x_axis.dot(self.y_axis.cross(self.z_axis))
+	}
+
+	/// Multiplies `self` by column vector `rhs`.
+	#[inline]
+	#[must_use]
+	pub fn mul_vec3a(&self, rhs: Vec3A) -> Vec3A {
+		let r = rhs.to_array();
+		self.x_axis * r[0] + self.y_axis * r[1] + self.z_axis * r[2]
+	}
+
+	/// Multiplies `self` by compact column vector `rhs`.
+	#[inline]
+	#[must_use]
+	pub fn mul_vec3(&self, rhs: Vec3) -> Vec3 {
+		(self.x_axis * rhs.x + self.y_axis * rhs.y + self.z_axis * rhs.z).to_vec3()
+	}
+}
+
+impl Mul for Mat3A {
+	type Output = Self;
+	#[inline]
+	fn mul(self, rhs: Self) -> Self {
+		Self::from_cols(
+			self.mul_vec3a(rhs.x_axis),
+			self.mul_vec3a(rhs.y_axis),
+			self.mul_vec3a(rhs.z_axis),
+		)
+	}
+}
+
+impl Mul<Vec3A> for Mat3A {
+	type Output = Vec3A;
+	#[inline]
+	fn mul(self, rhs: Vec3A) -> Vec3A {
+		self.mul_vec3a(rhs)
+	}
+}
+
+impl Mul<f32> for Mat3A {
+	type Output = Self;
+	#[inline]
+	fn mul(self, rhs: f32) -> Self {
+		Self::from_cols(self.x_axis * rhs, self.y_axis * rhs, self.z_axis * rhs)
+	}
+}
+
+impl Add for Mat3A {
+	type Output = Self;
+	#[inline]
+	fn add(self, rhs: Self) -> Self {
+		Self::from_cols(
+			self.x_axis + rhs.x_axis,
+			self.y_axis + rhs.y_axis,
+			self.z_axis + rhs.z_axis,
+		)
+	}
+}
+
+impl Sub for Mat3A {
+	type Output = Self;
+	#[inline]
+	fn sub(self, rhs: Self) -> Self {
+		Self::from_cols(
+			self.x_axis - rhs.x_axis,
+			self.y_axis - rhs.y_axis,
+			self.z_axis - rhs.z_axis,
+		)
+	}
+}
+
+/// Compact 24-byte symmetric 3x3 matrix storing upper-triangular entries `(xx, yy, zz, xy, xz, yz)`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SymMat3 {
+	/// `(0, 0)` diagonal entry.
+	pub xx: f32,
+	/// `(1, 1)` diagonal entry.
+	pub yy: f32,
+	/// `(2, 2)` diagonal entry.
+	pub zz: f32,
+	/// `(0, 1)` / `(1, 0)` symmetric off-diagonal entry.
+	pub xy: f32,
+	/// `(0, 2)` / `(2, 0)` symmetric off-diagonal entry.
+	pub xz: f32,
+	/// `(1, 2)` / `(2, 1)` symmetric off-diagonal entry.
+	pub yz: f32,
+}
+
+impl SymMat3 {
+	/// Zero symmetric matrix.
+	pub const ZERO: Self = Self {
+		xx: 0.0,
+		yy: 0.0,
+		zz: 0.0,
+		xy: 0.0,
+		xz: 0.0,
+		yz: 0.0,
+	};
+
+	/// 3x3 identity matrix.
+	pub const IDENTITY: Self = Self {
+		xx: 1.0,
+		yy: 1.0,
+		zz: 1.0,
+		xy: 0.0,
+		xz: 0.0,
+		yz: 0.0,
+	};
+
+	/// Constructs a diagonal `SymMat3`.
+	#[inline]
+	#[must_use]
+	pub const fn from_diagonal(diag: Vec3) -> Self {
+		Self {
+			xx: diag.x,
+			yy: diag.y,
+			zz: diag.z,
+			xy: 0.0,
+			xz: 0.0,
+			yz: 0.0,
+		}
+	}
+
+	/// Extracts the upper triangle of a [`Mat3`] into a `SymMat3`.
+	#[inline]
+	#[must_use]
+	pub const fn from_mat3(m: &Mat3) -> Self {
+		Self {
+			xx: m.x_axis.x,
+			yy: m.y_axis.y,
+			zz: m.z_axis.z,
+			xy: m.y_axis.x,
+			xz: m.z_axis.x,
+			yz: m.z_axis.y,
+		}
+	}
+
+	/// Expands this symmetric matrix into a full column-major [`Mat3`].
+	#[inline]
+	#[must_use]
+	pub const fn to_mat3(&self) -> Mat3 {
+		Mat3::from_cols(
+			Vec3::new(self.xx, self.xy, self.xz),
+			Vec3::new(self.xy, self.yy, self.yz),
+			Vec3::new(self.xz, self.yz, self.zz),
+		)
+	}
+
+	/// Multiplies `self` by column vector `v`.
+	#[inline]
+	#[must_use]
+	pub fn mul_vec3(&self, v: Vec3) -> Vec3 {
+		Vec3::new(
+			crate::fma(self.xx, v.x, crate::fma(self.xy, v.y, self.xz * v.z)),
+			crate::fma(self.xy, v.x, crate::fma(self.yy, v.y, self.yz * v.z)),
+			crate::fma(self.xz, v.x, crate::fma(self.yz, v.y, self.zz * v.z)),
+		)
+	}
+
+	/// Computes `rot * diag(diag) * rot^T` directly into a symmetric 3x3 matrix.
+	#[inline]
+	#[must_use]
+	pub fn rotate_diagonal(rot: &Mat3, diag: Vec3) -> Self {
+		let c0 = rot.x_axis;
+		let c1 = rot.y_axis;
+		let c2 = rot.z_axis;
+		let s0 = c0 * diag.x;
+		let s1 = c1 * diag.y;
+		let s2 = c2 * diag.z;
+		Self {
+			xx: s0.x * c0.x + s1.x * c1.x + s2.x * c2.x,
+			yy: s0.y * c0.y + s1.y * c1.y + s2.y * c2.y,
+			zz: s0.z * c0.z + s1.z * c1.z + s2.z * c2.z,
+			xy: s0.x * c0.y + s1.x * c1.y + s2.x * c2.y,
+			xz: s0.x * c0.z + s1.x * c1.z + s2.x * c2.z,
+			yz: s0.y * c0.z + s1.y * c1.z + s2.y * c2.z,
+		}
+	}
+
+	/// Computes `rot * local * rot^T` directly into a symmetric 3x3 matrix.
+	#[inline]
+	#[must_use]
+	pub fn rotate_sym(rot: &Mat3, local: &Self) -> Self {
+		let l = local.to_mat3();
+		let rl = *rot * l;
+		let r0 = Vec3::new(rot.x_axis.x, rot.y_axis.x, rot.z_axis.x);
+		let r1 = Vec3::new(rot.x_axis.y, rot.y_axis.y, rot.z_axis.y);
+		let r2 = Vec3::new(rot.x_axis.z, rot.y_axis.z, rot.z_axis.z);
+		let rl0 = Vec3::new(rl.x_axis.x, rl.y_axis.x, rl.z_axis.x);
+		let rl1 = Vec3::new(rl.x_axis.y, rl.y_axis.y, rl.z_axis.y);
+		let rl2 = Vec3::new(rl.x_axis.z, rl.y_axis.z, rl.z_axis.z);
+		Self {
+			xx: rl0.dot(r0),
+			yy: rl1.dot(r1),
+			zz: rl2.dot(r2),
+			xy: rl0.dot(r1),
+			xz: rl0.dot(r2),
+			yz: rl1.dot(r2),
+		}
+	}
+}
+
+impl Mul<Vec3> for SymMat3 {
+	type Output = Vec3;
+	#[inline]
+	fn mul(self, rhs: Vec3) -> Vec3 {
+		self.mul_vec3(rhs)
 	}
 }
 

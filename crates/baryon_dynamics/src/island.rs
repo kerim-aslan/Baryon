@@ -58,7 +58,7 @@ impl IslandBuilder {
 		&mut self,
 		storage: &mut BodyStorage,
 		dynamic_handles: &[BodyHandle],
-		manifolds: &ManifoldStore,
+		manifolds: &mut ManifoldStore,
 		joints: &SlotMap<JointHandle, Joint>,
 		joint_handles: &[JointHandle],
 	) -> Vec<Vec<BodyHandle>> {
@@ -79,7 +79,7 @@ impl IslandBuilder {
 		}
 
 		const WAKE_SPEED_SQ: f32 = 0.12;
-		for (meta, manifold) in manifolds.meta.iter().zip(manifolds.manifolds.iter()) {
+		for (meta, manifold) in manifolds.active_meta().iter().zip(manifolds.active_manifolds().iter()) {
 			if meta.is_trigger_pair {
 				continue;
 			}
@@ -187,6 +187,7 @@ impl IslandBuilder {
 					&& storage.states[d].is_sleeping()
 				{
 					storage.states[d].wake();
+					manifolds.promote_sleeping_for_body(h);
 				}
 				active_islands[island_idx].push(h);
 			}
@@ -302,7 +303,7 @@ pub(crate) fn update_sleep(
 			candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
 			let mut contacts_by_body: FxHashMap<BodyHandle, Vec<(BodyHandle, Vec3)>> = FxHashMap::default();
-			for m in manifolds.as_slice() {
+			for m in manifolds.active_manifolds() {
 				if m.is_trigger_pair {
 					continue;
 				}
@@ -399,7 +400,7 @@ mod tests {
 
 	fn islands(w: &mut PhysicsWorld) -> Vec<Vec<BodyHandle>> {
 		w.island_builder
-			.build_islands(&mut w.storage, &w.dynamic_handles, &w.manifolds, &w.joints, &w.joint_handles)
+			.build_islands(&mut w.storage, &w.dynamic_handles, &mut w.manifolds, &w.joints, &w.joint_handles)
 	}
 
 	fn sorted(mut v: Vec<BodyHandle>) -> Vec<BodyHandle> {

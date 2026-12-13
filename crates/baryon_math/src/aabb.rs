@@ -64,24 +64,50 @@ impl Aabb {
 	#[inline]
 	#[must_use]
 	pub fn intersects(&self, other: &Self) -> bool {
-		self.max.x >= other.min.x
-			&& self.min.x <= other.max.x
-			&& self.max.y >= other.min.y
-			&& self.min.y <= other.max.y
-			&& self.max.z >= other.min.z
-			&& self.min.z <= other.max.z
+		#[cfg(feature = "wide_simd")]
+		{
+			use wide::{CmpGe, CmpLe};
+			let s_min = wide::f32x4::new([self.min.x, self.min.y, self.min.z, 0.0]);
+			let s_max = wide::f32x4::new([self.max.x, self.max.y, self.max.z, 0.0]);
+			let o_min = wide::f32x4::new([other.min.x, other.min.y, other.min.z, 0.0]);
+			let o_max = wide::f32x4::new([other.max.x, other.max.y, other.max.z, 0.0]);
+			let ok = s_max.cmp_ge(o_min) & s_min.cmp_le(o_max);
+			(ok.move_mask() & 0b0111) == 0b0111
+		}
+		#[cfg(not(feature = "wide_simd"))]
+		{
+			(self.max.x >= other.min.x)
+				& (self.min.x <= other.max.x)
+				& (self.max.y >= other.min.y)
+				& (self.min.y <= other.max.y)
+				& (self.max.z >= other.min.z)
+				& (self.min.z <= other.max.z)
+		}
 	}
 
 	/// Returns `true` if `self` completely encloses `other`.
 	#[inline]
 	#[must_use]
 	pub fn contains(&self, other: &Self) -> bool {
-		self.min.x <= other.min.x
-			&& self.max.x >= other.max.x
-			&& self.min.y <= other.min.y
-			&& self.max.y >= other.max.y
-			&& self.min.z <= other.min.z
-			&& self.max.z >= other.max.z
+		#[cfg(feature = "wide_simd")]
+		{
+			use wide::{CmpGe, CmpLe};
+			let s_min = wide::f32x4::new([self.min.x, self.min.y, self.min.z, 0.0]);
+			let s_max = wide::f32x4::new([self.max.x, self.max.y, self.max.z, 0.0]);
+			let o_min = wide::f32x4::new([other.min.x, other.min.y, other.min.z, 0.0]);
+			let o_max = wide::f32x4::new([other.max.x, other.max.y, other.max.z, 0.0]);
+			let ok = s_min.cmp_le(o_min) & s_max.cmp_ge(o_max);
+			(ok.move_mask() & 0b0111) == 0b0111
+		}
+		#[cfg(not(feature = "wide_simd"))]
+		{
+			(self.min.x <= other.min.x)
+				& (self.max.x >= other.max.x)
+				& (self.min.y <= other.min.y)
+				& (self.max.y >= other.max.y)
+				& (self.min.z <= other.min.z)
+				& (self.max.z >= other.max.z)
+		}
 	}
 
 	/// Returns `true` if point `p` lies inside or on the boundary of `self`.
@@ -113,17 +139,32 @@ impl Aabb {
 	/// Expands `self` in-place to enclose `other`.
 	#[inline]
 	pub fn merge(&mut self, other: &Self) {
-		self.min = self.min.min(other.min);
-		self.max = self.max.max(other.max);
+		*self = self.merged(other);
 	}
 
 	/// Returns a new `Aabb` enclosing both `self` and `other`.
 	#[inline]
 	#[must_use]
 	pub fn merged(&self, other: &Self) -> Self {
-		Self {
-			min: self.min.min(other.min),
-			max: self.max.max(other.max),
+		#[cfg(feature = "wide_simd")]
+		{
+			let s_min = wide::f32x4::new([self.min.x, self.min.y, self.min.z, 0.0]);
+			let s_max = wide::f32x4::new([self.max.x, self.max.y, self.max.z, 0.0]);
+			let o_min = wide::f32x4::new([other.min.x, other.min.y, other.min.z, 0.0]);
+			let o_max = wide::f32x4::new([other.max.x, other.max.y, other.max.z, 0.0]);
+			let min_arr = s_min.min(o_min).to_array();
+			let max_arr = s_max.max(o_max).to_array();
+			Self {
+				min: Vec3::new(min_arr[0], min_arr[1], min_arr[2]),
+				max: Vec3::new(max_arr[0], max_arr[1], max_arr[2]),
+			}
+		}
+		#[cfg(not(feature = "wide_simd"))]
+		{
+			Self {
+				min: self.min.min(other.min),
+				max: self.max.max(other.max),
+			}
 		}
 	}
 

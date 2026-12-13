@@ -34,16 +34,18 @@ fn passes_ccd_motion_threshold(st: &BodyState, mot: &Motion, collider: &Collider
 		return false;
 	}
 	let local_aabb = collider.local_aabb;
-	let rot_radius = if matches!(collider.shape, Shape::Sphere { .. }) {
+	let min_half = local_aabb.half_extents().min_element().max(1e-3);
+	let eff_rot_radius = if matches!(collider.shape, Shape::Sphere { .. }) {
 		0.0
 	} else {
-		local_aabb.min.abs().max(local_aabb.max.abs()).length()
+		let rot_radius = local_aabb.min.abs().max(local_aabb.max.abs()).length();
+		(rot_radius - min_half).max(0.0)
 	};
-	let motion_dist = (ang_sq.sqrt() * rot_radius + lin_sq.sqrt()) * delta_time;
+	let motion_dist = (ang_sq.sqrt() * eff_rot_radius + lin_sq.sqrt()) * delta_time;
 	let min_motion = if st.ccd_motion_threshold > 0.0 {
 		st.ccd_motion_threshold
 	} else {
-		local_aabb.half_extents().min_element().max(1e-3) * 0.5
+		min_half * 0.75
 	};
 	motion_dist >= min_motion
 }
@@ -442,7 +444,8 @@ fn compute_ccd_update(
 	h: BodyHandle,
 	dense: usize,
 	storage: &BodyStorage,
-	bvh: &DynamicBvh<BodyHandle>,
+	static_bvh: &DynamicBvh<BodyHandle>,
+	dynamic_bvh: &DynamicBvh<BodyHandle>,
 	joints: &SlotMap<JointHandle, Joint>,
 	body_to_joints: &SecondaryMap<BodyHandle, Vec<JointHandle>>,
 	acceleration_field: Vec3,
@@ -470,16 +473,18 @@ fn compute_ccd_update(
 	let lin_speed_a = lin_sq.sqrt();
 	let ang_speed_a = ang_sq.sqrt();
 	let local_aabb = body.collider.local_aabb;
+	let min_half = local_aabb.half_extents().min_element().max(1e-3);
 	let rot_radius_a = if matches!(body.collider.shape, Shape::Sphere { .. }) {
 		0.0
 	} else {
 		local_aabb.min.abs().max(local_aabb.max.abs()).length()
 	};
-	let motion_dist = (ang_speed_a * rot_radius_a + lin_speed_a) * delta_time;
+	let eff_rot_radius_a = (rot_radius_a - min_half).max(0.0);
+	let motion_dist = (ang_speed_a * eff_rot_radius_a + lin_speed_a) * delta_time;
 	let min_motion = if body.state.ccd_motion_threshold > 0.0 {
 		body.state.ccd_motion_threshold
 	} else {
-		local_aabb.half_extents().min_element().max(1e-3) * 0.5
+		min_half * 0.75
 	};
 	if motion_dist < min_motion {
 		return None;
@@ -521,7 +526,7 @@ fn compute_ccd_update(
 	let mut time_of_impact = delta_time;
 	let mut has_collision = false;
 
-	bvh.query_aabb(&sweep_aabb, |obstacle| {
+	let mut test_obstacle = |obstacle: BodyHandle| {
 		if obstacle == h {
 			return;
 		}
@@ -814,7 +819,14 @@ fn compute_ccd_update(
 				}
 			}
 		}
-	});
+	};
+
+	if !static_bvh.is_empty() {
+		static_bvh.query_aabb_4wide(&sweep_aabb, &mut test_obstacle);
+	}
+	if !dynamic_bvh.is_empty() {
+		dynamic_bvh.query_aabb_4wide(&sweep_aabb, &mut test_obstacle);
+	}
 
 	if has_collision && time_of_impact < delta_time {
 		let safe_time = time_of_impact.max(0.0);
@@ -867,7 +879,8 @@ pub(crate) fn collect_ccd_candidates(
 #[cfg_attr(not(feature = "parallel"), allow(unused_variables))]
 pub(crate) fn apply_ccd_pass_candidates(
 	storage: &mut BodyStorage,
-	bvh: &DynamicBvh<BodyHandle>,
+	static_bvh: &DynamicBvh<BodyHandle>,
+	dynamic_bvh: &DynamicBvh<BodyHandle>,
 	joints: &SlotMap<JointHandle, Joint>,
 	body_to_joints: &SecondaryMap<BodyHandle, Vec<JointHandle>>,
 	acceleration_field: Vec3,
@@ -885,30 +898,40 @@ pub(crate) fn apply_ccd_pass_candidates(
 	updates.reserve(candidates.len());
 	#[cfg(feature = "parallel")]
 	if thread_count > 1 && candidates.len() >= CCD_PAR_THRESHOLD {
-		let results: Vec<Option<CcdUpdate>> = candidates
-			.par_iter()
-			.map(|&(h, d)| {
-				compute_ccd_update(
-					h,
-					d,
-					storage,
-					bvh,
-					joints,
-					body_to_joints,
-					acceleration_field,
-					delta_time,
-					contact_filter,
-				)
+		let chunk = candidates.len().div_ceil(thread_count * 2).clamp(4, 32);
+		let chunk_results: Vec<Vec<CcdUpdate>> = candidates
+			.par_chunks(chunk)
+			.map(|slice| {
+				slice
+					.iter()
+					.filter_map(|&(h, d)| {
+						compute_ccd_update(
+							h,
+							d,
+							storage,
+							static_bvh,
+							dynamic_bvh,
+							joints,
+							body_to_joints,
+							acceleration_field,
+							delta_time,
+							contact_filter,
+						)
+					})
+					.collect()
 			})
 			.collect();
-		updates.extend(results.into_iter().flatten());
+		for vec in chunk_results {
+			updates.extend(vec);
+		}
 	} else {
 		updates.extend(candidates.iter().filter_map(|&(h, d)| {
 			compute_ccd_update(
 				h,
 				d,
 				storage,
-				bvh,
+				static_bvh,
+				dynamic_bvh,
 				joints,
 				body_to_joints,
 				acceleration_field,
@@ -923,7 +946,8 @@ pub(crate) fn apply_ccd_pass_candidates(
 			h,
 			d,
 			storage,
-			bvh,
+			static_bvh,
+			dynamic_bvh,
 			joints,
 			body_to_joints,
 			acceleration_field,

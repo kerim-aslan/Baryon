@@ -19,7 +19,7 @@ mod vec3;
 mod vec4;
 
 pub use aabb::Aabb;
-pub use mat3::{DMat3, Mat3};
+pub use mat3::{DMat3, Mat3, Mat3A, SymMat3};
 pub use mat4::Mat4;
 pub use plane::Plane;
 pub use pose::Pose;
@@ -29,7 +29,7 @@ pub use safe::{
 	fma, fma_f64, integrate_quat_delta, orthonormal_basis, safe_div_vec3, solve_sym3, try_inverse_mat3,
 	try_normalize_quat, try_normalize_vec3,
 };
-pub use simd::{F32x4, Vec3x4};
+pub use simd::{F32x4, Mask32x4, Vec3x4};
 pub use vec2::Vec2;
-pub use vec3::{DVec3, Vec3};
+pub use vec3::{DVec3, Vec3, Vec3A};
 pub use vec4::Vec4;

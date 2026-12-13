@@ -313,9 +313,9 @@ pub(super) struct Block2x2 {
 	pub(super) k00: f32,
 	pub(super) k11: f32,
 	pub(super) k01: f32,
-	m00: f32,
-	m11: f32,
-	m01: f32,
+	pub(super) m00: f32,
+	pub(super) m11: f32,
+	pub(super) m01: f32,
 }
 
 impl Block2x2 {
@@ -438,12 +438,19 @@ pub(super) struct IslandWork {
 	#[cfg(feature = "parallel")]
 	pub(super) atomic_vels: Vec<AtomicSolverVel>,
 	#[cfg(feature = "parallel")]
+	pub(super) worker_batches: Vec<Vec<super::contact::ContactBatch4>>,
+	#[cfg(feature = "parallel")]
+	pub(super) worker_bucket_ranges: Vec<Vec<(usize, usize)>>,
+	#[cfg(feature = "parallel")]
 	pub(super) ngs_pairs: Vec<NgsPair>,
 	pub(super) pcg_scratch: PcgScratch,
 	pub(super) scratch_bump: Bump,
 	pub(super) contact_colors: Option<ColorBuckets>,
+	pub(super) contact_batches: Vec<super::contact::ContactBatch4>,
+	pub(super) bucket_batch_ranges: Vec<(usize, usize, usize, usize)>,
 	pub(super) perm: Vec<usize>,
 	pub(super) active_contact_count: usize,
+	pub(super) ngs_modified: bool,
 	pub(super) last_vel_coloring_ms: f64,
 	pub(super) last_vel_color_buckets: usize,
 	pub(super) last_ngs_coloring_ms: f64,
@@ -463,8 +470,20 @@ impl IslandWork {
 		self.cached_contacts.clear();
 		self.scratch_bump.reset();
 		self.contact_colors = None;
+		self.contact_batches.clear();
+		self.bucket_batch_ranges.clear();
+		#[cfg(feature = "parallel")]
+		{
+			for wb in &mut self.worker_batches {
+				wb.clear();
+			}
+			for wr in &mut self.worker_bucket_ranges {
+				wr.clear();
+			}
+		}
 		self.perm.clear();
 		self.active_contact_count = 0;
+		self.ngs_modified = false;
 		self.last_vel_coloring_ms = 0.0;
 		self.last_vel_color_buckets = 0;
 		self.last_ngs_coloring_ms = 0.0;

@@ -272,6 +272,20 @@ impl Vec3 {
 		Vec2::new(self.x, self.y)
 	}
 
+	/// Promotes this `Vec3` into a 16-byte SIMD-aligned [`Vec3A`].
+	#[inline]
+	#[must_use]
+	pub const fn into_vec3a(self) -> Vec3A {
+		Vec3A::from_vec3(self)
+	}
+
+	/// Extracts a [`Vec3`] from a 16-byte SIMD-aligned [`Vec3A`].
+	#[inline]
+	#[must_use]
+	pub fn from_vec3a(v: Vec3A) -> Self {
+		v.to_vec3()
+	}
+
 	/// Computes a deterministic pair of unit vectors orthogonal to `self` (assuming `self` is unit length).
 	#[inline]
 	#[must_use]
@@ -623,5 +637,432 @@ impl Neg for DVec3 {
 	#[inline]
 	fn neg(self) -> Self {
 		Self::new(-self.x, -self.y, -self.z)
+	}
+}
+
+/// 16-byte aligned 3D `f32` vector for hot SIMD math (4th lane kept `0.0`).
+#[repr(C, align(16))]
+#[derive(Copy, Clone, Debug)]
+pub struct Vec3A(
+	#[cfg(feature = "wide_simd")] wide::f32x4,
+	#[cfg(not(feature = "wide_simd"))] [f32; 4],
+);
+
+impl Default for Vec3A {
+	#[inline]
+	fn default() -> Self {
+		Self::ZERO
+	}
+}
+
+impl PartialEq for Vec3A {
+	#[inline]
+	fn eq(&self, other: &Self) -> bool {
+		self.to_array() == other.to_array()
+	}
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for Vec3A {
+	#[inline]
+	fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		self.to_array().serialize(serializer)
+	}
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for Vec3A {
+	#[inline]
+	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let arr = <[f32; 3] as serde::Deserialize>::deserialize(deserializer)?;
+		Ok(Self::from_array(arr))
+	}
+}
+
+impl From<Vec3> for Vec3A {
+	#[inline]
+	fn from(v: Vec3) -> Self {
+		Self::from_vec3(v)
+	}
+}
+
+impl From<Vec3A> for Vec3 {
+	#[inline]
+	fn from(v: Vec3A) -> Self {
+		v.to_vec3()
+	}
+}
+
+impl Vec3A {
+	/// Zero vector `(0.0, 0.0, 0.0)`.
+	pub const ZERO: Self = Self::new(0.0, 0.0, 0.0);
+	/// Unit vector `(1.0, 1.0, 1.0)`.
+	pub const ONE: Self = Self::new(1.0, 1.0, 1.0);
+	/// Unit X axis `(1.0, 0.0, 0.0)`.
+	pub const X: Self = Self::new(1.0, 0.0, 0.0);
+	/// Unit Y axis `(0.0, 1.0, 0.0)`.
+	pub const Y: Self = Self::new(0.0, 1.0, 0.0);
+	/// Unit Z axis `(0.0, 0.0, 1.0)`.
+	pub const Z: Self = Self::new(0.0, 0.0, 1.0);
+	/// Negative X axis `(-1.0, 0.0, 0.0)`.
+	pub const NEG_X: Self = Self::new(-1.0, 0.0, 0.0);
+	/// Negative Y axis `(0.0, -1.0, 0.0)`.
+	pub const NEG_Y: Self = Self::new(0.0, -1.0, 0.0);
+	/// Negative Z axis `(0.0, 0.0, -1.0)`.
+	pub const NEG_Z: Self = Self::new(0.0, 0.0, -1.0);
+
+	/// Creates a new `Vec3A`.
+	#[inline]
+	#[must_use]
+	pub const fn new(x: f32, y: f32, z: f32) -> Self {
+		#[cfg(feature = "wide_simd")]
+		{
+			Self(wide::f32x4::new([x, y, z, 0.0]))
+		}
+		#[cfg(not(feature = "wide_simd"))]
+		{
+			Self([x, y, z, 0.0])
+		}
+	}
+
+	/// Creates a `Vec3A` with all three components set to `v`.
+	#[inline]
+	#[must_use]
+	pub const fn splat(v: f32) -> Self {
+		Self::new(v, v, v)
+	}
+
+	/// Constructs a `Vec3A` from a compact [`Vec3`].
+	#[inline]
+	#[must_use]
+	pub const fn from_vec3(v: Vec3) -> Self {
+		Self::new(v.x, v.y, v.z)
+	}
+
+	/// Extracts a compact [`Vec3`] from `self`.
+	#[inline]
+	#[must_use]
+	pub fn to_vec3(self) -> Vec3 {
+		let a = self.to_array();
+		Vec3::new(a[0], a[1], a[2])
+	}
+
+	/// Creates a `Vec3A` from `[x, y, z]`.
+	#[inline]
+	#[must_use]
+	pub const fn from_array(a: [f32; 3]) -> Self {
+		Self::new(a[0], a[1], a[2])
+	}
+
+	/// Converts this vector into `[x, y, z]`.
+	#[inline]
+	#[must_use]
+	pub fn to_array(self) -> [f32; 3] {
+		#[cfg(feature = "wide_simd")]
+		{
+			let a = self.0.to_array();
+			[a[0], a[1], a[2]]
+		}
+		#[cfg(not(feature = "wide_simd"))]
+		{
+			[self.0[0], self.0[1], self.0[2]]
+		}
+	}
+
+	/// Returns the X component.
+	#[inline]
+	#[must_use]
+	pub fn x(self) -> f32 {
+		self.to_array()[0]
+	}
+
+	/// Returns the Y component.
+	#[inline]
+	#[must_use]
+	pub fn y(self) -> f32 {
+		self.to_array()[1]
+	}
+
+	/// Returns the Z component.
+	#[inline]
+	#[must_use]
+	pub fn z(self) -> f32 {
+		self.to_array()[2]
+	}
+
+	/// Computes the dot product of `self` and `other`.
+	#[inline]
+	#[must_use]
+	pub fn dot(self, other: Self) -> f32 {
+		#[cfg(feature = "wide_simd")]
+		{
+			let p = (self.0 * other.0).to_array();
+			crate::fma(p[0], 1.0, p[1] + p[2])
+		}
+		#[cfg(not(feature = "wide_simd"))]
+		{
+			crate::fma(
+				self.0[0],
+				other.0[0],
+				crate::fma(self.0[1], other.0[1], self.0[2] * other.0[2]),
+			)
+		}
+	}
+
+	/// Computes the cross product `self × other`.
+	#[inline]
+	#[must_use]
+	pub fn cross(self, other: Self) -> Self {
+		#[cfg(feature = "wide_simd")]
+		{
+			let a = self.0.to_array();
+			let b = other.0.to_array();
+			let lhs = wide::f32x4::new([a[1], a[2], a[0], 0.0]) * wide::f32x4::new([b[2], b[0], b[1], 0.0]);
+			let rhs = wide::f32x4::new([a[2], a[0], a[1], 0.0]) * wide::f32x4::new([b[1], b[2], b[0], 0.0]);
+			Self(lhs - rhs)
+		}
+		#[cfg(not(feature = "wide_simd"))]
+		{
+			Self::new(
+				self.0[1] * other.0[2] - self.0[2] * other.0[1],
+				self.0[2] * other.0[0] - self.0[0] * other.0[2],
+				self.0[0] * other.0[1] - self.0[1] * other.0[0],
+			)
+		}
+	}
+
+	/// Returns the squared Euclidean length.
+	#[inline]
+	#[must_use]
+	pub fn length_squared(self) -> f32 {
+		self.dot(self)
+	}
+
+	/// Returns the Euclidean length.
+	#[inline]
+	#[must_use]
+	pub fn length(self) -> f32 {
+		self.length_squared().sqrt()
+	}
+
+	/// Normalizes `self` to unit length.
+	#[inline]
+	#[must_use]
+	pub fn normalize(self) -> Self {
+		self / self.length()
+	}
+
+	/// Normalizes `self`, returning `Vec3A::ZERO` if near-zero or non-finite.
+	#[inline]
+	#[must_use]
+	pub fn normalize_or_zero(self) -> Self {
+		self.try_normalize().unwrap_or(Self::ZERO)
+	}
+
+	/// Normalizes `self`, returning `None` if zero-length or non-finite.
+	#[inline]
+	#[must_use]
+	pub fn try_normalize(self) -> Option<Self> {
+		if !self.is_finite() {
+			return None;
+		}
+		let len_sq = self.length_squared();
+		if len_sq > 1e-12 && len_sq.is_finite() {
+			Some(self * len_sq.sqrt().recip())
+		} else {
+			None
+		}
+	}
+
+	/// Component-wise absolute value.
+	#[inline]
+	#[must_use]
+	pub fn abs(self) -> Self {
+		#[cfg(feature = "wide_simd")]
+		{
+			Self(self.0.abs())
+		}
+		#[cfg(not(feature = "wide_simd"))]
+		{
+			Self::new(self.0[0].abs(), self.0[1].abs(), self.0[2].abs())
+		}
+	}
+
+	/// Component-wise minimum.
+	#[inline]
+	#[must_use]
+	pub fn min(self, other: Self) -> Self {
+		#[cfg(feature = "wide_simd")]
+		{
+			Self(self.0.min(other.0))
+		}
+		#[cfg(not(feature = "wide_simd"))]
+		{
+			Self::new(
+				self.0[0].min(other.0[0]),
+				self.0[1].min(other.0[1]),
+				self.0[2].min(other.0[2]),
+			)
+		}
+	}
+
+	/// Component-wise maximum.
+	#[inline]
+	#[must_use]
+	pub fn max(self, other: Self) -> Self {
+		#[cfg(feature = "wide_simd")]
+		{
+			Self(self.0.max(other.0))
+		}
+		#[cfg(not(feature = "wide_simd"))]
+		{
+			Self::new(
+				self.0[0].max(other.0[0]),
+				self.0[1].max(other.0[1]),
+				self.0[2].max(other.0[2]),
+			)
+		}
+	}
+
+	/// Component-wise clamp between `min` and `max`.
+	#[inline]
+	#[must_use]
+	pub fn clamp(self, min: Self, max: Self) -> Self {
+		self.max(min).min(max)
+	}
+
+	/// Returns `true` if all three components are finite.
+	#[inline]
+	#[must_use]
+	pub fn is_finite(self) -> bool {
+		let a = self.to_array();
+		a[0].is_finite() && a[1].is_finite() && a[2].is_finite()
+	}
+}
+
+impl Add for Vec3A {
+	type Output = Self;
+	#[inline]
+	fn add(self, rhs: Self) -> Self {
+		#[cfg(feature = "wide_simd")]
+		{
+			Self(self.0 + rhs.0)
+		}
+		#[cfg(not(feature = "wide_simd"))]
+		{
+			Self::new(self.0[0] + rhs.0[0], self.0[1] + rhs.0[1], self.0[2] + rhs.0[2])
+		}
+	}
+}
+
+impl AddAssign for Vec3A {
+	#[inline]
+	fn add_assign(&mut self, rhs: Self) {
+		*self = *self + rhs;
+	}
+}
+
+impl Sub for Vec3A {
+	type Output = Self;
+	#[inline]
+	fn sub(self, rhs: Self) -> Self {
+		#[cfg(feature = "wide_simd")]
+		{
+			Self(self.0 - rhs.0)
+		}
+		#[cfg(not(feature = "wide_simd"))]
+		{
+			Self::new(self.0[0] - rhs.0[0], self.0[1] - rhs.0[1], self.0[2] - rhs.0[2])
+		}
+	}
+}
+
+impl SubAssign for Vec3A {
+	#[inline]
+	fn sub_assign(&mut self, rhs: Self) {
+		*self = *self - rhs;
+	}
+}
+
+impl Mul for Vec3A {
+	type Output = Self;
+	#[inline]
+	fn mul(self, rhs: Self) -> Self {
+		#[cfg(feature = "wide_simd")]
+		{
+			Self(self.0 * rhs.0)
+		}
+		#[cfg(not(feature = "wide_simd"))]
+		{
+			Self::new(self.0[0] * rhs.0[0], self.0[1] * rhs.0[1], self.0[2] * rhs.0[2])
+		}
+	}
+}
+
+impl MulAssign for Vec3A {
+	#[inline]
+	fn mul_assign(&mut self, rhs: Self) {
+		*self = *self * rhs;
+	}
+}
+
+impl Mul<f32> for Vec3A {
+	type Output = Self;
+	#[inline]
+	fn mul(self, rhs: f32) -> Self {
+		#[cfg(feature = "wide_simd")]
+		{
+			Self(self.0 * wide::f32x4::splat(rhs))
+		}
+		#[cfg(not(feature = "wide_simd"))]
+		{
+			Self::new(self.0[0] * rhs, self.0[1] * rhs, self.0[2] * rhs)
+		}
+	}
+}
+
+impl Mul<Vec3A> for f32 {
+	type Output = Vec3A;
+	#[inline]
+	fn mul(self, rhs: Vec3A) -> Vec3A {
+		rhs * self
+	}
+}
+
+impl MulAssign<f32> for Vec3A {
+	#[inline]
+	fn mul_assign(&mut self, rhs: f32) {
+		*self = *self * rhs;
+	}
+}
+
+impl Div<f32> for Vec3A {
+	type Output = Self;
+	#[inline]
+	fn div(self, rhs: f32) -> Self {
+		#[cfg(feature = "wide_simd")]
+		{
+			let s = wide::f32x4::new([rhs, rhs, rhs, 1.0]);
+			Self(self.0 / s)
+		}
+		#[cfg(not(feature = "wide_simd"))]
+		{
+			Self::new(self.0[0] / rhs, self.0[1] / rhs, self.0[2] / rhs)
+		}
+	}
+}
+
+impl Neg for Vec3A {
+	type Output = Self;
+	#[inline]
+	fn neg(self) -> Self {
+		#[cfg(feature = "wide_simd")]
+		{
+			Self(wide::f32x4::new([-0.0, -0.0, -0.0, 0.0]).flip_signs(self.0))
+		}
+		#[cfg(not(feature = "wide_simd"))]
+		{
+			Self::new(-self.0[0], -self.0[1], -self.0[2])
+		}
 	}
 }

@@ -81,10 +81,23 @@ pub fn try_inverse_mat3(m: Mat3) -> Option<Mat3> {
 }
 
 /// Integrates a unit orientation quaternion `q` by an angular displacement vector `dtheta`
-/// (in radians) using the exact SO(3) exponential map evaluated in `f64` for minimal drift.
+/// (in radians) using a fast `f32` Taylor exponential map for small angles and `f64` SO(3)
+/// exponential map for larger angles.
 #[inline]
 #[must_use]
 pub fn integrate_quat_delta(q: Quat, dtheta: Vec3) -> Quat {
+	let angle_sq_f32 = dtheta.length_squared();
+	if !angle_sq_f32.is_finite() || angle_sq_f32 <= 1e-24 {
+		return q;
+	}
+	if angle_sq_f32 < 0.04 {
+		let half_sq = 0.25 * angle_sq_f32;
+		let half_sq2 = half_sq * half_sq;
+		let s = 0.5 * (1.0 - half_sq * (1.0 / 6.0) + half_sq2 * (1.0 / 120.0));
+		let c = 1.0 - half_sq * 0.5 + half_sq2 * (1.0 / 24.0);
+		let dq = Quat::from_xyzw(dtheta.x * s, dtheta.y * s, dtheta.z * s, c);
+		return try_normalize_quat(dq * q).unwrap_or(q);
+	}
 	let d = dtheta.as_dvec3();
 	let angle_sq = d.length_squared();
 	if !angle_sq.is_finite() || angle_sq <= 1e-24 {

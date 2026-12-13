@@ -577,6 +577,8 @@ fn run_baryon_head_to_head_suite() {
 	let new_world = || {
 		let mut w = PhysicsWorld::new();
 		w.set_settings(SimulationSettings {
+			velocity_iterations: 10,
+			position_iterations: 2,
 			thread_count: 4,
 			..Default::default()
 		});

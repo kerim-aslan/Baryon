@@ -209,15 +209,13 @@ impl SolverWorkspace {
 		}
 	}
 
-	#[cfg_attr(not(feature = "parallel"), allow(unused_variables))]
-	fn prepare_island_works(
+	fn bucket_island_constraints(
 		&mut self,
 		storage: &BodyStorage,
 		islands: &[Vec<BodyHandle>],
 		manifolds: &ManifoldStore,
 		joints: &SlotMap<JointHandle, Joint>,
 		joint_handles: &[JointHandle],
-		thread_count: usize,
 	) {
 		self.active_work_count = 0;
 		self.active_constraint_count = 0;
@@ -238,7 +236,7 @@ impl SolverWorkspace {
 		for v in &mut self.island_manifold_ids[..islands.len()] {
 			v.clear();
 		}
-		for (store_idx, meta) in manifolds.meta.iter().enumerate() {
+		for (store_idx, meta) in manifolds.active_meta().iter().enumerate() {
 			if meta.is_trigger_pair {
 				continue;
 			}
@@ -303,51 +301,10 @@ impl SolverWorkspace {
 		}
 		self.active_work_count = active_count;
 		self.active_constraint_count = total_constraints;
-
-		#[cfg(feature = "parallel")]
-		if thread_count > 1 && active_count > 1 && total_constraints >= SOLVER_MULTI_ISLAND_PAR_MIN_CONSTRAINTS {
-			if active_count >= thread_count * 2 {
-				let chunk = active_count.div_ceil(thread_count * 2).max(1);
-				self.works[..active_count]
-					.par_chunks_mut(chunk)
-					.zip(self.island_manifold_ids[..active_count].par_chunks_mut(chunk))
-					.zip(self.island_joint_ids[..active_count].par_chunks(chunk))
-					.for_each(|((w_batch, m_batch), j_batch)| {
-						for ((work, ms_ids), js_ids) in w_batch.iter_mut().zip(m_batch.iter_mut()).zip(j_batch.iter()) {
-							Self::prepare_single_island_work(work, ms_ids, js_ids, storage, manifolds, joints, 1);
-						}
-					});
-			} else {
-				let inner_threads = thread_count.div_ceil(active_count);
-				self.works[..active_count]
-					.par_iter_mut()
-					.zip(self.island_manifold_ids[..active_count].par_iter_mut())
-					.zip(self.island_joint_ids[..active_count].par_iter())
-					.for_each(|((work, ms_ids), js_ids)| {
-						Self::prepare_single_island_work(
-							work,
-							ms_ids,
-							js_ids,
-							storage,
-							manifolds,
-							joints,
-							inner_threads,
-						);
-					});
-			}
-			return;
-		}
-
-		for ((work, ms_ids), js_ids) in self.works[..active_count]
-			.iter_mut()
-			.zip(self.island_manifold_ids[..active_count].iter_mut())
-			.zip(self.island_joint_ids[..active_count].iter())
-		{
-			Self::prepare_single_island_work(work, ms_ids, js_ids, storage, manifolds, joints, thread_count);
-		}
 	}
 
 	#[allow(clippy::too_many_arguments)]
+	#[cfg_attr(not(feature = "parallel"), allow(unused_variables))]
 	pub(crate) fn solve_velocities(
 		&mut self,
 		storage: &mut BodyStorage,
@@ -362,44 +319,118 @@ impl SolverWorkspace {
 		out_impulse_events: &mut Vec<ContactImpulseEvent>,
 	) {
 		let t_prep0 = Instant::now();
-		self.prepare_island_works(storage, islands, manifolds, joints, joint_handles, thread_count);
+		self.bucket_island_constraints(storage, islands, manifolds, joints, joint_handles);
 		self.last_profile.prepare_ms += t_prep0.elapsed().as_secs_f64() * 1000.0;
 		if self.active_work_count == 0 {
 			return;
 		}
 
 		let t_vel0 = Instant::now();
-		let active_works = &mut self.works[..self.active_work_count];
-		let store_slice = manifolds.as_slice();
-		#[cfg(feature = "parallel")]
-		let parallel_islands = thread_count > 1
-			&& active_works.len() > 1
-			&& self.active_constraint_count >= SOLVER_MULTI_ISLAND_PAR_MIN_CONSTRAINTS;
-		#[cfg(feature = "parallel")]
-		if parallel_islands {
-			if active_works.len() >= thread_count * 2 {
-				let chunk = active_works.len().div_ceil(thread_count * 2).max(1);
-				active_works.par_chunks_mut(chunk).for_each(|batch| {
-					for work in batch {
-						solve_single_island_velocities(work, store_slice, delta_time, velocity_iterations, 1);
+		let active_count = self.active_work_count;
+		let active_works = &mut self.works[..active_count];
+		let m_ids = &mut self.island_manifold_ids[..active_count];
+		let j_ids = &self.island_joint_ids[..active_count];
+		let parallel_islands;
+		{
+			let manifolds_ref: &ManifoldStore = manifolds;
+			let store_slice = manifolds_ref.as_slice();
+			let joints_ref: &SlotMap<JointHandle, Joint> = joints;
+			#[cfg(feature = "parallel")]
+			{
+				parallel_islands = thread_count > 1
+					&& active_works.len() > 1
+					&& self.active_constraint_count >= SOLVER_MULTI_ISLAND_PAR_MIN_CONSTRAINTS;
+				if parallel_islands {
+					if active_works.len() >= thread_count * 2 {
+						let chunk = active_works.len().div_ceil(thread_count * 2).max(1);
+						active_works
+							.par_chunks_mut(chunk)
+							.zip(m_ids.par_chunks_mut(chunk))
+							.zip(j_ids.par_chunks(chunk))
+							.for_each(|((w_batch, m_batch), j_batch)| {
+								for ((work, ms_ids), js_ids) in
+									w_batch.iter_mut().zip(m_batch.iter_mut()).zip(j_batch.iter())
+								{
+									Self::prepare_single_island_work(
+										work,
+										ms_ids,
+										js_ids,
+										storage,
+										manifolds_ref,
+										joints_ref,
+										1,
+									);
+									solve_single_island_velocities(
+										work,
+										store_slice,
+										delta_time,
+										velocity_iterations,
+										1,
+									);
+								}
+							});
+					} else {
+						let inner_threads = thread_count.div_ceil(active_count);
+						active_works
+							.par_iter_mut()
+							.zip(m_ids.par_iter_mut())
+							.zip(j_ids.par_iter())
+							.for_each(|((work, ms_ids), js_ids)| {
+								Self::prepare_single_island_work(
+									work,
+									ms_ids,
+									js_ids,
+									storage,
+									manifolds_ref,
+									joints_ref,
+									inner_threads,
+								);
+								solve_single_island_velocities(
+									work,
+									store_slice,
+									delta_time,
+									velocity_iterations,
+									inner_threads,
+								);
+							});
 					}
-				});
-			} else {
-				let inner_threads = thread_count.div_ceil(active_works.len());
-				active_works.par_iter_mut().for_each(|work| {
-					solve_single_island_velocities(work, store_slice, delta_time, velocity_iterations, inner_threads);
-				});
+				} else {
+					for ((work, ms_ids), js_ids) in active_works.iter_mut().zip(m_ids.iter_mut()).zip(j_ids.iter()) {
+						Self::prepare_single_island_work(
+							work,
+							ms_ids,
+							js_ids,
+							storage,
+							manifolds_ref,
+							joints_ref,
+							thread_count,
+						);
+						solve_single_island_velocities(
+							work,
+							store_slice,
+							delta_time,
+							velocity_iterations,
+							thread_count,
+						);
+					}
+				}
 			}
-		} else {
-			for work in active_works.iter_mut() {
-				solve_single_island_velocities(work, store_slice, delta_time, velocity_iterations, thread_count);
+			#[cfg(not(feature = "parallel"))]
+			{
+				parallel_islands = false;
+				for ((work, ms_ids), js_ids) in active_works.iter_mut().zip(m_ids.iter_mut()).zip(j_ids.iter()) {
+					Self::prepare_single_island_work(
+						work,
+						ms_ids,
+						js_ids,
+						storage,
+						manifolds_ref,
+						joints_ref,
+						thread_count,
+					);
+					solve_single_island_velocities(work, store_slice, delta_time, velocity_iterations, thread_count);
+				}
 			}
-		}
-		#[cfg(not(feature = "parallel"))]
-		let parallel_islands = false;
-		#[cfg(not(feature = "parallel"))]
-		for work in active_works.iter_mut() {
-			solve_single_island_velocities(work, store_slice, delta_time, velocity_iterations, thread_count);
 		}
 		self.last_profile.velocity_solve_ms += t_vel0.elapsed().as_secs_f64() * 1000.0;
 
@@ -518,6 +549,9 @@ impl SolverWorkspace {
 
 		let t_wb0 = Instant::now();
 		for work in active_works.iter() {
+			if !work.ngs_modified {
+				continue;
+			}
 			for (sb, &(_, d)) in work.bodies.iter().zip(work.body_sources.iter()) {
 				if sb.is_dynamic {
 					storage.poses[d] = sb.pose;

@@ -9,7 +9,8 @@ mod speculative;
 mod terrain_compound;
 
 pub(crate) use broadphase::{
-	BroadphaseConfig, BroadphaseWorkspace, sync_bvh_for_queries, sync_bvh_for_queries_readonly, sync_dirty_bodies,
+	BroadphaseConfig, BroadphaseWorkspace, collect_broadphase_pairs, prepare_broadphase_dynamic,
+	refresh_broadphase_ccd_bodies, sync_bvh_for_queries, sync_bvh_for_queries_readonly, sync_dirty_bodies,
 	update_broadphase,
 };
 pub(crate) use ccd::{CcdUpdate, apply_ccd_pass_candidates, collect_ccd_candidates};
@@ -150,18 +151,27 @@ pub(crate) fn step_collision_detection(
 
 		#[cfg(feature = "parallel")]
 		if thread_count > 1 && pairs.len() >= 128 {
-			slots_buf.par_extend(pairs.par_iter().filter_map(|&pair| {
-				let slot = run_pair(pair);
-				if slot.manifold.is_some()
-					|| slot.wake_a.is_some()
-					|| slot.wake_b.is_some()
-					|| old_manifolds.get(&pair).is_some()
-				{
-					Some(slot)
-				} else {
-					None
-				}
-			}));
+			let chunk = pairs.len().div_ceil(thread_count * 4).clamp(16, 128);
+			let chunks: Vec<Vec<PairContactSlot>> = pairs
+				.par_chunks(chunk)
+				.map(|slice| {
+					let mut local = Vec::with_capacity(slice.len());
+					for &pair in slice {
+						let slot = run_pair(pair);
+						if slot.manifold.is_some()
+							|| slot.wake_a.is_some()
+							|| slot.wake_b.is_some()
+							|| old_manifolds.get(&pair).is_some()
+						{
+							local.push(slot);
+						}
+					}
+					local
+				})
+				.collect();
+			for local in chunks {
+				slots_buf.extend(local);
+			}
 		} else {
 			slots_buf.extend(pairs.iter().filter_map(|&pair| {
 				let slot = run_pair(pair);
@@ -227,8 +237,17 @@ pub(crate) fn step_collision_detection(
 		}
 	}
 
+	if manifolds.has_sleeping() {
+		for (d, &h) in storage.handles.iter().enumerate() {
+			let st = &storage.states[d];
+			if st.body_type != BodyType::Static && !st.is_sleeping() {
+				manifolds.promote_sleeping_for_body(h);
+			}
+		}
+	}
+
 	let mut i = 0usize;
-	while i < manifolds.meta.len() {
+	while i < manifolds.active_len() {
 		let meta = manifolds.meta[i];
 		if meta.stamp == stamp {
 			i += 1;
@@ -237,14 +256,19 @@ pub(crate) fn step_collision_detection(
 		let keep = storage
 			.dense_index(meta.body_a)
 			.zip(storage.dense_index(meta.body_b))
-			.is_some_and(|(da, db)| {
+			.map(|(da, db)| {
 				let sa = &storage.states[da];
 				let sb = &storage.states[db];
-				(sa.body_type == BodyType::Static || sa.is_sleeping())
-					&& (sb.body_type == BodyType::Static || sb.is_sleeping())
+				let static_or_sleeping_a = sa.body_type == BodyType::Static || sa.is_sleeping();
+				let static_or_sleeping_b = sb.body_type == BodyType::Static || sb.is_sleeping();
+				(
+					static_or_sleeping_a && static_or_sleeping_b,
+					sa.body_type != BodyType::Static,
+					sb.body_type != BodyType::Static,
+				)
 			});
-		if keep {
-			i += 1;
+		if let Some((true, track_a, track_b)) = keep {
+			manifolds.demote_to_sleeping(i, track_a, track_b);
 		} else {
 			let (removed, _) = manifolds.remove_by_index(i);
 			exits_buf.push((removed.key, removed.body_a, removed.body_b, removed.is_trigger_pair));

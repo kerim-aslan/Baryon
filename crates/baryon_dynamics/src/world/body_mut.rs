@@ -104,7 +104,8 @@ pub struct BodyMut<'a> {
 	pub(super) handle: BodyHandle,
 	pub(super) dense: usize,
 	pub(super) storage: &'a mut BodyStorage,
-	pub(super) bvh: &'a mut DynamicBvh<BodyHandle>,
+	pub(super) static_bvh: &'a mut DynamicBvh<BodyHandle>,
+	pub(super) dynamic_bvh: &'a mut DynamicBvh<BodyHandle>,
 	pub(super) manifolds: &'a ManifoldStore,
 	pub(super) joints: &'a SlotMap<JointHandle, Joint>,
 	pub(super) body_to_joints: &'a SecondaryMap<BodyHandle, Vec<JointHandle>>,
@@ -175,59 +176,76 @@ impl<'a> BodyMut<'a> {
 
 	fn wake_neighbors(&mut self) {
 		let mut to_wake = vec![self.handle];
-		if let Some(node_idx) = self.storage.colliders[self.dense].tree_node
-			&& let Some(old_aabb) = self.bvh.node_aabb(node_idx)
-		{
-			let query = old_aabb.expanded(Vec3::splat(0.05));
-			self.bvh.query_aabb(&query, |other| {
-				if other != self.handle {
-					to_wake.push(other);
+		let is_static = self.storage.states[self.dense].body_type == BodyType::Static;
+		if let Some(node_idx) = self.storage.colliders[self.dense].tree_node {
+			let old_aabb = if is_static {
+				self.static_bvh.node_aabb(node_idx)
+			} else {
+				self.dynamic_bvh.node_aabb(node_idx)
+			};
+			if let Some(old_aabb) = old_aabb {
+				let query = old_aabb.expanded(Vec3::splat(0.05));
+				if !self.dynamic_bvh.is_empty() {
+					self.dynamic_bvh.query_aabb(&query, |other| {
+						if other != self.handle {
+							to_wake.push(other);
+						}
+					});
 				}
-			});
+			}
 		}
 		wake_dynamic_island_from_seeds(self.storage, self.manifolds, self.joints, self.body_to_joints, to_wake);
 	}
 
 	fn sync_bvh_and_wake_neighbors(&mut self) {
 		let old_node = self.storage.colliders[self.dense].tree_node;
+		let is_static = self.storage.states[self.dense].body_type == BodyType::Static;
 		let world_aabb = self.storage.colliders[self.dense].world_aabb(&self.storage.poses[self.dense]);
 		let mut to_wake = Vec::new();
-		if let Some(node_idx) = old_node
-			&& let Some(old_aabb) = self.bvh.node_aabb(node_idx)
-		{
-			let query = old_aabb.expanded(Vec3::splat(0.05));
-			self.bvh.query_aabb(&query, |other| {
+		if let Some(node_idx) = old_node {
+			let old_aabb = if is_static {
+				self.static_bvh.node_aabb(node_idx)
+			} else {
+				self.dynamic_bvh.node_aabb(node_idx)
+			};
+			if let Some(old_aabb) = old_aabb {
+				let query = old_aabb.expanded(Vec3::splat(0.05));
+				if !self.dynamic_bvh.is_empty() {
+					self.dynamic_bvh.query_aabb(&query, |other| {
+						if other != self.handle {
+							to_wake.push(other);
+						}
+					});
+				}
+			}
+		}
+		if !self.dynamic_bvh.is_empty() {
+			let new_query = world_aabb.expanded(Vec3::splat(0.05));
+			self.dynamic_bvh.query_aabb(&new_query, |other| {
 				if other != self.handle {
 					to_wake.push(other);
 				}
 			});
 		}
-		let new_query = world_aabb.expanded(Vec3::splat(0.05));
-		self.bvh.query_aabb(&new_query, |other| {
-			if other != self.handle {
-				to_wake.push(other);
-			}
-		});
 		wake_dynamic_island_from_seeds(self.storage, self.manifolds, self.joints, self.body_to_joints, to_wake);
-		let is_static = self.storage.states[self.dense].body_type == BodyType::Static;
 		let new_node = if let Some(node_idx) = old_node {
 			if is_static {
-				self.bvh.update_leaf_with_margin(
+				self.static_bvh.update_leaf_with_margin(
 					node_idx,
 					&world_aabb,
 					DynamicBvh::<BodyHandle>::STATIC_FAT_MARGIN,
 				)
 			} else {
-				self.bvh.update_leaf(node_idx, &world_aabb)
+				self.dynamic_bvh.update_leaf(node_idx, &world_aabb)
 			}
 		} else if is_static {
-			self.bvh.insert_leaf_with_margin(
+			self.static_bvh.insert_leaf_with_margin(
 				self.handle,
 				&world_aabb,
 				DynamicBvh::<BodyHandle>::STATIC_FAT_MARGIN,
 			)
 		} else {
-			self.bvh.insert_leaf(self.handle, &world_aabb)
+			self.dynamic_bvh.insert_leaf(self.handle, &world_aabb)
 		};
 		self.storage.colliders[self.dense].aabb_dirty = false;
 		self.storage.colliders[self.dense].tree_node = Some(new_node);
@@ -435,6 +453,8 @@ impl<'a> BodyMut<'a> {
 
 	/// Changes the body's [`BodyType`], recomputing inverse mass and world inertia.
 	pub fn set_body_type(&mut self, body_type: BodyType) {
+		let was_static = self.storage.states[self.dense].body_type == BodyType::Static;
+		let now_static = body_type == BodyType::Static;
 		let state = &mut self.storage.states[self.dense];
 		state.body_type = body_type;
 		if body_type != BodyType::Dynamic {
@@ -449,6 +469,27 @@ impl<'a> BodyMut<'a> {
 			self.storage.masses[self.dense].inverse_mass = if m > 0.0 { m.recip() } else { 1.0 };
 			self.wake();
 			self.update_world_inertia();
+		}
+		if was_static != now_static
+			&& let Some(node_idx) = self.storage.colliders[self.dense].tree_node
+		{
+			if was_static {
+				self.static_bvh.remove_leaf(node_idx);
+			} else {
+				self.dynamic_bvh.remove_leaf(node_idx);
+			}
+			let world_aabb = self.storage.colliders[self.dense].world_aabb(&self.storage.poses[self.dense]);
+			let new_node = if now_static {
+				self.static_bvh.insert_leaf_with_margin(
+					self.handle,
+					&world_aabb,
+					DynamicBvh::<BodyHandle>::STATIC_FAT_MARGIN,
+				)
+			} else {
+				self.dynamic_bvh.insert_leaf(self.handle, &world_aabb)
+			};
+			self.storage.colliders[self.dense].tree_node = Some(new_node);
+			self.storage.colliders[self.dense].aabb_dirty = false;
 		}
 		*self.dynamic_handles_dirty = true;
 		self.wake_neighbors();

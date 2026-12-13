@@ -4,7 +4,7 @@
 use super::joints::build_point_effective_mass_k;
 use super::types::{PcgScratch, SolverBody, apply_dir_impulse, dir_inv_mass};
 use crate::joint::{Joint, JointKind};
-use baryon_core::JointHandle;
+use baryon_core::{BodyHandle, JointHandle, MassProps};
 use baryon_math::{Mat3, Vec3, try_inverse_mat3};
 
 pub(super) fn solve_ball_socket_velocity_pcg(
@@ -354,6 +354,8 @@ pub(super) fn solve_ball_socket_position_pcg(
 	joints: &[(JointHandle, Joint)],
 	joint_indices: &[(usize, usize)],
 	bodies: &mut [SolverBody],
+	body_sources: &[(BodyHandle, usize)],
+	storage_masses: &[MassProps],
 	scratch: &mut PcgScratch,
 ) {
 	struct PcgBsNgs {
@@ -506,7 +508,7 @@ pub(super) fn solve_ball_socket_position_pcg(
 		scratch.tau_acc[item.ib] -= item.r_b.cross(li);
 	}
 	for (bi, b) in bodies.iter_mut().enumerate() {
-		b.apply_ngs(scratch.f_acc[bi], scratch.tau_acc[bi]);
+		b.apply_ngs(&storage_masses[body_sources[bi].1], scratch.f_acc[bi], scratch.tau_acc[bi]);
 	}
 }
 
@@ -514,6 +516,8 @@ pub(super) fn solve_distance_position_pcg(
 	joints: &[(JointHandle, Joint)],
 	joint_indices: &[(usize, usize)],
 	bodies: &mut [SolverBody],
+	body_sources: &[(BodyHandle, usize)],
+	storage_masses: &[MassProps],
 	scratch: &mut PcgScratch,
 ) {
 	struct PcgDistNgs {
@@ -676,7 +680,7 @@ pub(super) fn solve_distance_position_pcg(
 		scratch.tau_acc[item.ib] -= item.r_b.cross(imp);
 	}
 	for (bi, b) in bodies.iter_mut().enumerate() {
-		b.apply_ngs(scratch.f_acc[bi], scratch.tau_acc[bi]);
+		b.apply_ngs(&storage_masses[body_sources[bi].1], scratch.f_acc[bi], scratch.tau_acc[bi]);
 	}
 }
 
@@ -761,8 +765,14 @@ mod tests {
 		assert!(v_anchor1.length() < 1e-2, "anchor 0 velocity error too high: {:?}", v_anchor1);
 
 		// Position PCG reduces anchor separation strictly.
+		let body_sources = [
+			(BodyHandle::default(), 0),
+			(BodyHandle::default(), 1),
+			(BodyHandle::default(), 2),
+		];
+		let masses = [MassProps::default(); 3];
 		let err0_before = (bodies[0].pose.position - (bodies[1].pose.position + r1)).length();
-		solve_ball_socket_position_pcg(&joints, &indices, &mut bodies, &mut scratch);
+		solve_ball_socket_position_pcg(&joints, &indices, &mut bodies, &body_sources, &masses, &mut scratch);
 		let r1_after = bodies[1].pose.orientation * Vec3::new(0.0, 0.5, 0.0);
 		let err0_after = (bodies[0].pose.position - (bodies[1].pose.position + r1_after)).length();
 		assert!(err0_after < err0_before, "PCG position error did not decrease: {err0_before} -> {err0_after}");
@@ -786,8 +796,10 @@ mod tests {
 			bodies[1].linear_velocity
 		);
 
+		let body_sources = [(BodyHandle::default(), 0), (BodyHandle::default(), 1)];
+		let masses = [MassProps::default(); 2];
 		let dist_before = (bodies[1].pose.position - bodies[0].pose.position).length();
-		solve_distance_position_pcg(&joints, &indices, &mut bodies, &mut scratch);
+		solve_distance_position_pcg(&joints, &indices, &mut bodies, &body_sources, &masses, &mut scratch);
 		let dist_after = (bodies[1].pose.position - bodies[0].pose.position).length();
 		assert!((dist_after - 2.0).abs() < (dist_before - 2.0).abs());
 

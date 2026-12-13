@@ -2,14 +2,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::coloring::{COLORING_THRESHOLD, ColorBuckets, color_constraints};
-use super::contact::{NgsManifold, build_ngs_manifold, solve_ngs_manifold};
+use super::contact::{NgsManifold, build_ngs_manifold, manifold_exceeds_ngs_slop, solve_ngs_manifold};
 use super::joints::solve_joint_position_ngs;
 use super::pcg::{solve_ball_socket_position_pcg, solve_distance_position_pcg};
 use super::types::{IslandWork, SolverBody};
 use crate::joint::JointKind;
 use crate::storage::BodyStorage;
 use baryon_collision::ContactManifold;
-use baryon_core::BodyType;
+use baryon_core::{BodyHandle, BodyType, MassProps};
 use baryon_math::{Mat3, Pose};
 use bumpalo::collections::Vec as BumpVec;
 
@@ -42,11 +42,13 @@ struct NgsPosePair {
 
 #[cfg(feature = "parallel")]
 #[inline]
-fn scatter_ngs_pose_pairs(poses: &mut [Pose], manifolds: &[NgsManifold], pairs: &[NgsPosePair]) {
+fn scatter_ngs_pose_pairs(poses: &mut [Pose], manifolds: &[NgsManifold], pairs: &[NgsPosePair]) -> bool {
+	let mut any_changed = false;
 	for (nm, np) in manifolds.iter().zip(pairs.iter()) {
 		if !np.changed {
 			continue;
 		}
+		any_changed = true;
 		if nm.dyn_a {
 			poses[nm.idx_a as usize] = np.pose_a;
 		}
@@ -54,6 +56,7 @@ fn scatter_ngs_pose_pairs(poses: &mut [Pose], manifolds: &[NgsManifold], pairs: 
 			poses[nm.idx_b as usize] = np.pose_b;
 		}
 	}
+	any_changed
 }
 
 #[cfg(feature = "parallel")]
@@ -66,30 +69,33 @@ fn scatter_ngs_pairs(bodies: &mut [SolverBody], items: &[ColoredItem], ngs_pairs
 		if bodies[item.ia].is_dynamic {
 			bodies[item.ia].pose = np.pose_a;
 			bodies[item.ia].inv_inertia = np.inv_i_a;
-			bodies[item.ia].mass_props.inverse_inertia_tensor = np.inv_i_a;
 		}
 		if bodies[item.ib].is_dynamic {
 			bodies[item.ib].pose = np.pose_b;
 			bodies[item.ib].inv_inertia = np.inv_i_b;
-			bodies[item.ib].mass_props.inverse_inertia_tensor = np.inv_i_b;
 		}
 	}
 }
 
 #[inline]
-fn sync_poses_to_bodies(bodies: &mut [SolverBody], poses: &[Pose]) {
-	for (sb, &pose) in bodies.iter_mut().zip(poses.iter()) {
+fn sync_poses_to_bodies(
+	bodies: &mut [SolverBody],
+	body_sources: &[(BodyHandle, usize)],
+	storage_masses: &[MassProps],
+	poses: &[Pose],
+) {
+	for ((sb, &(_, d)), &pose) in bodies.iter_mut().zip(body_sources.iter()).zip(poses.iter()) {
 		if sb.is_dynamic && pose.orientation != sb.pose.orientation {
-			sb.mass_props
-				.update_world_inertia(pose.orientation, BodyType::Dynamic, sb.locked_axes);
-			sb.inv_inertia = sb.mass_props.inverse_inertia_tensor;
+			let mut mp = storage_masses[d];
+			mp.update_world_inertia(pose.orientation, BodyType::Dynamic, sb.locked_axes);
+			sb.inv_inertia = mp.inverse_inertia_tensor;
 		}
 		sb.pose = pose;
 	}
 }
 
 #[cfg(feature = "parallel")]
-const NGS_MULTI_ISLAND_PAR_MIN_CONSTRAINTS: usize = 64;
+const NGS_MULTI_ISLAND_PAR_MIN_CONSTRAINTS: usize = 256;
 #[cfg(feature = "parallel")]
 const NGS_BODY_SYNC_PAR_THRESHOLD: usize = 512;
 
@@ -103,9 +109,7 @@ fn sync_island_poses(work: &mut IslandWork, storage: &BodyStorage, inner_threads
 			.for_each(|(sb, &(_, d))| {
 				sb.pose = storage.poses[d];
 				if sb.is_dynamic {
-					let inv_i = storage.masses[d].inverse_inertia_tensor;
-					sb.inv_inertia = inv_i;
-					sb.mass_props.inverse_inertia_tensor = inv_i;
+					sb.inv_inertia = storage.masses[d].inverse_inertia_tensor;
 				}
 			});
 		return;
@@ -114,9 +118,7 @@ fn sync_island_poses(work: &mut IslandWork, storage: &BodyStorage, inner_threads
 	for (sb, &(_, d)) in work.bodies.iter_mut().zip(work.body_sources.iter()) {
 		sb.pose = storage.poses[d];
 		if sb.is_dynamic {
-			let inv_i = storage.masses[d].inverse_inertia_tensor;
-			sb.inv_inertia = inv_i;
-			sb.mass_props.inverse_inertia_tensor = inv_i;
+			sb.inv_inertia = storage.masses[d].inverse_inertia_tensor;
 		}
 	}
 }
@@ -132,11 +134,24 @@ pub(super) fn solve_islands_positions_ngs(
 	thread_count: usize,
 ) {
 	#[cfg(feature = "parallel")]
-	if thread_count > 1 && active_works.len() > 1 && active_constraint_count >= NGS_MULTI_ISLAND_PAR_MIN_CONSTRAINTS {
+	if thread_count > 1
+		&& active_works.len() > 1
+		&& active_constraint_count.saturating_mul(position_iterations) >= NGS_MULTI_ISLAND_PAR_MIN_CONSTRAINTS
+	{
 		if active_works.len() >= thread_count * 2 {
-			active_works.par_iter_mut().for_each(|work| {
-				sync_island_poses(work, storage, 1);
-				solve_single_island_positions_ngs(work, store_manifolds, delta_time, position_iterations, 1);
+			let chunk = active_works.len().div_ceil(thread_count).max(32);
+			active_works.par_chunks_mut(chunk).for_each(|batch| {
+				for work in batch {
+					sync_island_poses(work, storage, 1);
+					solve_single_island_positions_ngs(
+						work,
+						&storage.masses,
+						store_manifolds,
+						delta_time,
+						position_iterations,
+						1,
+					);
+				}
 			});
 		} else {
 			let inner_threads = thread_count.div_ceil(active_works.len());
@@ -144,6 +159,7 @@ pub(super) fn solve_islands_positions_ngs(
 				sync_island_poses(work, storage, inner_threads);
 				solve_single_island_positions_ngs(
 					work,
+					&storage.masses,
 					store_manifolds,
 					delta_time,
 					position_iterations,
@@ -156,7 +172,14 @@ pub(super) fn solve_islands_positions_ngs(
 
 	for work in active_works.iter_mut() {
 		sync_island_poses(work, storage, thread_count);
-		solve_single_island_positions_ngs(work, store_manifolds, delta_time, position_iterations, thread_count);
+		solve_single_island_positions_ngs(
+			work,
+			&storage.masses,
+			store_manifolds,
+			delta_time,
+			position_iterations,
+			thread_count,
+		);
 	}
 }
 
@@ -164,11 +187,13 @@ pub(super) fn solve_islands_positions_ngs(
 #[cfg_attr(not(feature = "parallel"), allow(unused_variables))]
 pub(super) fn solve_single_island_positions_ngs(
 	work: &mut IslandWork,
+	storage_masses: &[MassProps],
 	store_manifolds: &[ContactManifold],
 	delta_time: f32,
 	position_iterations: usize,
 	thread_count: usize,
 ) {
+	work.ngs_modified = false;
 	work.last_ngs_coloring_ms = 0.0;
 	work.last_ngs_color_buckets = 0;
 	if delta_time <= 0.0
@@ -177,6 +202,17 @@ pub(super) fn solve_single_island_positions_ngs(
 	{
 		return;
 	}
+
+	if work.joints.is_empty() {
+		let any_exceeds_slop = work.manifold_store_indices.iter().enumerate().any(|(m_idx, &si)| {
+			let (ia, ib) = work.manifold_indices[m_idx];
+			ia != ib && manifold_exceeds_ngs_slop(&store_manifolds[si], &work.bodies[ia], &work.bodies[ib])
+		});
+		if !any_exceeds_slop {
+			return;
+		}
+	}
+	work.ngs_modified = true;
 
 	let mut bump = core::mem::take(&mut work.scratch_bump);
 	bump.reset();
@@ -345,6 +381,7 @@ pub(super) fn solve_single_island_positions_ngs(
 			.map(|c| c.ranges.as_slice());
 
 		for iter in 0..position_iterations {
+			let mut iter_changed = false;
 			if !ngs_manifolds.is_empty() {
 				if let Some(ranges) = contact_ranges {
 					for &(start, end) in ranges {
@@ -369,30 +406,49 @@ pub(super) fn solve_single_island_positions_ngs(
 										};
 									}
 								});
-							scatter_ngs_pose_pairs(&mut poses, &ngs_manifolds[start..end], &ngs_pose_pairs[..len]);
+							iter_changed |=
+								scatter_ngs_pose_pairs(&mut poses, &ngs_manifolds[start..end], &ngs_pose_pairs[..len]);
 							continue;
 						}
 						for nm in &ngs_manifolds[start..end] {
-							solve_ngs_manifold(nm, &mut poses, &inv_inertias);
+							iter_changed |= solve_ngs_manifold(nm, &mut poses, &inv_inertias);
 						}
 					}
 				} else {
 					for nm in &ngs_manifolds {
-						solve_ngs_manifold(nm, &mut poses, &inv_inertias);
+						iter_changed |= solve_ngs_manifold(nm, &mut poses, &inv_inertias);
 					}
 				}
 			}
 
+			if !has_joints && !iter_changed {
+				break;
+			}
+
 			if has_joints {
 				if !ngs_manifolds.is_empty() {
-					sync_poses_to_bodies(&mut work.bodies, &poses);
+					sync_poses_to_bodies(&mut work.bodies, &work.body_sources, storage_masses, &poses);
 				}
 
 				if use_bs_pcg && let Some(ref mut pcg_scratch) = scratch {
-					solve_ball_socket_position_pcg(&work.joints, &work.joint_indices, &mut work.bodies, pcg_scratch);
+					solve_ball_socket_position_pcg(
+						&work.joints,
+						&work.joint_indices,
+						&mut work.bodies,
+						&work.body_sources,
+						storage_masses,
+						pcg_scratch,
+					);
 				}
 				if use_dist_pcg && let Some(ref mut pcg_scratch) = scratch {
-					solve_distance_position_pcg(&work.joints, &work.joint_indices, &mut work.bodies, pcg_scratch);
+					solve_distance_position_pcg(
+						&work.joints,
+						&work.joint_indices,
+						&mut work.bodies,
+						&work.body_sources,
+						storage_masses,
+						pcg_scratch,
+					);
 				}
 
 				if let Some((ref colors, ref items)) = joint_colored {
@@ -407,6 +463,7 @@ pub(super) fn solve_single_island_positions_ngs(
 							let chunk = len.div_ceil(thread_count.max(1)).max(MIN_RAYON_CHUNK_SIZE);
 							let bodies_ref = &work.bodies;
 							let joints_ref = &work.joints;
+							let sources_ref = &work.body_sources;
 							items[start..end]
 								.par_chunks(chunk)
 								.zip(pairs[..len].par_chunks_mut(chunk))
@@ -424,6 +481,8 @@ pub(super) fn solve_single_island_positions_ngs(
 											item.ia,
 											item.ib,
 											bodies_ref,
+											&storage_masses[sources_ref[item.ia].1],
+											&storage_masses[sources_ref[item.ib].1],
 											&mut np,
 										);
 										*out_np = np;
@@ -433,13 +492,27 @@ pub(super) fn solve_single_island_positions_ngs(
 							continue;
 						}
 						for item in &items[start..end] {
-							solve_joint_position_ngs(&work.joints[item.idx].1, &mut work.bodies, item.ia, item.ib);
+							solve_joint_position_ngs(
+								&work.joints[item.idx].1,
+								&mut work.bodies,
+								&work.body_sources,
+								storage_masses,
+								item.ia,
+								item.ib,
+							);
 						}
 					}
 				} else {
 					for &j_idx in &non_pcg_indices {
 						let (ia, ib) = work.joint_indices[j_idx];
-						solve_joint_position_ngs(&work.joints[j_idx].1, &mut work.bodies, ia, ib);
+						solve_joint_position_ngs(
+							&work.joints[j_idx].1,
+							&mut work.bodies,
+							&work.body_sources,
+							storage_masses,
+							ia,
+							ib,
+						);
 					}
 				}
 
@@ -453,7 +526,7 @@ pub(super) fn solve_single_island_positions_ngs(
 		}
 
 		if !has_joints && !ngs_manifolds.is_empty() {
-			sync_poses_to_bodies(&mut work.bodies, &poses);
+			sync_poses_to_bodies(&mut work.bodies, &work.body_sources, storage_masses, &poses);
 		}
 
 		#[cfg(feature = "parallel")]
@@ -477,13 +550,14 @@ mod tests {
 	use baryon_core::{BodyHandle, BodyState, BodyType, MassProps, Material, Motion};
 	use baryon_math::{Pose, Vec3};
 
-	fn make_work_with_penetration(pen: f32) -> (IslandWork, Vec<ContactManifold>) {
+	fn make_work_with_penetration(pen: f32) -> (IslandWork, Vec<ContactManifold>, Vec<MassProps>) {
 		let mut work = IslandWork::default();
+		let mp = MassProps::default();
 		let dyn_body = SolverBody::from_components(
 			BodyHandle::default(),
 			&Pose::from_position(Vec3::new(0.0, 1.0 - pen, 0.0)),
 			&Motion::default(),
-			&MassProps::default(),
+			&mp,
 			&Material::default(),
 			&BodyState::default(),
 		);
@@ -491,7 +565,7 @@ mod tests {
 			BodyHandle::default(),
 			&Pose::IDENTITY,
 			&Motion::default(),
-			&MassProps::default(),
+			&mp,
 			&Material::default(),
 			&BodyState {
 				body_type: BodyType::Static,
@@ -500,6 +574,8 @@ mod tests {
 		);
 		work.bodies.push(dyn_body);
 		work.bodies.push(static_body);
+		work.body_sources.push((BodyHandle::default(), 0));
+		work.body_sources.push((BodyHandle::default(), 1));
 		work.manifold_indices.push((0, 1));
 		work.manifold_store_indices.push(0);
 
@@ -514,17 +590,17 @@ mod tests {
 			penetration: pen,
 			..Default::default()
 		});
-		(work, vec![m])
+		(work, vec![m], vec![mp, mp])
 	}
 
 	#[test]
 	fn island_ngs_reduces_penetration_and_is_deterministic_across_threads() {
-		let (mut w1, manifolds) = make_work_with_penetration(0.15);
-		let (mut w4, _) = make_work_with_penetration(0.15);
+		let (mut w1, manifolds, masses) = make_work_with_penetration(0.15);
+		let (mut w4, _, _) = make_work_with_penetration(0.15);
 		let y_before = w1.bodies[0].pose.position.y;
 
-		solve_single_island_positions_ngs(&mut w1, &manifolds, 1.0 / 60.0, 6, 1);
-		solve_single_island_positions_ngs(&mut w4, &manifolds, 1.0 / 60.0, 6, 4);
+		solve_single_island_positions_ngs(&mut w1, &masses, &manifolds, 1.0 / 60.0, 6, 1);
+		solve_single_island_positions_ngs(&mut w4, &masses, &manifolds, 1.0 / 60.0, 6, 4);
 
 		assert!(w1.bodies[0].pose.position.y > y_before + 0.05, "NGS must push penetrating box up");
 		assert!(w1.bodies[0].pose.position.is_finite());
@@ -535,22 +611,22 @@ mod tests {
 	#[test]
 	fn island_ngs_early_outs_within_slop_without_modifying_pose_or_inertia() {
 		let pen = baryon_core::PhysicsConstants::LINEAR_SLOP * 0.5;
-		let (mut work, manifolds) = make_work_with_penetration(pen);
+		let (mut work, manifolds, masses) = make_work_with_penetration(pen);
 		let pose_before = work.bodies[0].pose;
 		let inv_i_before = work.bodies[0].inv_inertia;
-		let mp_inv_i_before = work.bodies[0].mass_props.inverse_inertia_tensor;
 
-		solve_single_island_positions_ngs(&mut work, &manifolds, 1.0 / 60.0, 4, 1);
+		solve_single_island_positions_ngs(&mut work, &masses, &manifolds, 1.0 / 60.0, 4, 1);
 
 		assert_eq!(work.bodies[0].pose, pose_before);
 		assert_eq!(work.bodies[0].inv_inertia, inv_i_before);
-		assert_eq!(work.bodies[0].mass_props.inverse_inertia_tensor, mp_inv_i_before);
 	}
 
-	fn make_dyn_dyn_4contact_work(pen: f32) -> (IslandWork, Vec<ContactManifold>) {
+	fn make_dyn_dyn_4contact_work(pen: f32) -> (IslandWork, Vec<ContactManifold>, Vec<MassProps>) {
 		let mut work = IslandWork::default();
-		let mut mp = MassProps::default();
-		mp.inverse_local_inertia_tensor = Mat3::from_diagonal(Vec3::new(1.0, 2.0, 3.0));
+		let mut mp = MassProps {
+			inverse_local_inertia_tensor: Mat3::from_diagonal(Vec3::new(1.0, 2.0, 3.0)),
+			..MassProps::default()
+		};
 		mp.update_world_inertia(baryon_math::Quat::IDENTITY, BodyType::Dynamic, baryon_core::LockAxis::empty());
 
 		let body_a = SolverBody::from_components(
@@ -571,6 +647,8 @@ mod tests {
 		);
 		work.bodies.push(body_a);
 		work.bodies.push(body_b);
+		work.body_sources.push((BodyHandle::default(), 0));
+		work.body_sources.push((BodyHandle::default(), 1));
 		work.manifold_indices.push((0, 1));
 		work.manifold_store_indices.push(0);
 
@@ -593,17 +671,17 @@ mod tests {
 				..Default::default()
 			});
 		}
-		(work, vec![m])
+		(work, vec![m], vec![mp, mp])
 	}
 
 	#[test]
 	fn island_ngs_dyn_dyn_4contact_updates_inertia_and_is_deterministic() {
-		let (mut w1, manifolds) = make_dyn_dyn_4contact_work(0.12);
-		let (mut w4, _) = make_dyn_dyn_4contact_work(0.12);
+		let (mut w1, manifolds, masses) = make_dyn_dyn_4contact_work(0.12);
+		let (mut w4, _, _) = make_dyn_dyn_4contact_work(0.12);
 
 		let sep_before = w1.bodies[0].pose.position.y - w1.bodies[1].pose.position.y;
-		solve_single_island_positions_ngs(&mut w1, &manifolds, 1.0 / 60.0, 4, 1);
-		solve_single_island_positions_ngs(&mut w4, &manifolds, 1.0 / 60.0, 4, 4);
+		solve_single_island_positions_ngs(&mut w1, &masses, &manifolds, 1.0 / 60.0, 4, 1);
+		solve_single_island_positions_ngs(&mut w4, &masses, &manifolds, 1.0 / 60.0, 4, 4);
 
 		let sep_after = w1.bodies[0].pose.position.y - w1.bodies[1].pose.position.y;
 		assert!(sep_after > sep_before + 0.02, "NGS must separate dynamic bodies");
@@ -618,11 +696,29 @@ mod tests {
 			w4.bodies[1].pose.orientation.to_array()
 		);
 
-		for sb in &w1.bodies {
-			assert_eq!(sb.inv_inertia, sb.mass_props.inverse_inertia_tensor);
-			let mut expected = sb.mass_props;
+		for (sb, &(_, d)) in w1.bodies.iter().zip(w1.body_sources.iter()) {
+			let mut expected = masses[d];
 			expected.update_world_inertia(sb.pose.orientation, BodyType::Dynamic, sb.locked_axes);
 			assert_eq!(sb.inv_inertia, expected.inverse_inertia_tensor);
 		}
+	}
+
+	#[test]
+	fn island_ngs_skips_when_all_contacts_within_slop_and_runs_above_slop() {
+		let within_slop = baryon_core::PhysicsConstants::LINEAR_SLOP * 0.5;
+		let (mut work_skip, manifolds_skip, masses_skip) = make_dyn_dyn_4contact_work(within_slop);
+		let poses_before = [work_skip.bodies[0].pose, work_skip.bodies[1].pose];
+		solve_single_island_positions_ngs(&mut work_skip, &masses_skip, &manifolds_skip, 1.0 / 60.0, 4, 1);
+		assert!(!work_skip.ngs_modified, "island within LINEAR_SLOP must skip NGS");
+		assert_eq!(work_skip.bodies[0].pose, poses_before[0]);
+		assert_eq!(work_skip.bodies[1].pose, poses_before[1]);
+
+		let above_slop = baryon_core::PhysicsConstants::LINEAR_SLOP + 0.02;
+		let (mut work_run, manifolds_run, masses_run) = make_dyn_dyn_4contact_work(above_slop);
+		let sep_before = work_run.bodies[0].pose.position.y - work_run.bodies[1].pose.position.y;
+		solve_single_island_positions_ngs(&mut work_run, &masses_run, &manifolds_run, 1.0 / 60.0, 4, 1);
+		assert!(work_run.ngs_modified, "island exceeding LINEAR_SLOP must run NGS");
+		let sep_after = work_run.bodies[0].pose.position.y - work_run.bodies[1].pose.position.y;
+		assert!(sep_after > sep_before + 0.005);
 	}
 }

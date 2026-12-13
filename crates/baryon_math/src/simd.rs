@@ -8,9 +8,167 @@
 //! backing representation to [`wide::f32x4`] for explicit portable SIMD instructions.
 
 use crate::Vec3;
-use core::ops::{Add, AddAssign, Div, Mul, MulAssign, Neg, Sub, SubAssign};
+use core::ops::{Add, AddAssign, BitAnd, BitOr, Div, Mul, MulAssign, Neg, Not, Sub, SubAssign};
 #[cfg(feature = "wide_simd")]
-use wide::{CmpGe, CmpGt, CmpLe, CmpLt};
+use wide::{CmpGe, CmpGt, CmpLe, CmpLt, CmpNe};
+
+/// Four-lane SIMD boolean mask produced by [`F32x4`] comparisons.
+#[derive(Copy, Clone, Debug)]
+#[repr(C, align(16))]
+pub struct Mask32x4(
+	#[cfg(feature = "wide_simd")] wide::f32x4,
+	#[cfg(not(feature = "wide_simd"))] [bool; 4],
+);
+
+impl PartialEq for Mask32x4 {
+	#[inline]
+	fn eq(&self, other: &Self) -> bool {
+		self.bitmask() == other.bitmask()
+	}
+}
+
+impl Eq for Mask32x4 {}
+
+impl Default for Mask32x4 {
+	#[inline]
+	fn default() -> Self {
+		Self::FALSE
+	}
+}
+
+impl Mask32x4 {
+	/// Mask with all four lanes `false`.
+	pub const FALSE: Self = {
+		#[cfg(feature = "wide_simd")]
+		{
+			Self(wide::f32x4::new([0.0, 0.0, 0.0, 0.0]))
+		}
+		#[cfg(not(feature = "wide_simd"))]
+		{
+			Self([false; 4])
+		}
+	};
+
+	/// Mask with all four lanes `true`.
+	pub const TRUE: Self = {
+		#[cfg(feature = "wide_simd")]
+		{
+			Self(wide::f32x4::new([f32::from_bits(u32::MAX); 4]))
+		}
+		#[cfg(not(feature = "wide_simd"))]
+		{
+			Self([true; 4])
+		}
+	};
+
+	/// Constructs a mask from four booleans.
+	#[inline]
+	#[must_use]
+	pub const fn from_bools(b: [bool; 4]) -> Self {
+		#[cfg(feature = "wide_simd")]
+		{
+			Self(wide::f32x4::new([
+				f32::from_bits((b[0] as u32).wrapping_neg()),
+				f32::from_bits((b[1] as u32).wrapping_neg()),
+				f32::from_bits((b[2] as u32).wrapping_neg()),
+				f32::from_bits((b[3] as u32).wrapping_neg()),
+			]))
+		}
+		#[cfg(not(feature = "wide_simd"))]
+		{
+			Self(b)
+		}
+	}
+
+	/// Extracts the 4-bit lane mask (`bit i` corresponds to lane `i`).
+	#[inline]
+	#[must_use]
+	pub fn bitmask(self) -> u8 {
+		#[cfg(feature = "wide_simd")]
+		{
+			(self.0.move_mask() & 0x0F) as u8
+		}
+		#[cfg(not(feature = "wide_simd"))]
+		{
+			u8::from(self.0[0])
+				| (u8::from(self.0[1]) << 1)
+				| (u8::from(self.0[2]) << 2)
+				| (u8::from(self.0[3]) << 3)
+		}
+	}
+
+	/// Returns `true` if any lane is `true`.
+	#[inline]
+	#[must_use]
+	pub fn any(self) -> bool {
+		self.bitmask() != 0
+	}
+
+	/// Returns `true` if all four lanes are `true`.
+	#[inline]
+	#[must_use]
+	pub fn all(self) -> bool {
+		self.bitmask() == 0x0F
+	}
+}
+
+impl BitAnd for Mask32x4 {
+	type Output = Self;
+
+	#[inline]
+	fn bitand(self, rhs: Self) -> Self {
+		#[cfg(feature = "wide_simd")]
+		{
+			Self(self.0 & rhs.0)
+		}
+		#[cfg(not(feature = "wide_simd"))]
+		{
+			Self([
+				self.0[0] & rhs.0[0],
+				self.0[1] & rhs.0[1],
+				self.0[2] & rhs.0[2],
+				self.0[3] & rhs.0[3],
+			])
+		}
+	}
+}
+
+impl BitOr for Mask32x4 {
+	type Output = Self;
+
+	#[inline]
+	fn bitor(self, rhs: Self) -> Self {
+		#[cfg(feature = "wide_simd")]
+		{
+			Self(self.0 | rhs.0)
+		}
+		#[cfg(not(feature = "wide_simd"))]
+		{
+			Self([
+				self.0[0] | rhs.0[0],
+				self.0[1] | rhs.0[1],
+				self.0[2] | rhs.0[2],
+				self.0[3] | rhs.0[3],
+			])
+		}
+	}
+}
+
+impl Not for Mask32x4 {
+	type Output = Self;
+
+	#[inline]
+	fn not(self) -> Self {
+		#[cfg(feature = "wide_simd")]
+		{
+			Self(self.0 ^ wide::f32x4::new([f32::from_bits(u32::MAX); 4]))
+		}
+		#[cfg(not(feature = "wide_simd"))]
+		{
+			Self([!self.0[0], !self.0[1], !self.0[2], !self.0[3]])
+		}
+	}
+}
 
 /// Four packed `f32` lanes supporting branchless arithmetic, comparisons, and selection.
 #[derive(Copy, Clone, Debug)]
@@ -104,6 +262,51 @@ impl F32x4 {
 		#[cfg(not(feature = "wide_simd"))]
 		{
 			self.0
+		}
+	}
+
+	/// Computes `self * b + c` matching [`crate::fma`] semantics per lane.
+	#[inline(always)]
+	#[must_use]
+	pub fn fma(self, b: Self, c: Self) -> Self {
+		#[cfg(target_feature = "fma")]
+		{
+			#[cfg(feature = "wide_simd")]
+			{
+				Self(self.0.mul_add(b.0, c.0))
+			}
+			#[cfg(not(feature = "wide_simd"))]
+			{
+				Self([
+					self.0[0].mul_add(b.0[0], c.0[0]),
+					self.0[1].mul_add(b.0[1], c.0[1]),
+					self.0[2].mul_add(b.0[2], c.0[2]),
+					self.0[3].mul_add(b.0[3], c.0[3]),
+				])
+			}
+		}
+		#[cfg(not(target_feature = "fma"))]
+		{
+			self * b + c
+		}
+	}
+
+	/// Computes the lane-wise square root.
+	#[inline]
+	#[must_use]
+	pub fn sqrt(self) -> Self {
+		#[cfg(feature = "wide_simd")]
+		{
+			Self(self.0.sqrt())
+		}
+		#[cfg(not(feature = "wide_simd"))]
+		{
+			Self([
+				self.0[0].sqrt(),
+				self.0[1].sqrt(),
+				self.0[2].sqrt(),
+				self.0[3].sqrt(),
+			])
 		}
 	}
 
@@ -290,6 +493,115 @@ impl F32x4 {
 				if mask[2] { a[2] } else { b[2] },
 				if mask[3] { a[3] } else { b[3] },
 			])
+		}
+	}
+
+	/// Lane-wise less-than comparison returning a [`Mask32x4`].
+	#[inline]
+	#[must_use]
+	pub fn cmp_lt_mask(self, rhs: Self) -> Mask32x4 {
+		#[cfg(feature = "wide_simd")]
+		{
+			Mask32x4(self.0.cmp_lt(rhs.0))
+		}
+		#[cfg(not(feature = "wide_simd"))]
+		{
+			Mask32x4([
+				self.0[0] < rhs.0[0],
+				self.0[1] < rhs.0[1],
+				self.0[2] < rhs.0[2],
+				self.0[3] < rhs.0[3],
+			])
+		}
+	}
+
+	/// Lane-wise less-than-or-equal comparison returning a [`Mask32x4`].
+	#[inline]
+	#[must_use]
+	pub fn cmp_le_mask(self, rhs: Self) -> Mask32x4 {
+		#[cfg(feature = "wide_simd")]
+		{
+			Mask32x4(self.0.cmp_le(rhs.0))
+		}
+		#[cfg(not(feature = "wide_simd"))]
+		{
+			Mask32x4([
+				self.0[0] <= rhs.0[0],
+				self.0[1] <= rhs.0[1],
+				self.0[2] <= rhs.0[2],
+				self.0[3] <= rhs.0[3],
+			])
+		}
+	}
+
+	/// Lane-wise greater-than comparison returning a [`Mask32x4`].
+	#[inline]
+	#[must_use]
+	pub fn cmp_gt_mask(self, rhs: Self) -> Mask32x4 {
+		#[cfg(feature = "wide_simd")]
+		{
+			Mask32x4(self.0.cmp_gt(rhs.0))
+		}
+		#[cfg(not(feature = "wide_simd"))]
+		{
+			Mask32x4([
+				self.0[0] > rhs.0[0],
+				self.0[1] > rhs.0[1],
+				self.0[2] > rhs.0[2],
+				self.0[3] > rhs.0[3],
+			])
+		}
+	}
+
+	/// Lane-wise greater-than-or-equal comparison returning a [`Mask32x4`].
+	#[inline]
+	#[must_use]
+	pub fn cmp_ge_mask(self, rhs: Self) -> Mask32x4 {
+		#[cfg(feature = "wide_simd")]
+		{
+			Mask32x4(self.0.cmp_ge(rhs.0))
+		}
+		#[cfg(not(feature = "wide_simd"))]
+		{
+			Mask32x4([
+				self.0[0] >= rhs.0[0],
+				self.0[1] >= rhs.0[1],
+				self.0[2] >= rhs.0[2],
+				self.0[3] >= rhs.0[3],
+			])
+		}
+	}
+
+	/// Lane-wise not-equal comparison returning a [`Mask32x4`].
+	#[inline]
+	#[must_use]
+	pub fn cmp_ne_mask(self, rhs: Self) -> Mask32x4 {
+		#[cfg(feature = "wide_simd")]
+		{
+			Mask32x4(self.0.cmp_ne(rhs.0))
+		}
+		#[cfg(not(feature = "wide_simd"))]
+		{
+			Mask32x4([
+				self.0[0] != rhs.0[0],
+				self.0[1] != rhs.0[1],
+				self.0[2] != rhs.0[2],
+				self.0[3] != rhs.0[3],
+			])
+		}
+	}
+
+	/// Selects lanes from `if_true` where `mask` is active, otherwise from `if_false`.
+	#[inline]
+	#[must_use]
+	pub fn select_mask(mask: Mask32x4, if_true: Self, if_false: Self) -> Self {
+		#[cfg(feature = "wide_simd")]
+		{
+			Self(mask.0.blend(if_true.0, if_false.0))
+		}
+		#[cfg(not(feature = "wide_simd"))]
+		{
+			Self::select(mask.0, if_true, if_false)
 		}
 	}
 }
@@ -479,11 +791,40 @@ impl Vec3x4 {
 		]
 	}
 
-	/// Lane-wise dot product of `self` and `rhs`.
+	/// Lane-wise dot product of `self` and `rhs` (matching [`Vec3::dot`] associativity).
 	#[inline]
 	#[must_use]
 	pub fn dot(self, rhs: Self) -> F32x4 {
-		self.x * rhs.x + self.y * rhs.y + self.z * rhs.z
+		F32x4::fma(self.x, rhs.x, F32x4::fma(self.y, rhs.y, self.z * rhs.z))
+	}
+
+	/// Lane-wise squared Euclidean length.
+	#[inline]
+	#[must_use]
+	pub fn length_squared(self) -> F32x4 {
+		self.dot(self)
+	}
+
+	/// Component- and lane-wise product of `self` and `rhs`.
+	#[inline]
+	#[must_use]
+	pub fn mul_components(self, rhs: Self) -> Self {
+		Self {
+			x: self.x * rhs.x,
+			y: self.y * rhs.y,
+			z: self.z * rhs.z,
+		}
+	}
+
+	/// Selects vectors lane-wise from `if_true` where `mask` is active, otherwise from `if_false`.
+	#[inline]
+	#[must_use]
+	pub fn select_mask(mask: Mask32x4, if_true: Self, if_false: Self) -> Self {
+		Self {
+			x: F32x4::select_mask(mask, if_true.x, if_false.x),
+			y: F32x4::select_mask(mask, if_true.y, if_false.y),
+			z: F32x4::select_mask(mask, if_true.z, if_false.z),
+		}
 	}
 
 	/// Tests four packed AABBs `(min, max)` against a broadcast query AABB `(q_min, q_max)`.
@@ -517,6 +858,23 @@ impl Vec3x4 {
 			}
 			mask
 		}
+	}
+
+	/// Tests four packed AABBs `(min, max)` against a ray `(origin, inv_dir, t_max)` using branchless 4-lane slab intervals.
+	///
+	/// Returns `(t_enter_lanes, hit_mask)` where bit `i` (`0..4`) of `hit_mask` is set when lane `i` intersects
+	/// the ray within `[0.0, t_max]`. Callers should mask `hit_mask` with valid-lane bits before reading `t_enter_lanes`.
+	#[inline]
+	#[must_use]
+	pub fn ray_slab_4wide(min: Self, max: Self, origin: Self, inv_dir: Self, t_max: f32) -> ([f32; 4], u8) {
+		let t1 = (min - origin).mul_components(inv_dir);
+		let t2 = (max - origin).mul_components(inv_dir);
+		let tmin_v = t1.min(t2);
+		let tmax_v = t1.max(t2);
+		let t_enter = tmin_v.x.max(tmin_v.y).max(tmin_v.z).max(F32x4::ZERO);
+		let t_exit = tmax_v.x.min(tmax_v.y).min(tmax_v.z).min(F32x4::splat(t_max));
+		let mask = t_exit.cmp_ge_mask(t_enter).bitmask();
+		(t_enter.to_array(), mask)
 	}
 
 	/// Lane-wise cross product of `self` and `rhs`.
@@ -712,5 +1070,73 @@ mod tests {
 		let q_min = Vec3x4::splat(Vec3::new(-1.0, -1.0, -1.0));
 		let q_max = Vec3x4::splat(Vec3::new(1.0, 1.0, 1.0));
 		assert_eq!(Vec3x4::aabb_overlap_mask(mins, maxs, q_min, q_max), 0b0011);
+	}
+
+	#[test]
+	fn mask32x4_and_f32x4_sqrt_fma_bit_identity() {
+		let a = F32x4::new(4.0, 9.0, 16.0, 25.0);
+		assert_eq!(a.sqrt().to_array(), [2.0, 3.0, 4.0, 5.0]);
+
+		let b = F32x4::new(1.5, -2.25, 3.75, -0.125);
+		let c = F32x4::new(-0.5, 4.0, 1.25, 2.0);
+		let fma_res = a.fma(b, c).to_array();
+		let a_arr = a.to_array();
+		let b_arr = b.to_array();
+		let c_arr = c.to_array();
+		for i in 0..4 {
+			assert_eq!(fma_res[i].to_bits(), crate::fma(a_arr[i], b_arr[i], c_arr[i]).to_bits());
+		}
+
+		let m_lt = a.cmp_lt_mask(F32x4::new(5.0, 9.0, 20.0, 10.0));
+		assert_eq!(m_lt.bitmask(), 0b0101);
+		assert!(m_lt.any() && !m_lt.all());
+		assert_eq!((!m_lt).bitmask(), 0b1010);
+		assert_eq!((m_lt & Mask32x4::from_bools([true, true, false, false])).bitmask(), 0b0001);
+		assert_eq!((m_lt | Mask32x4::from_bools([false, true, false, false])).bitmask(), 0b0111);
+		assert_eq!(F32x4::select_mask(m_lt, a, b).to_array(), [4.0, -2.25, 16.0, -0.125]);
+
+		let vs = [
+			Vec3::new(1.1, -2.3, 3.7),
+			Vec3::new(-4.5, 5.25, 0.75),
+			Vec3::new(0.125, 6.5, -7.25),
+			Vec3::new(3.3, 4.4, 5.5),
+		];
+		let ws = [
+			Vec3::new(2.2, 3.3, -4.4),
+			Vec3::new(1.5, -2.5, 3.5),
+			Vec3::new(8.0, 0.5, 1.25),
+			Vec3::new(-1.1, 2.2, -3.3),
+		];
+		let dots = Vec3x4::from_vecs(vs).dot(Vec3x4::from_vecs(ws)).to_array();
+		for i in 0..4 {
+			assert_eq!(dots[i].to_bits(), vs[i].dot(ws[i]).to_bits());
+		}
+	}
+
+	#[test]
+	fn vec3x4_ray_slab_4wide_matches_scalar() {
+		let aabbs = [
+			crate::Aabb::new(Vec3::new(2.0, -1.0, -1.0), Vec3::new(4.0, 1.0, 1.0)),
+			crate::Aabb::new(Vec3::new(-5.0, -1.0, -1.0), Vec3::new(-2.0, 1.0, 1.0)),
+			crate::Aabb::new(Vec3::new(6.0, 2.0, 2.0), Vec3::new(8.0, 4.0, 4.0)),
+			crate::Aabb::new(Vec3::new(-0.5, -0.5, -0.5), Vec3::new(0.5, 0.5, 0.5)),
+		];
+		let mins = Vec3x4::from_vecs(aabbs.map(|a| a.min));
+		let maxs = Vec3x4::from_vecs(aabbs.map(|a| a.max));
+		let origin = Vec3::new(0.0, 0.1, -0.2);
+		let dir = Vec3::new(1.0, 0.15, 0.25).normalize();
+		let inv_dir = Vec3::new(1.0 / dir.x, 1.0 / dir.y, 1.0 / dir.z);
+		let t_max = 10.0_f32;
+		let (t_enters, mask) =
+			Vec3x4::ray_slab_4wide(mins, maxs, Vec3x4::splat(origin), Vec3x4::splat(inv_dir), t_max);
+
+		let mut expected_mask = 0u8;
+		for (i, aabb) in aabbs.iter().enumerate() {
+			if let Some(expected_t) = aabb.test_ray_inv_fast(origin, inv_dir, t_max) {
+				expected_mask |= 1 << i;
+				assert_eq!(t_enters[i].to_bits(), expected_t.to_bits());
+			}
+		}
+		assert_eq!(mask, expected_mask);
 	}
 }

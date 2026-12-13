@@ -177,32 +177,57 @@ impl PhysicsWorld {
 		}
 		let ray = Ray::try_new(origin, direction, max_dist)?;
 		let mut best: Option<RaycastHit> = None;
-		let bvh = self.bvh_for_query();
-		bvh.query_ray_pruned(&ray, |handle, cur_t_max| {
-			let Some(d) = self.storage.dense_index(handle) else {
-				return cur_t_max;
-			};
-			let col = &self.storage.colliders[d];
-			let body_type = self.storage.states[d].body_type;
-			if !filter.matches_body(handle, body_type, col.filter.layer, col.is_trigger) || !predicate(handle) {
-				return cur_t_max;
-			}
-			let cur_ray = Ray {
+		let static_root_t = if filter.include_static {
+			self.static_bvh.root_aabb().and_then(|aabb| aabb.test_ray(&ray))
+		} else {
+			None
+		};
+		let dyn_guard = (filter.include_dynamic || filter.include_kinematic).then(|| self.dynamic_bvh_for_query());
+		let dyn_root_t = dyn_guard
+			.as_deref()
+			.and_then(|bvh| bvh.root_aabb())
+			.and_then(|aabb| aabb.test_ray(&ray));
+
+		let mut query_bvh =
+			|bvh: &baryon_collision::DynamicBvh<BodyHandle>, best: &mut Option<RaycastHit>, max_d: f32| {
+			let sub_ray = Ray {
 				origin: ray.origin,
 				direction: ray.direction,
-				max_distance: cur_t_max,
+				max_distance: max_d,
 			};
-			if let Some(mut hit) = NarrowPhase::raycast(&col.shape, &self.storage.poses[d], &cur_ray)
-				&& best
-					.is_none_or(|b| hit.distance < b.distance || (hit.distance == b.distance && Some(handle) < b.body))
-			{
-				let next_t = hit.distance;
-				hit.body = Some(handle);
-				best = Some(hit);
-				return next_t;
+			bvh.query_ray_pruned(&sub_ray, |handle, cur_t_max| {
+				eval_raycast_hit(&self.storage, &ray, filter, &mut predicate, handle, cur_t_max, best)
+			});
+		};
+
+		match (static_root_t, dyn_root_t) {
+			(Some(st_t), Some(dy_t)) => {
+				if st_t <= dy_t {
+					query_bvh(&self.static_bvh, &mut best, ray.max_distance);
+					let cur_max = best.map_or(ray.max_distance, |b| b.distance);
+					if dy_t <= cur_max
+						&& let Some(dynamic_bvh) = dyn_guard.as_deref()
+					{
+						query_bvh(dynamic_bvh, &mut best, cur_max);
+					}
+				} else {
+					if let Some(dynamic_bvh) = dyn_guard.as_deref() {
+						query_bvh(dynamic_bvh, &mut best, ray.max_distance);
+					}
+					let cur_max = best.map_or(ray.max_distance, |b| b.distance);
+					if st_t <= cur_max {
+						query_bvh(&self.static_bvh, &mut best, cur_max);
+					}
+				}
 			}
-			cur_t_max
-		});
+			(Some(_), None) => query_bvh(&self.static_bvh, &mut best, ray.max_distance),
+			(None, Some(_)) => {
+				if let Some(dynamic_bvh) = dyn_guard.as_deref() {
+					query_bvh(dynamic_bvh, &mut best, ray.max_distance);
+				}
+			}
+			(None, None) => {}
+		}
 		best
 	}
 
@@ -241,8 +266,7 @@ impl PhysicsWorld {
 		let Some(ray) = Ray::try_new(origin, direction, max_dist) else {
 			return hits;
 		};
-		let bvh = self.bvh_for_query();
-		bvh.query_ray(&ray, |handle| {
+		let mut visit = |handle: BodyHandle| {
 			let Some(d) = self.storage.dense_index(handle) else {
 				return;
 			};
@@ -257,7 +281,14 @@ impl PhysicsWorld {
 				hit.body = Some(handle);
 				hits.push(hit);
 			}
-		});
+		};
+		if filter.include_static && !self.static_bvh.is_empty() {
+			self.static_bvh.query_ray(&ray, &mut visit);
+		}
+		if filter.include_dynamic || filter.include_kinematic {
+			let dynamic_bvh = self.dynamic_bvh_for_query();
+			dynamic_bvh.query_ray(&ray, &mut visit);
+		}
 		hits.sort_by(|a, b| a.distance.total_cmp(&b.distance).then_with(|| a.body.cmp(&b.body)));
 		hits
 	}
@@ -288,8 +319,7 @@ impl PhysicsWorld {
 			return out;
 		}
 		let query_aabb = shape.compute_local_aabb().transform_by_pose(pose);
-		let bvh = self.bvh_for_query();
-		bvh.query_aabb(&query_aabb, |handle| {
+		let mut visit = |handle: BodyHandle| {
 			let Some(d) = self.storage.dense_index(handle) else {
 				return;
 			};
@@ -301,7 +331,14 @@ impl PhysicsWorld {
 			if NarrowPhase::test_overlap(shape, pose, &col.shape, &self.storage.poses[d]) {
 				out.push(handle);
 			}
-		});
+		};
+		if filter.include_static && !self.static_bvh.is_empty() {
+			self.static_bvh.query_aabb(&query_aabb, &mut visit);
+		}
+		if filter.include_dynamic || filter.include_kinematic {
+			let dynamic_bvh = self.dynamic_bvh_for_query();
+			dynamic_bvh.query_aabb(&query_aabb, &mut visit);
+		}
 		out.sort_unstable();
 		out
 	}
@@ -384,27 +421,46 @@ impl PhysicsWorld {
 		let mut closest_dist = max_distance;
 		let mut best: Option<SweepHit> = None;
 
-		let bvh = self.bvh_for_query();
-		bvh.query_aabb(&swept_aabb, |handle| {
-			let Some(d) = self.storage.dense_index(handle) else {
-				return;
+		if filter.include_static && !self.static_bvh.is_empty() {
+			self.static_bvh.query_aabb(&swept_aabb, |handle| {
+				eval_sweep_hit(
+					&self.storage,
+					shape,
+					start_pose,
+					dir,
+					max_distance,
+					filter,
+					&mut predicate,
+					handle,
+					&mut closest_dist,
+					&mut best,
+				);
+			});
+		}
+		if filter.include_dynamic || filter.include_kinematic {
+			let dyn_swept = if best.is_some() {
+				let dyn_end_pose = Pose::new(start_pose.position + dir * closest_dist, start_pose.orientation);
+				let dyn_end_aabb = local_aabb.transform_by_pose(&dyn_end_pose);
+				start_aabb.merged(&dyn_end_aabb).expanded(Vec3::splat(0.05))
+			} else {
+				swept_aabb
 			};
-			let col = &self.storage.colliders[d];
-			let body_type = self.storage.states[d].body_type;
-			if !filter.matches_body(handle, body_type, col.filter.layer, col.is_trigger) || !predicate(handle) {
-				return;
-			}
-			if let Some(mut hit) =
-				NarrowPhase::sweep_shape(shape, start_pose, dir, closest_dist, &col.shape, &self.storage.poses[d])
-				&& best
-					.is_none_or(|b| hit.distance < b.distance || (hit.distance == b.distance && Some(handle) < b.body))
-			{
-				closest_dist = hit.distance;
-				hit.body = Some(handle);
-				hit.fraction = (hit.distance / max_distance).clamp(0.0, 1.0);
-				best = Some(hit);
-			}
-		});
+			let dynamic_bvh = self.dynamic_bvh_for_query();
+			dynamic_bvh.query_aabb(&dyn_swept, |handle| {
+				eval_sweep_hit(
+					&self.storage,
+					shape,
+					start_pose,
+					dir,
+					max_distance,
+					filter,
+					&mut predicate,
+					handle,
+					&mut closest_dist,
+					&mut best,
+				);
+			});
+		}
 		best
 	}
 
@@ -464,8 +520,7 @@ impl PhysicsWorld {
 		let end_aabb = local_aabb.transform_by_pose(&end_pose);
 		let swept_aabb = start_aabb.merged(&end_aabb).expanded(Vec3::splat(0.05));
 
-		let bvh = self.bvh_for_query();
-		bvh.query_aabb(&swept_aabb, |handle| {
+		let mut visit = |handle: BodyHandle| {
 			let Some(d) = self.storage.dense_index(handle) else {
 				return;
 			};
@@ -481,7 +536,14 @@ impl PhysicsWorld {
 				hit.fraction = (hit.distance / max_distance).clamp(0.0, 1.0);
 				hits.push(hit);
 			}
-		});
+		};
+		if filter.include_static && !self.static_bvh.is_empty() {
+			self.static_bvh.query_aabb(&swept_aabb, &mut visit);
+		}
+		if filter.include_dynamic || filter.include_kinematic {
+			let dynamic_bvh = self.dynamic_bvh_for_query();
+			dynamic_bvh.query_aabb(&swept_aabb, &mut visit);
+		}
 
 		hits.sort_by(|a, b| a.distance.total_cmp(&b.distance).then_with(|| a.body.cmp(&b.body)));
 		hits
@@ -600,12 +662,18 @@ impl PhysicsWorld {
 		let mut resolved = false;
 		let mut candidates: Vec<BodyHandle> = Vec::new();
 		let mut iter_hits: Vec<DepenetrationHit> = Vec::new();
-		let bvh = self.bvh_for_query();
+		let dyn_bvh_guard = (filter.include_dynamic || filter.include_kinematic).then(|| self.dynamic_bvh_for_query());
+		let query_static = filter.include_static && !self.static_bvh.is_empty();
 
 		for _ in 0..iters {
 			let query_aabb = local_aabb.transform_by_pose(&cur_pose).expanded(Vec3::splat(0.01));
 			candidates.clear();
-			bvh.query_aabb(&query_aabb, |handle| candidates.push(handle));
+			if query_static {
+				self.static_bvh.query_aabb(&query_aabb, |handle| candidates.push(handle));
+			}
+			if let Some(dynamic_bvh) = dyn_bvh_guard.as_deref() {
+				dynamic_bvh.query_aabb(&query_aabb, |handle| candidates.push(handle));
+			}
 			candidates.sort_unstable();
 			candidates.dedup();
 
@@ -659,7 +727,12 @@ impl PhysicsWorld {
 		if !resolved {
 			let query_aabb = local_aabb.transform_by_pose(&cur_pose).expanded(Vec3::splat(0.01));
 			candidates.clear();
-			bvh.query_aabb(&query_aabb, |handle| candidates.push(handle));
+			if query_static {
+				self.static_bvh.query_aabb(&query_aabb, |handle| candidates.push(handle));
+			}
+			if let Some(dynamic_bvh) = dyn_bvh_guard.as_deref() {
+				dynamic_bvh.query_aabb(&query_aabb, |handle| candidates.push(handle));
+			}
 			candidates.sort_unstable();
 			candidates.dedup();
 
@@ -717,38 +790,41 @@ impl PhysicsWorld {
 		};
 		let mut best: Option<ClosestPointHit> = None;
 
-		let bvh = self.bvh_for_query();
-		bvh.query_point_pruned(point, max_dist_sq, |handle, cur_max_d2| {
-			let Some(d) = self.storage.dense_index(handle) else {
-				return cur_max_d2;
-			};
-			let col = &self.storage.colliders[d];
-			let body_type = self.storage.states[d].body_type;
-			if !filter.matches_body(handle, body_type, col.filter.layer, col.is_trigger) || !predicate(handle) {
-				return cur_max_d2;
-			}
-			if let Some(mut hit) =
-				NarrowPhase::closest_point_within(&col.shape, &self.storage.poses[d], point, cur_max_d2)
-			{
-				let d2 = hit.distance * hit.distance;
-				let is_better = match best {
-					None => true,
-					Some(b) => {
-						let bd2 = b.distance * b.distance;
-						d2 + 1e-12 < bd2 || ((d2 - bd2).abs() <= 1e-12 && Some(handle) < b.body)
-					}
-				};
-				if is_better {
-					hit.body = Some(handle);
-					best = Some(hit);
-					let next_limit = if d2.is_finite() { d2 + 1e-11 } else { cur_max_d2 };
-					if next_limit < cur_max_d2 {
-						return next_limit;
-					}
+		if filter.include_static && !self.static_bvh.is_empty() {
+			self.static_bvh.query_point_pruned(point, max_dist_sq, |handle, cur_max_d2| {
+				eval_closest_point_hit(
+					&self.storage,
+					point,
+					filter,
+					&mut predicate,
+					handle,
+					cur_max_d2,
+					&mut best,
+				)
+			});
+		}
+		if filter.include_dynamic || filter.include_kinematic {
+			let dyn_limit_sq = best.map_or(max_dist_sq, |b| {
+				let bd2 = b.distance * b.distance;
+				if bd2.is_finite() {
+					(bd2 + 1e-11).min(max_dist_sq)
+				} else {
+					max_dist_sq
 				}
-			}
-			cur_max_d2
-		});
+			});
+			let dynamic_bvh = self.dynamic_bvh_for_query();
+			dynamic_bvh.query_point_pruned(point, dyn_limit_sq, |handle, cur_max_d2| {
+				eval_closest_point_hit(
+					&self.storage,
+					point,
+					filter,
+					&mut predicate,
+					handle,
+					cur_max_d2,
+					&mut best,
+				)
+			});
+		}
 		best
 	}
 
@@ -761,4 +837,114 @@ impl PhysicsWorld {
 			.filter(|m| m.body_a == handle || m.body_b == handle)
 			.collect()
 	}
+}
+
+#[inline]
+fn eval_raycast_hit(
+	storage: &crate::storage::BodyStorage,
+	ray: &Ray,
+	filter: QueryFilter,
+	predicate: &mut impl FnMut(BodyHandle) -> bool,
+	handle: BodyHandle,
+	cur_t_max: f32,
+	best: &mut Option<RaycastHit>,
+) -> f32 {
+	let Some(d) = storage.dense_index(handle) else {
+		return cur_t_max;
+	};
+	let col = &storage.colliders[d];
+	let body_type = storage.states[d].body_type;
+	if !filter.matches_body(handle, body_type, col.filter.layer, col.is_trigger) || !predicate(handle) {
+		return cur_t_max;
+	}
+	let cur_ray = Ray {
+		origin: ray.origin,
+		direction: ray.direction,
+		max_distance: cur_t_max,
+	};
+	if let Some(mut hit) = NarrowPhase::raycast(&col.shape, &storage.poses[d], &cur_ray)
+		&& best
+			.is_none_or(|b| hit.distance < b.distance || (hit.distance == b.distance && Some(handle) < b.body))
+	{
+		let next_t = hit.distance;
+		hit.body = Some(handle);
+		*best = Some(hit);
+		return next_t;
+	}
+	cur_t_max
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_sweep_hit(
+	storage: &crate::storage::BodyStorage,
+	shape: &Shape,
+	start_pose: &Pose,
+	dir: Vec3,
+	max_distance: f32,
+	filter: QueryFilter,
+	predicate: &mut impl FnMut(BodyHandle) -> bool,
+	handle: BodyHandle,
+	closest_dist: &mut f32,
+	best: &mut Option<SweepHit>,
+) {
+	let Some(d) = storage.dense_index(handle) else {
+		return;
+	};
+	let col = &storage.colliders[d];
+	let body_type = storage.states[d].body_type;
+	if !filter.matches_body(handle, body_type, col.filter.layer, col.is_trigger) || !predicate(handle) {
+		return;
+	}
+	if let Some(mut hit) =
+		NarrowPhase::sweep_shape(shape, start_pose, dir, *closest_dist, &col.shape, &storage.poses[d])
+		&& best
+			.is_none_or(|b| hit.distance < b.distance || (hit.distance == b.distance && Some(handle) < b.body))
+	{
+		*closest_dist = hit.distance;
+		hit.body = Some(handle);
+		hit.fraction = (hit.distance / max_distance).clamp(0.0, 1.0);
+		*best = Some(hit);
+	}
+}
+
+#[inline]
+fn eval_closest_point_hit(
+	storage: &crate::storage::BodyStorage,
+	point: Vec3,
+	filter: QueryFilter,
+	predicate: &mut impl FnMut(BodyHandle) -> bool,
+	handle: BodyHandle,
+	cur_max_d2: f32,
+	best: &mut Option<ClosestPointHit>,
+) -> f32 {
+	let Some(d) = storage.dense_index(handle) else {
+		return cur_max_d2;
+	};
+	let col = &storage.colliders[d];
+	let body_type = storage.states[d].body_type;
+	if !filter.matches_body(handle, body_type, col.filter.layer, col.is_trigger) || !predicate(handle) {
+		return cur_max_d2;
+	}
+	if let Some(mut hit) =
+		NarrowPhase::closest_point_within(&col.shape, &storage.poses[d], point, cur_max_d2)
+	{
+		let d2 = hit.distance * hit.distance;
+		let is_better = match *best {
+			None => true,
+			Some(b) => {
+				let bd2 = b.distance * b.distance;
+				d2 + 1e-12 < bd2 || ((d2 - bd2).abs() <= 1e-12 && Some(handle) < b.body)
+			}
+		};
+		if is_better {
+			hit.body = Some(handle);
+			*best = Some(hit);
+			let next_limit = if d2.is_finite() { d2 + 1e-11 } else { cur_max_d2 };
+			if next_limit < cur_max_d2 {
+				return next_limit;
+			}
+		}
+	}
+	cur_max_d2
 }

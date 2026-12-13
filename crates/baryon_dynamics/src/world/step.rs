@@ -3,8 +3,9 @@
 
 use super::{PhysicsWorld, StepProfile};
 use crate::collision_system::{
-	BroadphaseConfig, apply_ccd_pass_candidates, collect_ccd_candidates, step_collision_detection,
-	sync_bvh_for_queries, sync_dirty_bodies, update_broadphase,
+	BroadphaseConfig, apply_ccd_pass_candidates, collect_broadphase_pairs, collect_ccd_candidates,
+	prepare_broadphase_dynamic, refresh_broadphase_ccd_bodies, step_collision_detection, sync_dirty_bodies,
+	update_broadphase,
 };
 use crate::hierarchy::step_hierarchy;
 use crate::integrator::{integrate_positions, integrate_velocities};
@@ -14,12 +15,11 @@ use std::sync::PoisonError;
 use std::time::Instant;
 
 impl PhysicsWorld {
-	pub(super) fn refresh_handle_caches(&mut self) {
+	pub(crate) fn refresh_handle_caches(&mut self) {
 		if self.ordered_handles_dirty {
 			self.ordered_handles.clear();
 			self.ordered_handles.extend(self.storage.handles.iter().copied());
 			self.ordered_handles.sort_unstable();
-			self.broadphase_workspace.rebuild_slot_map(&self.ordered_handles);
 			self.ordered_handles_dirty = false;
 			self.dynamic_handles_dirty = true;
 		}
@@ -37,6 +37,7 @@ impl PhysicsWorld {
 					}
 				}
 			}
+			self.broadphase_workspace.rebuild_slot_map(&self.non_static_handles);
 			self.dynamic_handles_dirty = false;
 		}
 		if self.joint_handles_dirty {
@@ -99,33 +100,46 @@ impl PhysicsWorld {
 				let t_ccd0 = Instant::now();
 				let expansion = settings.broad_phase_velocity_expansion.max(sub_dt);
 				if self.has_dirty_aabbs {
+					let dynamic_bvh = self.dynamic_bvh.get_mut().unwrap_or_else(PoisonError::into_inner);
 					sync_dirty_bodies(
 						&mut self.storage,
 						&self.ordered_handles,
-						self.bvh.get_mut().unwrap_or_else(PoisonError::into_inner),
+						&mut self.static_bvh,
+						dynamic_bvh,
 					);
 					self.has_dirty_aabbs = false;
 				}
+				let bp_config = BroadphaseConfig {
+					velocity_expansion: expansion,
+					sub_dt,
+					enable_speculative: settings.speculative_contacts_enabled(),
+					max_speculative_distance: settings.max_speculative_distance,
+					thread_count: settings.thread_count,
+				};
+				let mut broadphase_prepared = false;
 				let did_ccd = if collect_ccd_candidates(
 					&self.storage,
 					&self.dynamic_handles,
 					sub_dt,
 					&mut self.scratch_arena.ccd_candidates,
 				) {
-					if *self.bvh_query_dirty.get_mut() {
-						sync_bvh_for_queries(
+					{
+						let dynamic_bvh = self.dynamic_bvh.get_mut().unwrap_or_else(PoisonError::into_inner);
+						prepare_broadphase_dynamic(
 							&mut self.storage,
 							&self.non_static_handles,
-							self.bvh.get_mut().unwrap_or_else(PoisonError::into_inner),
+							dynamic_bvh,
 							&mut self.broadphase_workspace,
-							expansion,
-							settings.thread_count,
+							bp_config,
 						);
-						*self.bvh_query_dirty.get_mut() = false;
 					}
+					*self.bvh_query_dirty.get_mut() = false;
+					broadphase_prepared = true;
+					let dynamic_bvh = self.dynamic_bvh.get_mut().unwrap_or_else(PoisonError::into_inner);
 					apply_ccd_pass_candidates(
 						&mut self.storage,
-						self.bvh.get_mut().unwrap_or_else(PoisonError::into_inner),
+						&self.static_bvh,
+						dynamic_bvh,
 						&self.joints,
 						&self.body_to_joints,
 						acceleration_field,
@@ -142,19 +156,39 @@ impl PhysicsWorld {
 
 				// 2. Broadphase update & candidate pair collection.
 				let t_bp0 = Instant::now();
-				update_broadphase(
-					&mut self.storage,
-					&self.ordered_handles,
-					self.bvh.get_mut().unwrap_or_else(PoisonError::into_inner),
-					&mut self.broadphase_workspace,
-					BroadphaseConfig {
-						velocity_expansion: expansion,
-						sub_dt,
-						enable_speculative: settings.speculative_contacts_enabled(),
-						max_speculative_distance: settings.max_speculative_distance,
-						thread_count: settings.thread_count,
-					},
-				);
+				{
+					let dynamic_bvh = self.dynamic_bvh.get_mut().unwrap_or_else(PoisonError::into_inner);
+					if broadphase_prepared {
+						if did_ccd {
+							refresh_broadphase_ccd_bodies(
+								&mut self.storage,
+								&self.non_static_handles,
+								&self.scratch_arena.ccd_candidates,
+								dynamic_bvh,
+								&mut self.broadphase_workspace,
+								bp_config,
+							);
+						}
+						collect_broadphase_pairs(
+							&self.storage,
+							&self.non_static_handles,
+							&self.static_bvh,
+							dynamic_bvh,
+							&mut self.broadphase_workspace,
+							settings.thread_count,
+						);
+					} else {
+						update_broadphase(
+							&mut self.storage,
+							&self.non_static_handles,
+							&self.static_bvh,
+							dynamic_bvh,
+							&mut self.broadphase_workspace,
+							bp_config,
+						);
+						*self.bvh_query_dirty.get_mut() = false;
+					}
+				}
 				if !self.joints.is_empty() {
 					let body_to_joints = &self.body_to_joints;
 					let joints = &self.joints;
@@ -202,7 +236,7 @@ impl PhysicsWorld {
 				let islands = self.island_builder.build_islands(
 					&mut self.storage,
 					&self.dynamic_handles,
-					&self.manifolds,
+					&mut self.manifolds,
 					&self.joints,
 					&self.joint_handles,
 				);
@@ -259,23 +293,21 @@ impl PhysicsWorld {
 
 				// 7. Parent-child hierarchy propagation & deferred BVH query sync.
 				let did_hierarchy = step_hierarchy(&mut self.storage, &self.ordered_handles);
-				if sub == num_sub - 1 {
-					if did_hierarchy {
-						self.has_dirty_aabbs = true;
+				if did_hierarchy || (sub + 1 < num_sub && did_ccd) {
+					let t_sync0 = Instant::now();
+					let dynamic_bvh = self.dynamic_bvh.get_mut().unwrap_or_else(PoisonError::into_inner);
+					sync_dirty_bodies(
+						&mut self.storage,
+						&self.ordered_handles,
+						&mut self.static_bvh,
+						dynamic_bvh,
+					);
+					if sub + 1 == num_sub {
+						self.has_dirty_aabbs = false;
 					}
-					*self.bvh_query_dirty.get_mut() = true;
-				} else {
-					if did_hierarchy || did_ccd {
-						let t_sync0 = Instant::now();
-						sync_dirty_bodies(
-							&mut self.storage,
-							&self.ordered_handles,
-							self.bvh.get_mut().unwrap_or_else(PoisonError::into_inner),
-						);
-						profile.broadphase_ms += elapsed_ms(t_sync0);
-					}
-					*self.bvh_query_dirty.get_mut() = true;
+					profile.broadphase_ms += elapsed_ms(t_sync0);
 				}
+				*self.bvh_query_dirty.get_mut() = true;
 			}
 
 			self.accumulator -= fixed_dt;

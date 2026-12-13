@@ -75,7 +75,8 @@ pub struct PhysicsWorld {
 	pub(crate) storage: BodyStorage,
 	pub(crate) joints: SlotMap<JointHandle, Joint>,
 	pub(crate) body_to_joints: SecondaryMap<BodyHandle, Vec<JointHandle>>,
-	pub(crate) bvh: RwLock<DynamicBvh<BodyHandle>>,
+	pub(crate) static_bvh: DynamicBvh<BodyHandle>,
+	pub(crate) dynamic_bvh: RwLock<DynamicBvh<BodyHandle>>,
 	pub(crate) bvh_query_dirty: AtomicBool,
 	pub(crate) manifolds: ManifoldStore,
 	pub(crate) island_builder: IslandBuilder,
@@ -122,7 +123,13 @@ impl Clone for PhysicsWorld {
 			storage: self.storage.clone(),
 			joints: self.joints.clone(),
 			body_to_joints: self.body_to_joints.clone(),
-			bvh: RwLock::new(self.bvh.read().unwrap_or_else(PoisonError::into_inner).clone()),
+			static_bvh: self.static_bvh.clone(),
+			dynamic_bvh: RwLock::new(
+				self.dynamic_bvh
+					.read()
+					.unwrap_or_else(PoisonError::into_inner)
+					.clone(),
+			),
 			bvh_query_dirty: AtomicBool::new(self.bvh_query_dirty.load(Ordering::Acquire)),
 			manifolds: self.manifolds.clone(),
 			island_builder: self.island_builder.clone(),
@@ -165,7 +172,8 @@ impl PhysicsWorld {
 			storage: BodyStorage::new(),
 			joints: SlotMap::with_key(),
 			body_to_joints: SecondaryMap::new(),
-			bvh: RwLock::new(DynamicBvh::new()),
+			static_bvh: DynamicBvh::new(),
+			dynamic_bvh: RwLock::new(DynamicBvh::new()),
 			bvh_query_dirty: AtomicBool::new(false),
 			manifolds: ManifoldStore::new(),
 			island_builder: IslandBuilder::new(),
@@ -194,21 +202,21 @@ impl PhysicsWorld {
 	}
 
 	#[inline]
-	pub(crate) fn bvh_mut(&mut self) -> &mut DynamicBvh<BodyHandle> {
-		self.bvh.get_mut().unwrap_or_else(PoisonError::into_inner)
+	pub(crate) fn dynamic_bvh_mut(&mut self) -> &mut DynamicBvh<BodyHandle> {
+		self.dynamic_bvh.get_mut().unwrap_or_else(PoisonError::into_inner)
 	}
 
 	#[inline]
-	pub(crate) fn bvh_for_query(&self) -> RwLockReadGuard<'_, DynamicBvh<BodyHandle>> {
+	pub(crate) fn dynamic_bvh_for_query(&self) -> RwLockReadGuard<'_, DynamicBvh<BodyHandle>> {
 		if self.bvh_query_dirty.load(Ordering::Acquire) {
 			self.sync_bvh_for_queries_lazy();
 		}
-		self.bvh.read().unwrap_or_else(PoisonError::into_inner)
+		self.dynamic_bvh.read().unwrap_or_else(PoisonError::into_inner)
 	}
 
 	#[cold]
 	fn sync_bvh_for_queries_lazy(&self) {
-		let mut bvh = self.bvh.write().unwrap_or_else(PoisonError::into_inner);
+		let mut dynamic_bvh = self.dynamic_bvh.write().unwrap_or_else(PoisonError::into_inner);
 		if !self.bvh_query_dirty.load(Ordering::Acquire) {
 			return;
 		}
@@ -219,11 +227,9 @@ impl PhysicsWorld {
 		let handles_dirty = self.ordered_handles_dirty || self.dynamic_handles_dirty;
 		crate::collision_system::sync_bvh_for_queries_readonly(
 			&self.storage,
-			&self.ordered_handles,
 			&self.non_static_handles,
 			handles_dirty,
-			self.has_dirty_aabbs,
-			&mut bvh,
+			&mut dynamic_bvh,
 			expansion,
 		);
 		self.bvh_query_dirty.store(false, Ordering::Release);
@@ -232,8 +238,13 @@ impl PhysicsWorld {
 	pub(crate) fn ensure_bvh_synced_mut(&mut self) {
 		if self.has_dirty_aabbs {
 			self.refresh_handle_caches();
-			let bvh = self.bvh.get_mut().unwrap_or_else(PoisonError::into_inner);
-			crate::collision_system::sync_dirty_bodies(&mut self.storage, &self.ordered_handles, bvh);
+			let dynamic_bvh = self.dynamic_bvh.get_mut().unwrap_or_else(PoisonError::into_inner);
+			crate::collision_system::sync_dirty_bodies(
+				&mut self.storage,
+				&self.ordered_handles,
+				&mut self.static_bvh,
+				dynamic_bvh,
+			);
 			self.has_dirty_aabbs = false;
 		}
 		if *self.bvh_query_dirty.get_mut() {
@@ -242,11 +253,11 @@ impl PhysicsWorld {
 				.settings
 				.broad_phase_velocity_expansion
 				.max(self.settings.fixed_time_step);
-			let bvh = self.bvh.get_mut().unwrap_or_else(PoisonError::into_inner);
+			let dynamic_bvh = self.dynamic_bvh.get_mut().unwrap_or_else(PoisonError::into_inner);
 			crate::collision_system::sync_bvh_for_queries(
 				&mut self.storage,
 				&self.non_static_handles,
-				bvh,
+				dynamic_bvh,
 				&mut self.broadphase_workspace,
 				expansion,
 				self.settings.thread_count,
@@ -366,7 +377,12 @@ impl PhysicsWorld {
 	#[inline]
 	#[must_use]
 	pub fn bvh_update_leaf_calls(&self) -> u64 {
-		self.bvh.read().unwrap_or_else(PoisonError::into_inner).update_leaf_calls()
+		self.static_bvh.update_leaf_calls()
+			+ self
+				.dynamic_bvh
+				.read()
+				.unwrap_or_else(PoisonError::into_inner)
+				.update_leaf_calls()
 	}
 
 	/// Removes all bodies, joints, manifolds, and BVH nodes while preserving settings.
@@ -374,7 +390,8 @@ impl PhysicsWorld {
 		self.storage.clear();
 		self.joints.clear();
 		self.body_to_joints.clear();
-		self.bvh_mut().clear();
+		self.static_bvh.clear();
+		self.dynamic_bvh_mut().clear();
 		*self.bvh_query_dirty.get_mut() = false;
 		self.manifolds.clear();
 		self.solver_workspace.clear();
@@ -400,11 +417,15 @@ impl PhysicsWorld {
 		let is_static = record.state.body_type == BodyType::Static;
 		let handle = self.storage.insert(record);
 		if let Some(dense) = self.storage.dense_index(handle) {
-			let bvh = self.bvh.get_mut().unwrap_or_else(PoisonError::into_inner);
 			let node = if is_static {
-				bvh.insert_leaf_with_margin(handle, &world_aabb, DynamicBvh::<BodyHandle>::STATIC_FAT_MARGIN)
+				self.static_bvh.insert_leaf_with_margin(
+					handle,
+					&world_aabb,
+					DynamicBvh::<BodyHandle>::STATIC_FAT_MARGIN,
+				)
 			} else {
-				bvh.insert_leaf(handle, &world_aabb)
+				let dynamic_bvh = self.dynamic_bvh.get_mut().unwrap_or_else(PoisonError::into_inner);
+				dynamic_bvh.insert_leaf(handle, &world_aabb)
 			};
 			self.storage.colliders[dense].tree_node = Some(node);
 		}
@@ -446,17 +467,28 @@ impl PhysicsWorld {
 			return Err(PhysicsError::BodyNotFound);
 		};
 		let tree_node = self.storage.colliders[dense].tree_node;
+		let is_static = self.storage.states[dense].body_type == BodyType::Static;
 
 		let mut to_wake: Vec<BodyHandle> = Vec::new();
 		if let Some(node_idx) = tree_node {
-			let bvh = self.bvh.get_mut().unwrap_or_else(PoisonError::into_inner);
-			if let Some(aabb) = bvh.node_aabb(node_idx) {
+			let aabb = if is_static {
+				self.static_bvh.node_aabb(node_idx)
+			} else {
+				self.dynamic_bvh
+					.get_mut()
+					.unwrap_or_else(PoisonError::into_inner)
+					.node_aabb(node_idx)
+			};
+			if let Some(aabb) = aabb {
 				let query = aabb.expanded(Vec3::splat(0.05));
-				bvh.query_aabb(&query, |other| {
-					if other != handle {
-						to_wake.push(other);
-					}
-				});
+				let dynamic_bvh = self.dynamic_bvh.get_mut().unwrap_or_else(PoisonError::into_inner);
+				if !dynamic_bvh.is_empty() {
+					dynamic_bvh.query_aabb(&query, |other| {
+						if other != handle {
+							to_wake.push(other);
+						}
+					});
+				}
 			}
 		}
 
@@ -486,7 +518,11 @@ impl PhysicsWorld {
 		}
 
 		if let Some(node_idx) = tree_node {
-			self.bvh_mut().remove_leaf(node_idx);
+			if is_static {
+				self.static_bvh.remove_leaf(node_idx);
+			} else {
+				self.dynamic_bvh_mut().remove_leaf(node_idx);
+			}
 		}
 		for linkage in &mut self.storage.linkages {
 			if linkage.is_some_and(|l| l.parent == Some(handle)) {
@@ -528,7 +564,8 @@ impl PhysicsWorld {
 			handle,
 			dense,
 			storage: &mut self.storage,
-			bvh: self.bvh.get_mut().unwrap_or_else(PoisonError::into_inner),
+			static_bvh: &mut self.static_bvh,
+			dynamic_bvh: self.dynamic_bvh.get_mut().unwrap_or_else(PoisonError::into_inner),
 			manifolds: &self.manifolds,
 			joints: &self.joints,
 			body_to_joints: &self.body_to_joints,
