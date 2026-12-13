@@ -82,6 +82,10 @@ pub struct DynamicBvh<T: Copy + Eq> {
 	root: Option<u32>,
 	free_list: Option<u32>,
 	update_leaf_calls: u64,
+	#[cfg_attr(feature = "serde", serde(skip))]
+	defer_quad_refresh: bool,
+	#[cfg_attr(feature = "serde", serde(skip))]
+	quads_dirty: bool,
 }
 
 impl<T: Copy + Eq> Default for DynamicBvh<T> {
@@ -92,6 +96,11 @@ impl<T: Copy + Eq> Default for DynamicBvh<T> {
 }
 
 impl<T: Copy + Eq> DynamicBvh<T> {
+	/// Default fat-AABB padding applied to dynamic and kinematic BVH leaves.
+	pub const DEFAULT_FAT_MARGIN: f32 = 0.03;
+	/// Tight fat-AABB padding applied to static BVH leaves.
+	pub const STATIC_FAT_MARGIN: f32 = 0.001;
+
 	/// Creates an empty dynamic BVH.
 	#[must_use]
 	pub fn new() -> Self {
@@ -101,6 +110,8 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 			root: None,
 			free_list: None,
 			update_leaf_calls: 0,
+			defer_quad_refresh: false,
+			quads_dirty: false,
 		}
 	}
 
@@ -110,6 +121,32 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 		self.quads.clear();
 		self.root = None;
 		self.free_list = None;
+		self.defer_quad_refresh = false;
+		self.quads_dirty = false;
+	}
+
+	/// Defers 4-wide quad cache updates until [`Self::end_batch_update`] is called.
+	pub fn begin_batch_update(&mut self) {
+		self.defer_quad_refresh = true;
+	}
+
+	/// Ends a batch update and rebuilds the 4-wide quad cache in a single linear pass if any nodes changed.
+	pub fn end_batch_update(&mut self) {
+		self.defer_quad_refresh = false;
+		if !self.quads_dirty {
+			return;
+		}
+		self.quads_dirty = false;
+		if self.quads.len() < self.nodes.len() {
+			self.quads.resize(self.nodes.len(), QuadAabb4::EMPTY);
+		}
+		for i in 0..self.nodes.len() {
+			if self.nodes[i].height > 0 {
+				self.refresh_quad_node(i as u32);
+			} else {
+				self.quads[i] = QuadAabb4::EMPTY;
+			}
+		}
 	}
 
 	/// Returns the total number of `update_leaf*` calls executed on this tree.
@@ -163,6 +200,10 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 	}
 
 	fn refresh_quad_node(&mut self, idx: u32) {
+		if self.defer_quad_refresh {
+			self.quads_dirty = true;
+			return;
+		}
 		if idx == NONE {
 			return;
 		}
@@ -234,15 +275,24 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 		};
 	}
 
-	/// Inserts a new leaf carrying `payload` and fattened `aabb`, returning its node index.
-	pub fn insert_leaf(&mut self, payload: T, aabb: &Aabb) -> u32 {
+	/// Inserts a new leaf carrying `payload` and `aabb` padded by `margin`, returning its node index.
+	pub fn insert_leaf_with_margin(&mut self, payload: T, aabb: &Aabb, margin: f32) -> u32 {
 		let leaf = self.allocate_node();
-		let fat = Vec3::splat(0.1);
-		self.nodes[leaf as usize].aabb = aabb.expanded(fat);
+		let m = margin.max(0.0);
+		self.nodes[leaf as usize].aabb = if m > 0.0 {
+			aabb.expanded(Vec3::splat(m))
+		} else {
+			*aabb
+		};
 		self.nodes[leaf as usize].payload = Some(payload);
 		self.nodes[leaf as usize].height = 0;
 		self.insert_leaf_into_tree(leaf);
 		leaf
+	}
+
+	/// Inserts a new leaf carrying `payload` and fattened `aabb`, returning its node index.
+	pub fn insert_leaf(&mut self, payload: T, aabb: &Aabb) -> u32 {
+		self.insert_leaf_with_margin(payload, aabb, Self::DEFAULT_FAT_MARGIN)
 	}
 
 	/// Removes `leaf` from the tree and recycles its node slot.
@@ -254,37 +304,18 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 		self.free_node(leaf);
 	}
 
-	/// Updates `node_index` to enclose `new_aabb`, reinserting only when escaping fat bounds.
-	///
-	/// # Panics
-	///
-	/// Panics if `node_index` does not refer to a leaf carrying a payload.
-	pub fn update_leaf(&mut self, node_index: u32, new_aabb: &Aabb) -> u32 {
-		self.update_leaf_calls += 1;
-		if self.nodes[node_index as usize].aabb.contains(new_aabb) {
-			return node_index;
+	#[inline]
+	fn pad_aabb(aabb: &Aabb, margin: f32) -> Aabb {
+		let m = margin.max(0.0);
+		if m > 0.0 {
+			aabb.expanded(Vec3::splat(m))
+		} else {
+			*aabb
 		}
-		let payload = self.nodes[node_index as usize]
-			.payload
-			.expect("leaf must carry payload");
-		self.remove_leaf(node_index);
-		self.insert_leaf(payload, new_aabb)
 	}
 
-	/// Updates `node_index` using velocity-predicted `displacement` when escaping fat bounds.
-	///
-	/// # Panics
-	///
-	/// Panics if `node_index` does not refer to a leaf carrying a payload.
-	pub fn update_leaf_with_displacement(&mut self, node_index: u32, new_aabb: &Aabb, displacement: Vec3) -> u32 {
-		self.update_leaf_calls += 1;
-		if self.nodes[node_index as usize].aabb.contains(new_aabb) {
-			return node_index;
-		}
-		let payload = self.nodes[node_index as usize]
-			.payload
-			.expect("leaf must carry payload");
-		self.remove_leaf(node_index);
+	#[inline]
+	fn expand_with_displacement(new_aabb: &Aabb, displacement: Vec3, margin: f32) -> Aabb {
 		let mut expanded = *new_aabb;
 		let d = displacement * 2.0;
 		if d.x < 0.0 {
@@ -302,7 +333,91 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 		} else {
 			expanded.max.z += d.z;
 		}
-		self.insert_leaf(payload, &expanded)
+		Self::pad_aabb(&expanded, margin)
+	}
+
+	fn reinsert_leaf_in_place(&mut self, node_index: u32, fat_aabb: Aabb) -> u32 {
+		self.remove_leaf_from_tree(node_index);
+		let node = &mut self.nodes[node_index as usize];
+		node.aabb = fat_aabb;
+		node.parent = NONE;
+		node.left = NONE;
+		node.right = NONE;
+		node.height = 0;
+		if (node_index as usize) < self.quads.len() {
+			self.quads[node_index as usize] = QuadAabb4::EMPTY;
+		}
+		self.insert_leaf_into_tree(node_index);
+		node_index
+	}
+
+	/// Updates `node_index` to enclose `new_aabb`, reinserting in place with `margin` only when escaping fat bounds.
+	///
+	/// # Panics
+	///
+	/// Panics if `node_index` does not refer to a leaf carrying a payload.
+	pub fn update_leaf_with_margin(&mut self, node_index: u32, new_aabb: &Aabb, margin: f32) -> u32 {
+		self.update_leaf_calls += 1;
+		if self.nodes[node_index as usize].aabb.contains(new_aabb) {
+			return node_index;
+		}
+		let _ = self.nodes[node_index as usize]
+			.payload
+			.expect("leaf must carry payload");
+		self.reinsert_leaf_in_place(node_index, Self::pad_aabb(new_aabb, margin))
+	}
+
+	/// Unconditionally reinserts `node_index` in place with `new_aabb` padded by `margin`.
+	///
+	/// # Panics
+	///
+	/// Panics if `node_index` does not refer to a leaf carrying a payload.
+	pub fn reinsert_leaf_with_margin(&mut self, node_index: u32, new_aabb: &Aabb, margin: f32) -> u32 {
+		self.update_leaf_calls += 1;
+		let _ = self.nodes[node_index as usize]
+			.payload
+			.expect("leaf must carry payload");
+		self.reinsert_leaf_in_place(node_index, Self::pad_aabb(new_aabb, margin))
+	}
+
+	/// Updates `node_index` to enclose `new_aabb`, reinserting only when escaping fat bounds.
+	///
+	/// # Panics
+	///
+	/// Panics if `node_index` does not refer to a leaf carrying a payload.
+	pub fn update_leaf(&mut self, node_index: u32, new_aabb: &Aabb) -> u32 {
+		self.update_leaf_with_margin(node_index, new_aabb, Self::DEFAULT_FAT_MARGIN)
+	}
+
+	/// Updates `node_index` using velocity-predicted `displacement` when escaping fat bounds.
+	///
+	/// # Panics
+	///
+	/// Panics if `node_index` does not refer to a leaf carrying a payload.
+	pub fn update_leaf_with_displacement(&mut self, node_index: u32, new_aabb: &Aabb, displacement: Vec3) -> u32 {
+		self.update_leaf_calls += 1;
+		if self.nodes[node_index as usize].aabb.contains(new_aabb) {
+			return node_index;
+		}
+		let _ = self.nodes[node_index as usize]
+			.payload
+			.expect("leaf must carry payload");
+		let fat = Self::expand_with_displacement(new_aabb, displacement, Self::DEFAULT_FAT_MARGIN);
+		self.reinsert_leaf_in_place(node_index, fat)
+	}
+
+	/// Unconditionally reinserts `node_index` in place with `new_aabb` and velocity-predicted `displacement`.
+	///
+	/// # Panics
+	///
+	/// Panics if `node_index` does not refer to a leaf carrying a payload.
+	pub fn reinsert_leaf_with_displacement(&mut self, node_index: u32, new_aabb: &Aabb, displacement: Vec3) -> u32 {
+		self.update_leaf_calls += 1;
+		let _ = self.nodes[node_index as usize]
+			.payload
+			.expect("leaf must carry payload");
+		let fat = Self::expand_with_displacement(new_aabb, displacement, Self::DEFAULT_FAT_MARGIN);
+		self.reinsert_leaf_in_place(node_index, fat)
 	}
 
 	/// Visits all leaves whose fattened AABB intersects `query`.
@@ -1011,6 +1126,80 @@ mod tests {
 				actual.sort_unstable();
 				assert_eq!(actual, expected);
 			}
+		}
+	}
+
+	#[test]
+	fn leaf_updates_preserve_node_index_in_place() {
+		// Single-node tree
+		let mut single: DynamicBvh<u32> = DynamicBvh::new();
+		let a0 = Aabb::from_center_half_extents(Vec3::ZERO, Vec3::splat(0.5));
+		let n0 = single.insert_leaf(1, &a0);
+		let a1 = Aabb::from_center_half_extents(Vec3::new(10.0, 0.0, 0.0), Vec3::splat(0.5));
+		assert_eq!(single.update_leaf(n0, &a1), n0);
+		assert_eq!(single.update_leaf_with_margin(n0, &a0, 0.001), n0);
+		assert_eq!(
+			single.update_leaf_with_displacement(n0, &a1, Vec3::new(2.0, 0.0, 0.0)),
+			n0
+		);
+		assert_eq!(
+			single.reinsert_leaf_with_displacement(n0, &a0, Vec3::ZERO),
+			n0
+		);
+
+		// Multi-node tree
+		let mut bvh: DynamicBvh<u32> = DynamicBvh::new();
+		let mut nodes = Vec::new();
+		for i in 0..32u32 {
+			let aabb = Aabb::from_center_half_extents(Vec3::new(i as f32 * 2.0, 0.0, 0.0), Vec3::splat(0.5));
+			nodes.push(bvh.insert_leaf(i, &aabb));
+		}
+		for (i, &node) in nodes.iter().enumerate() {
+			let far = Aabb::from_center_half_extents(Vec3::new(i as f32 * 3.0, 5.0, -2.0), Vec3::splat(0.5));
+			assert_eq!(bvh.update_leaf(node, &far), node);
+			let back = Aabb::from_center_half_extents(Vec3::new(i as f32 * 2.0, -5.0, 2.0), Vec3::splat(0.5));
+			assert_eq!(bvh.update_leaf_with_margin(node, &back, DynamicBvh::<u32>::STATIC_FAT_MARGIN), node);
+			let moved = Aabb::from_center_half_extents(Vec3::new(i as f32 * 2.0, 10.0, 0.0), Vec3::splat(0.5));
+			assert_eq!(bvh.update_leaf_with_displacement(node, &moved, Vec3::new(1.0, 2.0, 0.0)), node);
+			assert_eq!(bvh.reinsert_leaf_with_displacement(node, &moved, Vec3::ZERO), node);
+			assert!(bvh.node_aabb(node).unwrap().contains(&moved));
+		}
+	}
+
+	#[test]
+	fn batch_update_matches_scalar_query_4wide() {
+		let mut bvh: DynamicBvh<u32> = DynamicBvh::new();
+		let mut nodes = Vec::new();
+		for i in 0..64u32 {
+			let x = (i % 8) as f32 * 2.5;
+			let z = (i / 8) as f32 * 2.5;
+			let aabb = Aabb::from_center_half_extents(Vec3::new(x, 0.0, z), Vec3::splat(0.6));
+			nodes.push(bvh.insert_leaf(i, &aabb));
+		}
+
+		bvh.begin_batch_update();
+		for (i, &node) in nodes.iter().enumerate() {
+			let x = ((i + 3) % 8) as f32 * 2.4;
+			let y = ((i * 7) % 5) as f32 * 0.5;
+			let z = (i / 8) as f32 * 2.5;
+			let moved = Aabb::from_center_half_extents(Vec3::new(x, y, z), Vec3::splat(0.6));
+			bvh.reinsert_leaf_with_displacement(node, &moved, Vec3::new(0.1, -0.2, 0.05));
+		}
+		bvh.end_batch_update();
+
+		for i in 0..16u32 {
+			let q = Aabb::from_center_half_extents(
+				Vec3::new((i % 4) as f32 * 4.0, 0.5, (i / 4) as f32 * 4.0),
+				Vec3::splat(3.5),
+			);
+			let mut expected = Vec::new();
+			bvh.query_aabb(&q, |p| expected.push(p));
+			expected.sort_unstable();
+
+			let mut actual = Vec::new();
+			bvh.query_aabb_4wide(&q, |p| actual.push(p));
+			actual.sort_unstable();
+			assert_eq!(actual, expected);
 		}
 	}
 }

@@ -3,12 +3,14 @@
 
 use super::{PhysicsWorld, StepProfile};
 use crate::collision_system::{
-	apply_ccd_pass, step_collision_detection, sync_bvh_for_queries, sync_dirty_bodies, update_broadphase,
+	BroadphaseConfig, apply_ccd_pass_candidates, collect_ccd_candidates, step_collision_detection,
+	sync_bvh_for_queries, sync_dirty_bodies, update_broadphase,
 };
 use crate::hierarchy::step_hierarchy;
 use crate::integrator::{integrate_positions, integrate_velocities};
 use crate::island::update_sleep;
 use baryon_core::BodyType;
+use std::sync::PoisonError;
 use std::time::Instant;
 
 impl PhysicsWorld {
@@ -64,6 +66,7 @@ impl PhysicsWorld {
 		}
 		let t_step_start = Instant::now();
 		let mut profile = StepProfile::default();
+		self.solver_workspace.reset_step_profile();
 		let mut sub_steps_left = settings.max_sub_steps;
 
 		self.refresh_handle_caches();
@@ -94,35 +97,63 @@ impl PhysicsWorld {
 
 				// 1b. Continuous collision detection.
 				let t_ccd0 = Instant::now();
+				let expansion = settings.broad_phase_velocity_expansion.max(sub_dt);
 				if self.has_dirty_aabbs {
-					sync_dirty_bodies(&mut self.storage, &self.ordered_handles, &mut self.bvh);
+					sync_dirty_bodies(
+						&mut self.storage,
+						&self.ordered_handles,
+						self.bvh.get_mut().unwrap_or_else(PoisonError::into_inner),
+					);
 					self.has_dirty_aabbs = false;
 				}
-				let did_ccd = apply_ccd_pass(
-					&mut self.storage,
+				let did_ccd = if collect_ccd_candidates(
+					&self.storage,
 					&self.dynamic_handles,
-					&self.bvh,
-					&self.joints,
-					&self.body_to_joints,
-					acceleration_field,
 					sub_dt,
-					self.contact_filter.as_deref(),
-					settings.thread_count,
 					&mut self.scratch_arena.ccd_candidates,
-					&mut self.scratch_arena.ccd_updates,
-				);
+				) {
+					if *self.bvh_query_dirty.get_mut() {
+						sync_bvh_for_queries(
+							&mut self.storage,
+							&self.non_static_handles,
+							self.bvh.get_mut().unwrap_or_else(PoisonError::into_inner),
+							&mut self.broadphase_workspace,
+							expansion,
+							settings.thread_count,
+						);
+						*self.bvh_query_dirty.get_mut() = false;
+					}
+					apply_ccd_pass_candidates(
+						&mut self.storage,
+						self.bvh.get_mut().unwrap_or_else(PoisonError::into_inner),
+						&self.joints,
+						&self.body_to_joints,
+						acceleration_field,
+						sub_dt,
+						self.contact_filter.as_deref(),
+						settings.thread_count,
+						&self.scratch_arena.ccd_candidates,
+						&mut self.scratch_arena.ccd_updates,
+					)
+				} else {
+					false
+				};
 				profile.ccd_ms += elapsed_ms(t_ccd0);
 
 				// 2. Broadphase update & candidate pair collection.
 				let t_bp0 = Instant::now();
-				let expansion = settings.broad_phase_velocity_expansion.max(sub_dt);
 				update_broadphase(
 					&mut self.storage,
 					&self.ordered_handles,
-					&mut self.bvh,
+					self.bvh.get_mut().unwrap_or_else(PoisonError::into_inner),
 					&mut self.broadphase_workspace,
-					expansion,
-					settings.thread_count,
+					BroadphaseConfig {
+						velocity_expansion: expansion,
+						sub_dt,
+						enable_speculative: settings.speculative_contacts_enabled(),
+						max_speculative_distance: settings.max_speculative_distance,
+						thread_count: settings.thread_count,
+					},
 				);
 				if !self.joints.is_empty() {
 					let body_to_joints = &self.body_to_joints;
@@ -226,18 +257,24 @@ impl PhysicsWorld {
 					);
 				}
 
-				// 7. Parent-child hierarchy propagation & BVH query sync.
+				// 7. Parent-child hierarchy propagation & deferred BVH query sync.
 				let did_hierarchy = step_hierarchy(&mut self.storage, &self.ordered_handles);
-				if did_hierarchy || did_ccd {
-					sync_dirty_bodies(&mut self.storage, &self.ordered_handles, &mut self.bvh);
-				}
 				if sub == num_sub - 1 {
-					sync_bvh_for_queries(
-						&mut self.storage,
-						&self.non_static_handles,
-						&mut self.bvh,
-						settings.thread_count,
-					);
+					if did_hierarchy {
+						self.has_dirty_aabbs = true;
+					}
+					*self.bvh_query_dirty.get_mut() = true;
+				} else {
+					if did_hierarchy || did_ccd {
+						let t_sync0 = Instant::now();
+						sync_dirty_bodies(
+							&mut self.storage,
+							&self.ordered_handles,
+							self.bvh.get_mut().unwrap_or_else(PoisonError::into_inner),
+						);
+						profile.broadphase_ms += elapsed_ms(t_sync0);
+					}
+					*self.bvh_query_dirty.get_mut() = true;
 				}
 			}
 

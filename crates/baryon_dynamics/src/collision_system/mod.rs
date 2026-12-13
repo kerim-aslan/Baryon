@@ -8,8 +8,11 @@ mod pair_narrowphase;
 mod speculative;
 mod terrain_compound;
 
-pub(crate) use broadphase::{BroadphaseWorkspace, sync_bvh_for_queries, sync_dirty_bodies, update_broadphase};
-pub(crate) use ccd::{CcdUpdate, apply_ccd_pass};
+pub(crate) use broadphase::{
+	BroadphaseConfig, BroadphaseWorkspace, sync_bvh_for_queries, sync_bvh_for_queries_readonly, sync_dirty_bodies,
+	update_broadphase,
+};
+pub(crate) use ccd::{CcdUpdate, apply_ccd_pass_candidates, collect_ccd_candidates};
 pub(crate) use manifold_store::ManifoldStore;
 
 use crate::events::CollisionEvent;
@@ -146,7 +149,7 @@ pub(crate) fn step_collision_detection(
 		};
 
 		#[cfg(feature = "parallel")]
-		if thread_count > 1 && pairs.len() >= 32 {
+		if thread_count > 1 && pairs.len() >= 128 {
 			slots_buf.par_extend(pairs.par_iter().filter_map(|&pair| {
 				let slot = run_pair(pair);
 				if slot.manifold.is_some()

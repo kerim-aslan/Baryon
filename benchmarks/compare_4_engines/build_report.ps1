@@ -1,4 +1,7 @@
-﻿$scratch = "C:\Users\Kerim Aslan\.gemini\antigravity\brain\1a72b9ce-96a6-4719-b1a3-5eddd4761008\scratch\bench_cpp"
+param(
+    [string]$BinDir = $(if ($env:BENCH_CPP_DIR) { $env:BENCH_CPP_DIR } else { Join-Path $PSScriptRoot "bin" })
+)
+$scratch = $BinDir
 
 $scaleJolt   = Get-Content "$scratch\scale_jolt.json" -Raw -Encoding UTF8
 $scalePhysX  = Get-Content "$scratch\scale_physx.json" -Raw -Encoding UTF8

@@ -180,8 +180,9 @@ impl PhysicsWorld {
 		}
 
 		let candidates: Vec<BodyHandle> = if let Some(bounds) = fluid.bounds {
+			self.ensure_bvh_synced_mut();
 			let mut hits = Vec::new();
-			self.bvh.query_aabb(&bounds, |handle| hits.push(handle));
+			self.bvh_mut().query_aabb(&bounds, |handle| hits.push(handle));
 			hits.sort_unstable();
 			hits
 		} else {

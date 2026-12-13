@@ -8,9 +8,23 @@ use baryon_math::{DVec3, F32x4, Pose, Vec3, Vec3x4, integrate_quat_delta};
 use rayon::prelude::*;
 
 #[cfg(feature = "parallel")]
-const PARALLEL_THRESHOLD: usize = 64;
+const PARALLEL_THRESHOLD: usize = 1024;
 #[cfg(feature = "parallel")]
 const MIN_PARALLEL_CHUNK_SIZE: usize = 64;
+
+#[cfg(feature = "parallel")]
+fn has_at_least_awake(states: &[BodyState], min_awake: usize) -> bool {
+	let mut count = 0usize;
+	for s in states {
+		if s.body_type != BodyType::Static && !s.is_sleeping() {
+			count += 1;
+			if count >= min_awake {
+				return true;
+			}
+		}
+	}
+	false
+}
 
 /// Advances rotational velocity under Euler's free-body equations using `f64` RK4
 /// with monotone rotational kinetic-energy projection.
@@ -372,7 +386,7 @@ pub(crate) fn integrate_velocities(
 	let states = &storage.states;
 
 	#[cfg(feature = "parallel")]
-	if thread_count > 1 && poses.len() >= PARALLEL_THRESHOLD {
+	if thread_count > 1 && poses.len() >= PARALLEL_THRESHOLD && has_at_least_awake(states, PARALLEL_THRESHOLD) {
 		let chunk_size = poses
 			.len()
 			.div_ceil(thread_count.max(1) * 4)
@@ -418,7 +432,7 @@ pub(crate) fn integrate_positions(storage: &mut BodyStorage, dt: f32, thread_cou
 	let states = &mut storage.states;
 
 	#[cfg(feature = "parallel")]
-	if thread_count > 1 && poses.len() >= PARALLEL_THRESHOLD {
+	if thread_count > 1 && poses.len() >= PARALLEL_THRESHOLD && has_at_least_awake(states, PARALLEL_THRESHOLD) {
 		let chunk_size = poses
 			.len()
 			.div_ceil(thread_count.max(1) * 4)

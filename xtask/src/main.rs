@@ -27,6 +27,10 @@ fn main() -> ExitCode {
 		"fmt" => run_fmt(),
 		"doc" => run_doc(),
 		"bench" => run_bench(),
+		"perf" => {
+			let rest: Vec<String> = args.collect();
+			run_perf(&rest)
+		}
 		"observer" => run_observer(),
 		"ci" => run_ci(),
 		"help" | "--help" | "-h" => {
@@ -63,6 +67,7 @@ fn print_usage() {
          \ttest        Run cargo test --workspace\n\
          \tdoc         Build docs for baryon and crates/* with RUSTDOCFLAGS=-D warnings\n\
          \tbench       Compile all Criterion micro-benchmarks (cargo bench --no-run)\n\
+         \tperf        Run phase-breakdown performance matrix (pass --help after -- for options)\n\
          \tobserver    Lint and test observer/ if present\n\
          \thelp        Show this message"
 	);
@@ -190,6 +195,19 @@ fn run_doc() -> Result<(), ()> {
 
 fn run_bench() -> Result<(), ()> {
 	cargo_cmd(&["bench", "--workspace", "--no-run"], &[], None)
+}
+
+fn run_perf(extra_args: &[String]) -> Result<(), ()> {
+	let mut args: Vec<&str> = vec!["bench", "--bench", "perf_matrix", "--"];
+	let forwarded = if extra_args.first().map(String::as_str) == Some("--") {
+		&extra_args[1..]
+	} else {
+		extra_args
+	};
+	for arg in forwarded {
+		args.push(arg.as_str());
+	}
+	cargo_cmd(&args, &[], None)
 }
 
 fn run_observer() -> Result<(), ()> {

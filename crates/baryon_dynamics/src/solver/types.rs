@@ -7,20 +7,45 @@ use crate::joint::Joint;
 use baryon_core::{BodyHandle, BodyState, BodyType, JointHandle, LockAxis, MassProps, Material, Motion, PhysicsConstants};
 use baryon_math::{Mat3, Pose, Vec3, integrate_quat_delta};
 use bumpalo::Bump;
+#[cfg(feature = "parallel")]
+use core::sync::atomic::{AtomicU32, Ordering};
 use rustc_hash::FxHashMap;
 
 pub(super) const WARM_START_JOINT_FACTOR: f32 = 0.95;
 pub(super) const WARM_START_CONTACT_FACTOR: f32 = 1.0;
 pub(super) const WARM_START_TANGENT_FACTOR: f32 = 0.95;
 
+/// Detailed per-step breakdown of constraint solver phases and graph-coloring buckets.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SolverProfile {
+	/// Time spent building and partitioning island work buffers (ms).
+	pub prepare_ms: f64,
+	/// Time spent in deterministic greedy graph coloring across velocity and NGS passes (ms).
+	pub coloring_ms: f64,
+	/// Time spent solving velocity constraints including coloring and warm-starting (ms).
+	pub velocity_solve_ms: f64,
+	/// Time spent writing solved velocities and contact impulses back to world storage (ms).
+	pub velocity_writeback_ms: f64,
+	/// Time spent solving post-integration NGS/PCG position constraints (ms).
+	pub ngs_solve_ms: f64,
+	/// Time spent writing projected poses and world inertias back to world storage (ms).
+	pub ngs_writeback_ms: f64,
+	/// Sum of contact and joint color bucket counts across active colored islands in the velocity pass.
+	pub velocity_color_buckets: usize,
+	/// Sum of contact and joint color bucket counts across active colored islands in the NGS pass.
+	pub ngs_color_buckets: usize,
+	/// Number of active islands that used graph coloring during the step.
+	pub colored_islands: usize,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct SolverBody {
+	#[allow(dead_code)]
 	pub(super) handle: BodyHandle,
 	pub(super) pose: Pose,
 	pub(super) linear_velocity: Vec3,
 	pub(super) angular_velocity: Vec3,
 	pub(super) inv_mass_vec: Vec3,
-	pub(super) mass_props: MassProps,
 	pub(super) inv_inertia: Mat3,
 	pub(super) friction: f32,
 	pub(super) restitution: f32,
@@ -41,12 +66,9 @@ impl SolverBody {
 		let is_dynamic = state.body_type == BodyType::Dynamic && !state.is_sleeping();
 		let inv_m = if is_dynamic { mass_props_in.inverse_mass } else { 0.0 };
 		let inv_mass_vec = compute_inv_mass_vec(inv_m, state.locked_axes);
-		let mut mass_props = *mass_props_in;
 		let inv_inertia = if is_dynamic {
-			mass_props.update_world_inertia(pose.orientation, BodyType::Dynamic, state.locked_axes);
-			mass_props.inverse_inertia_tensor
+			mass_props_in.inverse_inertia_tensor
 		} else {
-			mass_props.inverse_inertia_tensor = Mat3::ZERO;
 			Mat3::ZERO
 		};
 		Self {
@@ -55,7 +77,6 @@ impl SolverBody {
 			linear_velocity: motion.linear_velocity,
 			angular_velocity: motion.angular_velocity,
 			inv_mass_vec,
-			mass_props,
 			inv_inertia,
 			friction: material.friction,
 			restitution: material.restitution,
@@ -79,30 +100,79 @@ impl SolverBody {
 	}
 
 	#[inline]
-	pub(super) fn apply_ngs(&mut self, lin_imp: Vec3, ang_imp: Vec3) {
+	pub(super) fn apply_ngs(&mut self, mass_props: &MassProps, lin_imp: Vec3, ang_imp: Vec3) {
 		apply_ngs_raw(
 			&mut self.pose,
 			&mut self.inv_inertia,
 			self.inv_mass_vec,
-			&self.mass_props,
+			mass_props,
 			self.locked_axes,
 			self.is_dynamic,
 			lin_imp,
 			ang_imp,
 		);
-		if self.is_dynamic {
-			self.mass_props.inverse_inertia_tensor = self.inv_inertia;
-		}
 	}
 }
 
 #[cfg(feature = "parallel")]
-#[derive(Debug, Clone, Copy, Default)]
-pub(super) struct VelPair {
-	pub(super) va: Vec3,
-	pub(super) wa: Vec3,
-	pub(super) vb: Vec3,
-	pub(super) wb: Vec3,
+#[derive(Debug, Default)]
+pub(super) struct AtomicSolverVel {
+	vals: [AtomicU32; 6],
+}
+
+#[cfg(feature = "parallel")]
+impl AtomicSolverVel {
+	#[inline]
+	pub(super) fn load(&self) -> (Vec3, Vec3) {
+		(
+			Vec3::new(
+				f32::from_bits(self.vals[0].load(Ordering::Relaxed)),
+				f32::from_bits(self.vals[1].load(Ordering::Relaxed)),
+				f32::from_bits(self.vals[2].load(Ordering::Relaxed)),
+			),
+			Vec3::new(
+				f32::from_bits(self.vals[3].load(Ordering::Relaxed)),
+				f32::from_bits(self.vals[4].load(Ordering::Relaxed)),
+				f32::from_bits(self.vals[5].load(Ordering::Relaxed)),
+			),
+		)
+	}
+
+	#[inline]
+	pub(super) fn store(&self, lin: Vec3, ang: Vec3) {
+		self.vals[0].store(lin.x.to_bits(), Ordering::Relaxed);
+		self.vals[1].store(lin.y.to_bits(), Ordering::Relaxed);
+		self.vals[2].store(lin.z.to_bits(), Ordering::Relaxed);
+		self.vals[3].store(ang.x.to_bits(), Ordering::Relaxed);
+		self.vals[4].store(ang.y.to_bits(), Ordering::Relaxed);
+		self.vals[5].store(ang.z.to_bits(), Ordering::Relaxed);
+	}
+
+	#[inline]
+	pub(super) fn load_mut(&mut self) -> (Vec3, Vec3) {
+		(
+			Vec3::new(
+				f32::from_bits(*self.vals[0].get_mut()),
+				f32::from_bits(*self.vals[1].get_mut()),
+				f32::from_bits(*self.vals[2].get_mut()),
+			),
+			Vec3::new(
+				f32::from_bits(*self.vals[3].get_mut()),
+				f32::from_bits(*self.vals[4].get_mut()),
+				f32::from_bits(*self.vals[5].get_mut()),
+			),
+		)
+	}
+
+	#[inline]
+	pub(super) fn store_mut(&mut self, lin: Vec3, ang: Vec3) {
+		*self.vals[0].get_mut() = lin.x.to_bits();
+		*self.vals[1].get_mut() = lin.y.to_bits();
+		*self.vals[2].get_mut() = lin.z.to_bits();
+		*self.vals[3].get_mut() = ang.x.to_bits();
+		*self.vals[4].get_mut() = ang.y.to_bits();
+		*self.vals[5].get_mut() = ang.z.to_bits();
+	}
 }
 
 #[cfg(feature = "parallel")]
@@ -283,9 +353,11 @@ impl Block2x2 {
 		let ra1_n = r_a1.cross(normal);
 		let rb1_n = r_b1.cross(normal);
 
-		let k00 = eff_inv_mass_n + (inv_i_a * ra0_n).dot(ra0_n) + (inv_i_b * rb0_n).dot(rb0_n);
+		let ia_ra0 = inv_i_a * ra0_n;
+		let ib_rb0 = inv_i_b * rb0_n;
+		let k00 = eff_inv_mass_n + ia_ra0.dot(ra0_n) + ib_rb0.dot(rb0_n);
 		let k11 = eff_inv_mass_n + (inv_i_a * ra1_n).dot(ra1_n) + (inv_i_b * rb1_n).dot(rb1_n);
-		let k01 = eff_inv_mass_n + (inv_i_a * ra0_n).dot(ra1_n) + (inv_i_b * rb0_n).dot(rb1_n);
+		let k01 = eff_inv_mass_n + ia_ra0.dot(ra1_n) + ib_rb0.dot(rb1_n);
 		Self::from_raw(k00, k11, k01)
 	}
 
@@ -364,13 +436,18 @@ pub(super) struct IslandWork {
 	pub(super) broken_events: Vec<JointBreakEvent>,
 	pub(super) cached_contacts: Vec<PrecomputedManifold>,
 	#[cfg(feature = "parallel")]
-	pub(super) vel_pairs: Vec<VelPair>,
+	pub(super) atomic_vels: Vec<AtomicSolverVel>,
 	#[cfg(feature = "parallel")]
 	pub(super) ngs_pairs: Vec<NgsPair>,
 	pub(super) pcg_scratch: PcgScratch,
 	pub(super) scratch_bump: Bump,
 	pub(super) contact_colors: Option<ColorBuckets>,
+	pub(super) perm: Vec<usize>,
 	pub(super) active_contact_count: usize,
+	pub(super) last_vel_coloring_ms: f64,
+	pub(super) last_vel_color_buckets: usize,
+	pub(super) last_ngs_coloring_ms: f64,
+	pub(super) last_ngs_color_buckets: usize,
 }
 
 impl IslandWork {
@@ -386,7 +463,12 @@ impl IslandWork {
 		self.cached_contacts.clear();
 		self.scratch_bump.reset();
 		self.contact_colors = None;
+		self.perm.clear();
 		self.active_contact_count = 0;
+		self.last_vel_coloring_ms = 0.0;
+		self.last_vel_color_buckets = 0;
+		self.last_ngs_coloring_ms = 0.0;
+		self.last_ngs_color_buckets = 0;
 	}
 }
 

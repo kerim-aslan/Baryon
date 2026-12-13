@@ -98,5 +98,9 @@ harness = false
 name = "bench_gjk_epa"
 harness = false
 
+[[bench]]
+name = "perf_matrix"
+harness = false
+
 [lints]
 workspace = true

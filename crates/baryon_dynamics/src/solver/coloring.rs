@@ -1,7 +1,7 @@
 // Copyright (C) 2025-2026 Kerim Aslan
 // SPDX-License-Identifier: GPL-3.0-only
 
-pub(crate) const COLORING_THRESHOLD: usize = 48;
+pub(crate) const COLORING_THRESHOLD: usize = 128;
 #[cfg(feature = "parallel")]
 pub(super) const MIN_RAYON_BUCKET_SIZE: usize = 128;
 #[cfg(feature = "parallel")]

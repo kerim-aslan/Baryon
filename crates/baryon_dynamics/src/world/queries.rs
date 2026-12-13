@@ -177,7 +177,8 @@ impl PhysicsWorld {
 		}
 		let ray = Ray::try_new(origin, direction, max_dist)?;
 		let mut best: Option<RaycastHit> = None;
-		self.bvh.query_ray_pruned(&ray, |handle, cur_t_max| {
+		let bvh = self.bvh_for_query();
+		bvh.query_ray_pruned(&ray, |handle, cur_t_max| {
 			let Some(d) = self.storage.dense_index(handle) else {
 				return cur_t_max;
 			};
@@ -240,7 +241,8 @@ impl PhysicsWorld {
 		let Some(ray) = Ray::try_new(origin, direction, max_dist) else {
 			return hits;
 		};
-		self.bvh.query_ray(&ray, |handle| {
+		let bvh = self.bvh_for_query();
+		bvh.query_ray(&ray, |handle| {
 			let Some(d) = self.storage.dense_index(handle) else {
 				return;
 			};
@@ -286,7 +288,8 @@ impl PhysicsWorld {
 			return out;
 		}
 		let query_aabb = shape.compute_local_aabb().transform_by_pose(pose);
-		self.bvh.query_aabb(&query_aabb, |handle| {
+		let bvh = self.bvh_for_query();
+		bvh.query_aabb(&query_aabb, |handle| {
 			let Some(d) = self.storage.dense_index(handle) else {
 				return;
 			};
@@ -381,7 +384,8 @@ impl PhysicsWorld {
 		let mut closest_dist = max_distance;
 		let mut best: Option<SweepHit> = None;
 
-		self.bvh.query_aabb(&swept_aabb, |handle| {
+		let bvh = self.bvh_for_query();
+		bvh.query_aabb(&swept_aabb, |handle| {
 			let Some(d) = self.storage.dense_index(handle) else {
 				return;
 			};
@@ -460,7 +464,8 @@ impl PhysicsWorld {
 		let end_aabb = local_aabb.transform_by_pose(&end_pose);
 		let swept_aabb = start_aabb.merged(&end_aabb).expanded(Vec3::splat(0.05));
 
-		self.bvh.query_aabb(&swept_aabb, |handle| {
+		let bvh = self.bvh_for_query();
+		bvh.query_aabb(&swept_aabb, |handle| {
 			let Some(d) = self.storage.dense_index(handle) else {
 				return;
 			};
@@ -595,11 +600,12 @@ impl PhysicsWorld {
 		let mut resolved = false;
 		let mut candidates: Vec<BodyHandle> = Vec::new();
 		let mut iter_hits: Vec<DepenetrationHit> = Vec::new();
+		let bvh = self.bvh_for_query();
 
 		for _ in 0..iters {
 			let query_aabb = local_aabb.transform_by_pose(&cur_pose).expanded(Vec3::splat(0.01));
 			candidates.clear();
-			self.bvh.query_aabb(&query_aabb, |handle| candidates.push(handle));
+			bvh.query_aabb(&query_aabb, |handle| candidates.push(handle));
 			candidates.sort_unstable();
 			candidates.dedup();
 
@@ -653,7 +659,7 @@ impl PhysicsWorld {
 		if !resolved {
 			let query_aabb = local_aabb.transform_by_pose(&cur_pose).expanded(Vec3::splat(0.01));
 			candidates.clear();
-			self.bvh.query_aabb(&query_aabb, |handle| candidates.push(handle));
+			bvh.query_aabb(&query_aabb, |handle| candidates.push(handle));
 			candidates.sort_unstable();
 			candidates.dedup();
 
@@ -711,7 +717,8 @@ impl PhysicsWorld {
 		};
 		let mut best: Option<ClosestPointHit> = None;
 
-		self.bvh.query_point_pruned(point, max_dist_sq, |handle, cur_max_d2| {
+		let bvh = self.bvh_for_query();
+		bvh.query_point_pruned(point, max_dist_sq, |handle, cur_max_d2| {
 			let Some(d) = self.storage.dense_index(handle) else {
 				return cur_max_d2;
 			};

@@ -18,6 +18,250 @@ fn compute_tight_local_query_aabb(local_conv: &Aabb, pose_conv: &Pose, pose_targ
 	local_conv.transform_by_pose(&rel_pose).expanded(Vec3::splat(margin))
 }
 
+#[inline]
+fn compute_local_bounding_sphere(body_conv: BodyView<'_>, pose_target: &Pose) -> (Vec3, f32) {
+	let inv_rot = pose_target.orientation.conjugate();
+	match body_conv.collider.shape {
+		Shape::Sphere { radius } => (inv_rot * (body_conv.pose.position - pose_target.position), radius),
+		_ => {
+			let center_world = body_conv.pose.transform_point(body_conv.collider.local_aabb.center());
+			(
+				inv_rot * (center_world - pose_target.position),
+				body_conv.collider.local_aabb.half_extents().length(),
+			)
+		}
+	}
+}
+
+/// Ericson branch-minimal closest point on triangle `(a, b, c)` to query point `p`.
+#[inline]
+fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+	let ab = b - a;
+	let ac = c - a;
+	let ap = p - a;
+	let d1 = ab.dot(ap);
+	let d2 = ac.dot(ap);
+	if d1 <= 0.0 && d2 <= 0.0 {
+		return a;
+	}
+
+	let bp = p - b;
+	let d3 = ab.dot(bp);
+	let d4 = ac.dot(bp);
+	if d3 >= 0.0 && d4 <= d3 {
+		return b;
+	}
+
+	let vc = d1 * d4 - d3 * d2;
+	if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+		let v = d1 / (d1 - d3);
+		return a + ab * v;
+	}
+
+	let cp = p - c;
+	let d5 = ab.dot(cp);
+	let d6 = ac.dot(cp);
+	if d6 >= 0.0 && d5 <= d6 {
+		return c;
+	}
+
+	let vb = d5 * d2 - d1 * d6;
+	if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+		let w = d2 / (d2 - d6);
+		return a + ac * w;
+	}
+
+	let va = d3 * d6 - d5 * d4;
+	if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+		let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+		return b + (c - b) * w;
+	}
+
+	let denom = 1.0 / (va + vb + vc);
+	let v = vb * denom;
+	let w = vc * denom;
+	a + ab * v + ac * w
+}
+
+/// Ericson closest points between segments `(p1, q1)` and `(p2, q2)`.
+#[inline]
+fn closest_points_segment_segment(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (Vec3, Vec3) {
+	let d1 = q1 - p1;
+	let d2 = q2 - p2;
+	let r = p1 - p2;
+	let a = d1.length_squared();
+	let e = d2.length_squared();
+	let f = d2.dot(r);
+
+	let (s, t) = if a <= 1e-12 && e <= 1e-12 {
+		(0.0, 0.0)
+	} else if a <= 1e-12 {
+		(0.0, (f / e).clamp(0.0, 1.0))
+	} else {
+		let c = d1.dot(r);
+		if e <= 1e-12 {
+			((-c / a).clamp(0.0, 1.0), 0.0)
+		} else {
+			let b = d1.dot(d2);
+			let denom = a * e - b * b;
+			let mut s = if denom != 0.0 {
+				((b * f - c * e) / denom).clamp(0.0, 1.0)
+			} else {
+				0.0
+			};
+			let mut t = (b * s + f) / e;
+			if t < 0.0 {
+				t = 0.0;
+				s = (-c / a).clamp(0.0, 1.0);
+			} else if t > 1.0 {
+				t = 1.0;
+				s = ((b - c) / a).clamp(0.0, 1.0);
+			}
+			(s, t)
+		}
+	};
+	(p1 + d1 * s, p2 + d2 * t)
+}
+
+/// Closest points between segment `(p0, p1)` and triangle `(a, b, c)`, plus whether the segment pierces the interior.
+#[inline]
+fn closest_point_segment_triangle(p0: Vec3, p1: Vec3, a: Vec3, b: Vec3, c: Vec3, tri_n: Vec3) -> (Vec3, Vec3, bool) {
+	let d0 = (p0 - a).dot(tri_n);
+	let d1 = (p1 - a).dot(tri_n);
+	if ((d0 <= 0.0 && d1 >= 0.0) || (d0 >= 0.0 && d1 <= 0.0)) && (d0 - d1).abs() > 1e-12 {
+		let t = (d0 / (d0 - d1)).clamp(0.0, 1.0);
+		let hit = p0 + (p1 - p0) * t;
+		let q = closest_point_on_triangle(hit, a, b, c);
+		if (hit - q).length_squared() <= 1e-10 {
+			return (hit, q, true);
+		}
+	}
+
+	let q0 = closest_point_on_triangle(p0, a, b, c);
+	let mut best_seg = p0;
+	let mut best_tri = q0;
+	let mut best_d2 = (p0 - q0).length_squared();
+
+	let q1 = closest_point_on_triangle(p1, a, b, c);
+	let d2_1 = (p1 - q1).length_squared();
+	if d2_1 < best_d2 {
+		best_d2 = d2_1;
+		best_seg = p1;
+		best_tri = q1;
+	}
+
+	for (ea, eb) in [(a, b), (b, c), (c, a)] {
+		let (sp, tp) = closest_points_segment_segment(p0, p1, ea, eb);
+		let d2 = (sp - tp).length_squared();
+		if d2 < best_d2 {
+			best_d2 = d2;
+			best_seg = sp;
+			best_tri = tp;
+		}
+	}
+
+	(best_seg, best_tri, false)
+}
+
+#[inline]
+fn prepare_triangle_manifold(
+	h_conv: BodyHandle,
+	h_tri_owner: BodyHandle,
+	is_trigger: bool,
+	current_normal: Vec3,
+	penetration: f32,
+	slot: &mut PairContactSlot,
+) -> &mut ContactManifold {
+	if penetration > PhysicsConstants::WAKE_PENETRATION_THRESHOLD {
+		slot.mark_wake(h_conv, h_tri_owner);
+	}
+	let inserted = slot.manifold.is_none();
+	let manifold = slot
+		.manifold
+		.get_or_insert_with(|| ContactManifold::new(h_conv, h_tri_owner));
+	manifold.is_trigger_pair = is_trigger;
+	if !inserted
+		&& manifold.contact_count > 0
+		&& manifold.normal.dot(current_normal) < PhysicsConstants::MANIFOLD_NORMAL_ALIGNMENT_THRESHOLD
+	{
+		manifold.contact_count = 0;
+	}
+	manifold
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accumulate_sphere_triangle_contact(
+	h_conv: BodyHandle,
+	h_tri_owner: BodyHandle,
+	body_conv: BodyView<'_>,
+	pose_tri_owner: &Pose,
+	is_trigger: bool,
+	sphere_center_local: Vec3,
+	radius: f32,
+	tri: &Triangle,
+	active_edges: u8,
+	slot: &mut PairContactSlot,
+) {
+	let e1 = tri.v1 - tri.v0;
+	let e2 = tri.v2 - tri.v0;
+	let n = e1.cross(e2);
+	let n_len_sq = n.length_squared();
+	if n_len_sq <= 1e-12 {
+		return;
+	}
+	let plane_d = (sphere_center_local - tri.v0).dot(n);
+	let radius_sq = radius * radius;
+	if plane_d * plane_d > radius_sq * n_len_sq {
+		return;
+	}
+
+	let q_local = closest_point_on_triangle(sphere_center_local, tri.v0, tri.v1, tri.v2);
+	let diff_local = sphere_center_local - q_local;
+	let dist_sq = diff_local.length_squared();
+	if dist_sq >= radius_sq {
+		return;
+	}
+
+	let dist = dist_sq.sqrt();
+	let raw_penetration = radius - dist;
+	let raw_normal_local = if dist > 1e-6 {
+		diff_local / dist
+	} else {
+		n / n_len_sq.sqrt()
+	};
+	let raw_normal = pose_tri_owner.orientation * raw_normal_local;
+	let raw_world_pt = pose_tri_owner.transform_point(q_local);
+	let current_normal =
+		NarrowPhase::filter_triangle_contact_normal(tri, pose_tri_owner, active_edges, raw_world_pt, raw_normal);
+
+	let mut contact_world_pt = raw_world_pt;
+	let mut contact_pen = raw_penetration;
+	if current_normal.dot(raw_normal) < 0.999 {
+		let v0_w = pose_tri_owner.transform_point(tri.v0);
+		let pole = body_conv.pose.position - current_normal * radius;
+		let plane_pen = (v0_w - pole).dot(current_normal);
+		if plane_pen > 0.0 {
+			contact_world_pt = pole + current_normal * (plane_pen * 0.5);
+			contact_pen = plane_pen;
+		}
+	}
+
+	let manifold = prepare_triangle_manifold(h_conv, h_tri_owner, is_trigger, current_normal, contact_pen, slot);
+	if contact_pen > manifold.penetration || manifold.contact_count == 0 {
+		manifold.normal = current_normal;
+		manifold.penetration = contact_pen;
+		manifold.compute_tangents();
+	}
+	manifold.add_contact(make_surface_contact(
+		contact_world_pt,
+		current_normal,
+		contact_pen,
+		body_conv.pose,
+		pose_tri_owner,
+		1,
+	));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn accumulate_triangle_contact(
 	h_conv: BodyHandle,
@@ -25,11 +269,24 @@ fn accumulate_triangle_contact(
 	body_conv: BodyView<'_>,
 	pose_tri_owner: &Pose,
 	is_trigger: bool,
+	center_local: Vec3,
+	radius_sq: f32,
 	tri: &Triangle,
 	active_edges: u8,
-	use_tri_cross_guard: bool,
 	slot: &mut PairContactSlot,
 ) {
+	let e1 = tri.v1 - tri.v0;
+	let e2 = tri.v2 - tri.v0;
+	let n = e1.cross(e2);
+	let n_len_sq = n.length_squared();
+	if n_len_sq <= 1e-12 {
+		return;
+	}
+	let plane_d = (center_local - tri.v0).dot(n);
+	if plane_d * plane_d > radius_sq * n_len_sq {
+		return;
+	}
+
 	let tri_shape = Shape::Triangle(*tri);
 	let Some(simplex) = NarrowPhase::gjk(&body_conv.collider.shape, body_conv.pose, &tri_shape, pose_tri_owner) else {
 		return;
@@ -45,39 +302,15 @@ fn accumulate_triangle_contact(
 		return;
 	}
 
-	if info.penetration > PhysicsConstants::WAKE_PENETRATION_THRESHOLD {
-		slot.mark_wake(h_conv, h_tri_owner);
-	}
-
-	let inserted = slot.manifold.is_none();
-	let manifold = slot
-		.manifold
-		.get_or_insert_with(|| ContactManifold::new(h_conv, h_tri_owner));
-	manifold.is_trigger_pair = is_trigger;
-
 	// Voronoi-region + Active-Edge internal-edge normal filtering (eliminates ghost collisions).
 	let raw_normal = -info.normal;
 	let current_normal =
 		NarrowPhase::filter_triangle_contact_normal(tri, pose_tri_owner, active_edges, info.contact_point, raw_normal);
 
-	let v0_w = pose_tri_owner.transform_point(tri.v0);
-	if !inserted
-		&& manifold.contact_count > 0
-		&& manifold.normal.dot(current_normal) < PhysicsConstants::MANIFOLD_NORMAL_ALIGNMENT_THRESHOLD
-	{
-		manifold.contact_count = 0;
-	}
-
 	let mut contact_world_pt = info.contact_point;
 	let mut contact_pen = info.penetration;
-	let compute_plane_guard = if use_tri_cross_guard {
-		let v1_w = pose_tri_owner.transform_point(tri.v1);
-		let v2_w = pose_tri_owner.transform_point(tri.v2);
-		(v1_w - v0_w).cross(v2_w - v0_w).length_squared() > 1e-12
-	} else {
-		true
-	};
-	if compute_plane_guard && current_normal.dot(raw_normal) < 0.999 {
+	if current_normal.dot(raw_normal) < 0.999 {
+		let v0_w = pose_tri_owner.transform_point(tri.v0);
 		let pole = body_conv.collider.shape.support_point(body_conv.pose, -current_normal);
 		let plane_pen = (v0_w - pole).dot(current_normal);
 		if plane_pen > 0.0 {
@@ -86,12 +319,357 @@ fn accumulate_triangle_contact(
 		}
 	}
 
+	let manifold = prepare_triangle_manifold(h_conv, h_tri_owner, is_trigger, current_normal, info.penetration, slot);
 	if contact_pen > manifold.penetration || manifold.contact_count == 0 {
 		manifold.normal = current_normal;
 		manifold.penetration = contact_pen;
 		manifold.compute_tangents();
 	}
 
+	NarrowPhase::build_clipped_manifold(
+		ClippedManifoldQuery {
+			shape_a: &body_conv.collider.shape,
+			pose_a: body_conv.pose,
+			shape_b: &tri_shape,
+			pose_b: pose_tri_owner,
+			normal_b_to_a: current_normal,
+			fallback_point: contact_world_pt,
+			fallback_penetration: contact_pen,
+		},
+		manifold,
+	);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accumulate_capsule_triangle_contact(
+	h_conv: BodyHandle,
+	h_tri_owner: BodyHandle,
+	body_conv: BodyView<'_>,
+	pose_tri_owner: &Pose,
+	is_trigger: bool,
+	p0_local: Vec3,
+	p1_local: Vec3,
+	center_local: Vec3,
+	bound_radius_sq: f32,
+	radius: f32,
+	tri: &Triangle,
+	active_edges: u8,
+	slot: &mut PairContactSlot,
+) {
+	let e1 = tri.v1 - tri.v0;
+	let e2 = tri.v2 - tri.v0;
+	let n = e1.cross(e2);
+	let n_len_sq = n.length_squared();
+	if n_len_sq <= 1e-12 {
+		return;
+	}
+	let d0 = (p0_local - tri.v0).dot(n);
+	let d1 = (p1_local - tri.v0).dot(n);
+	let radius_sq = radius * radius;
+	if d0 > 0.0 && d1 > 0.0 {
+		let min_d = d0.min(d1);
+		if min_d * min_d > radius_sq * n_len_sq {
+			return;
+		}
+	} else if d0 < 0.0 && d1 < 0.0 {
+		let min_d = (-d0).min(-d1);
+		if min_d * min_d > radius_sq * n_len_sq {
+			return;
+		}
+	}
+
+	let (seg_pt, tri_pt, intersects_interior) =
+		closest_point_segment_triangle(p0_local, p1_local, tri.v0, tri.v1, tri.v2, n);
+	if intersects_interior {
+		accumulate_triangle_contact(
+			h_conv,
+			h_tri_owner,
+			body_conv,
+			pose_tri_owner,
+			is_trigger,
+			center_local,
+			bound_radius_sq,
+			tri,
+			active_edges,
+			slot,
+		);
+		return;
+	}
+
+	let diff_local = seg_pt - tri_pt;
+	let dist_sq = diff_local.length_squared();
+	let radius_tol = radius + 1e-5;
+	if dist_sq > radius_tol * radius_tol {
+		return;
+	}
+
+	let dist = dist_sq.sqrt();
+	let raw_penetration = (radius - dist).max(0.0);
+	let raw_normal_local = if dist > 1e-6 {
+		diff_local / dist
+	} else {
+		let n_unit = n / n_len_sq.sqrt();
+		if (d0 + d1) < 0.0 { -n_unit } else { n_unit }
+	};
+	let raw_normal = pose_tri_owner.orientation * raw_normal_local;
+	let raw_world_pt = pose_tri_owner.transform_point(tri_pt);
+	let current_normal =
+		NarrowPhase::filter_triangle_contact_normal(tri, pose_tri_owner, active_edges, raw_world_pt, raw_normal);
+
+	let mut contact_world_pt = raw_world_pt;
+	let mut contact_pen = raw_penetration;
+	let seg_dir = p1_local - p0_local;
+	let seg_len = seg_dir.length();
+	if current_normal.dot(raw_normal) < 0.999 {
+		let v0_w = pose_tri_owner.transform_point(tri.v0);
+		let half_h = seg_len * 0.5;
+		let axis_world = body_conv.pose.orientation * Vec3::Y;
+		let pole = body_conv.pose.position
+			+ axis_world * (if axis_world.dot(-current_normal) >= 0.0 { half_h } else { -half_h })
+			- current_normal * radius;
+		let plane_pen = (v0_w - pole).dot(current_normal);
+		if plane_pen > 0.0 {
+			contact_world_pt = pole + current_normal * (plane_pen * 0.5);
+			contact_pen = plane_pen;
+		}
+	}
+
+	let manifold = prepare_triangle_manifold(h_conv, h_tri_owner, is_trigger, current_normal, contact_pen, slot);
+	if contact_pen > manifold.penetration || manifold.contact_count == 0 {
+		manifold.normal = current_normal;
+		manifold.penetration = contact_pen;
+		manifold.compute_tangents();
+	}
+	manifold.add_contact(make_surface_contact(
+		contact_world_pt,
+		current_normal,
+		contact_pen,
+		body_conv.pose,
+		pose_tri_owner,
+		1,
+	));
+
+	// When the capsule spine is roughly parallel to the triangle face, emit endpoint contacts as well
+	// so resting capsules retain a stable multi-point support footprint.
+	if seg_len > 1e-6 && (seg_dir.dot(raw_normal_local) / seg_len).abs() < 0.25 {
+		for (ep_idx, &ep_local) in [p0_local, p1_local].iter().enumerate() {
+			let q_ep = closest_point_on_triangle(ep_local, tri.v0, tri.v1, tri.v2);
+			let d_ep = ep_local - q_ep;
+			let d2_ep = d_ep.length_squared();
+			if d2_ep < radius_sq {
+				let pen_ep = radius - d2_ep.sqrt();
+				let wpt_ep = pose_tri_owner.transform_point(q_ep);
+				let n_ep = NarrowPhase::filter_triangle_contact_normal(
+					tri,
+					pose_tri_owner,
+					active_edges,
+					wpt_ep,
+					raw_normal,
+				);
+				manifold.add_contact(make_surface_contact(
+					wpt_ep,
+					n_ep,
+					pen_ep,
+					body_conv.pose,
+					pose_tri_owner,
+					(ep_idx as u64) + 2,
+				));
+			}
+		}
+	}
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accumulate_box_triangle_contact(
+	h_conv: BodyHandle,
+	h_tri_owner: BodyHandle,
+	body_conv: BodyView<'_>,
+	pose_tri_owner: &Pose,
+	is_trigger: bool,
+	center_local: Vec3,
+	radius_sq: f32,
+	half_extents: Vec3,
+	mesh_to_box_rot: baryon_math::Quat,
+	mesh_to_box_pos: Vec3,
+	tri: &Triangle,
+	active_edges: u8,
+	slot: &mut PairContactSlot,
+) {
+	let e1 = tri.v1 - tri.v0;
+	let e2 = tri.v2 - tri.v0;
+	let n = e1.cross(e2);
+	let n_len_sq = n.length_squared();
+	if n_len_sq <= 1e-12 {
+		return;
+	}
+	let plane_d = (center_local - tri.v0).dot(n);
+	if plane_d * plane_d > radius_sq * n_len_sq {
+		return;
+	}
+
+	let a = mesh_to_box_rot * tri.v0 + mesh_to_box_pos;
+	let b = mesh_to_box_rot * tri.v1 + mesh_to_box_pos;
+	let c = mesh_to_box_rot * tri.v2 + mesh_to_box_pos;
+
+	const TOUCH_EPS: f32 = 1e-5;
+	let min_x = a.x.min(b.x).min(c.x);
+	let max_x = a.x.max(b.x).max(c.x);
+	if min_x > half_extents.x + TOUCH_EPS || max_x < -half_extents.x - TOUCH_EPS {
+		return;
+	}
+	let min_y = a.y.min(b.y).min(c.y);
+	let max_y = a.y.max(b.y).max(c.y);
+	if min_y > half_extents.y + TOUCH_EPS || max_y < -half_extents.y - TOUCH_EPS {
+		return;
+	}
+	let min_z = a.z.min(b.z).min(c.z);
+	let max_z = a.z.max(b.z).max(c.z);
+	if min_z > half_extents.z + TOUCH_EPS || max_z < -half_extents.z - TOUCH_EPS {
+		return;
+	}
+
+	// 1. Triangle face normal in box-local space.
+	let tri_n_loc = (b - a).cross(c - a);
+	let tri_n_len_sq = tri_n_loc.length_squared();
+	if tri_n_len_sq <= 1e-12 {
+		return;
+	}
+	let tri_n = tri_n_loc / tri_n_len_sq.sqrt();
+	let tri_d = tri_n.dot(a);
+	let box_r_tri = half_extents.x * tri_n.x.abs()
+		+ half_extents.y * tri_n.y.abs()
+		+ half_extents.z * tri_n.z.abs();
+	let mut best_pen = box_r_tri - tri_d.abs();
+	if best_pen < -TOUCH_EPS {
+		return;
+	}
+	let mut best_axis_local = if tri_d > 0.0 { -tri_n } else { tri_n };
+	let mut best_is_face = true;
+
+	// 2. Box face axes (X, Y, Z).
+	let box_axes = [
+		(min_x, max_x, half_extents.x, Vec3::X),
+		(min_y, max_y, half_extents.y, Vec3::Y),
+		(min_z, max_z, half_extents.z, Vec3::Z),
+	];
+	for (tmin, tmax, h_i, axis) in box_axes {
+		let pen = (h_i - tmin).min(tmax + h_i);
+		if pen < -TOUCH_EPS {
+			return;
+		}
+		if pen + 1e-5 < best_pen {
+			best_pen = pen;
+			best_axis_local = if (tmin + tmax) > 0.0 { -axis } else { axis };
+		}
+	}
+
+	// 3. Nine edge cross-product axes: tri_edge x box_axis.
+	let edges = [b - a, c - b, a - c];
+	for e in edges {
+		// e x X = (0, e.z, -e.y)
+		let len_sq_x = e.z * e.z + e.y * e.y;
+		if len_sq_x > 1e-10 {
+			let pa = a.y * e.z - a.z * e.y;
+			let pb = b.y * e.z - b.z * e.y;
+			let pc = c.y * e.z - c.z * e.y;
+			let tmin = pa.min(pb).min(pc);
+			let tmax = pa.max(pb).max(pc);
+			let r = half_extents.y * e.z.abs() + half_extents.z * e.y.abs();
+			let raw_pen = (r - tmin).min(tmax + r);
+			let inv_len = len_sq_x.sqrt().recip();
+			let pen = raw_pen * inv_len;
+			if pen < -TOUCH_EPS {
+				return;
+			}
+			let thresh = if best_is_face { pen * 1.005 + 1e-4 } else { pen + 1e-5 };
+			if thresh < best_pen {
+				best_pen = pen;
+				best_is_face = false;
+				let u = Vec3::new(0.0, e.z * inv_len, -e.y * inv_len);
+				best_axis_local = if (tmin + tmax) > 0.0 { -u } else { u };
+			}
+		}
+
+		// e x Y = (-e.z, 0, e.x)
+		let len_sq_y = e.z * e.z + e.x * e.x;
+		if len_sq_y > 1e-10 {
+			let pa = -a.x * e.z + a.z * e.x;
+			let pb = -b.x * e.z + b.z * e.x;
+			let pc = -c.x * e.z + c.z * e.x;
+			let tmin = pa.min(pb).min(pc);
+			let tmax = pa.max(pb).max(pc);
+			let r = half_extents.x * e.z.abs() + half_extents.z * e.x.abs();
+			let raw_pen = (r - tmin).min(tmax + r);
+			let inv_len = len_sq_y.sqrt().recip();
+			let pen = raw_pen * inv_len;
+			if pen < -TOUCH_EPS {
+				return;
+			}
+			let thresh = if best_is_face { pen * 1.005 + 1e-4 } else { pen + 1e-5 };
+			if thresh < best_pen {
+				best_pen = pen;
+				best_is_face = false;
+				let u = Vec3::new(-e.z * inv_len, 0.0, e.x * inv_len);
+				best_axis_local = if (tmin + tmax) > 0.0 { -u } else { u };
+			}
+		}
+
+		// e x Z = (e.y, -e.x, 0)
+		let len_sq_z = e.y * e.y + e.x * e.x;
+		if len_sq_z > 1e-10 {
+			let pa = a.x * e.y - a.y * e.x;
+			let pb = b.x * e.y - b.y * e.x;
+			let pc = c.x * e.y - c.y * e.x;
+			let tmin = pa.min(pb).min(pc);
+			let tmax = pa.max(pb).max(pc);
+			let r = half_extents.x * e.y.abs() + half_extents.y * e.x.abs();
+			let raw_pen = (r - tmin).min(tmax + r);
+			let inv_len = len_sq_z.sqrt().recip();
+			let pen = raw_pen * inv_len;
+			if pen < -TOUCH_EPS {
+				return;
+			}
+			let thresh = if best_is_face { pen * 1.005 + 1e-4 } else { pen + 1e-5 };
+			if thresh < best_pen {
+				best_pen = pen;
+				best_is_face = false;
+				let u = Vec3::new(e.y * inv_len, -e.x * inv_len, 0.0);
+				best_axis_local = if (tmin + tmax) > 0.0 { -u } else { u };
+			}
+		}
+	}
+	best_pen = best_pen.max(0.0);
+
+	let raw_normal = body_conv.pose.orientation * best_axis_local;
+	let support_local = Vec3::new(
+		if best_axis_local.x > 0.0 { -half_extents.x } else { half_extents.x },
+		if best_axis_local.y > 0.0 { -half_extents.y } else { half_extents.y },
+		if best_axis_local.z > 0.0 { -half_extents.z } else { half_extents.z },
+	);
+	let raw_pole = body_conv.pose.transform_point(support_local);
+	let mut contact_world_pt = raw_pole + raw_normal * (best_pen * 0.5);
+	let mut contact_pen = best_pen;
+
+	let current_normal =
+		NarrowPhase::filter_triangle_contact_normal(tri, pose_tri_owner, active_edges, contact_world_pt, raw_normal);
+	if current_normal.dot(raw_normal) < 0.999 {
+		let v0_w = pose_tri_owner.transform_point(tri.v0);
+		let pole = body_conv.collider.shape.support_point(body_conv.pose, -current_normal);
+		let plane_pen = (v0_w - pole).dot(current_normal);
+		if plane_pen > 0.0 {
+			contact_world_pt = pole + current_normal * (plane_pen * 0.5);
+			contact_pen = plane_pen;
+		}
+	}
+
+	let manifold = prepare_triangle_manifold(h_conv, h_tri_owner, is_trigger, current_normal, best_pen, slot);
+	if contact_pen > manifold.penetration || manifold.contact_count == 0 {
+		manifold.normal = current_normal;
+		manifold.penetration = contact_pen;
+		manifold.compute_tangents();
+	}
+
+	let tri_shape = Shape::Triangle(*tri);
 	NarrowPhase::build_clipped_manifold(
 		ClippedManifoldQuery {
 			shape_a: &body_conv.collider.shape,
@@ -123,22 +701,93 @@ pub(super) fn process_mesh_collision<M: ManifoldLookup>(
 		return;
 	};
 	let query_aabb =
-		compute_tight_local_query_aabb(&body_conv.collider.local_aabb, body_conv.pose, body_mesh.pose, 0.05);
+		compute_tight_local_query_aabb(&body_conv.collider.local_aabb, body_conv.pose, body_mesh.pose, 0.01);
 	let is_trigger = body_conv.collider.is_trigger || body_mesh.collider.is_trigger;
+	let (center_local, bound_radius) = compute_local_bounding_sphere(body_conv, body_mesh.pose);
 
-	mesh.query_triangles_with_edges(&query_aabb, |tri, active_edges| {
-		accumulate_triangle_contact(
-			h_conv,
-			h_mesh,
-			body_conv,
-			body_mesh.pose,
-			is_trigger,
-			tri,
-			active_edges,
-			true,
-			slot,
-		);
-	});
+	match body_conv.collider.shape {
+		Shape::Sphere { radius } => {
+			mesh.query_triangles_with_edges(&query_aabb, |tri, active_edges| {
+				accumulate_sphere_triangle_contact(
+					h_conv,
+					h_mesh,
+					body_conv,
+					body_mesh.pose,
+					is_trigger,
+					center_local,
+					radius,
+					tri,
+					active_edges,
+					slot,
+				);
+			});
+		}
+		Shape::Capsule { radius, height } => {
+			let inv_mesh_rot = body_mesh.pose.orientation.conjugate();
+			let axis_world = body_conv.pose.orientation * Vec3::Y;
+			let half_axis = axis_world * (height * 0.5);
+			let p0_local = inv_mesh_rot * ((body_conv.pose.position - half_axis) - body_mesh.pose.position);
+			let p1_local = inv_mesh_rot * ((body_conv.pose.position + half_axis) - body_mesh.pose.position);
+			let radius_sq = bound_radius * bound_radius;
+			mesh.query_triangles_with_edges(&query_aabb, |tri, active_edges| {
+				accumulate_capsule_triangle_contact(
+					h_conv,
+					h_mesh,
+					body_conv,
+					body_mesh.pose,
+					is_trigger,
+					p0_local,
+					p1_local,
+					center_local,
+					radius_sq,
+					radius,
+					tri,
+					active_edges,
+					slot,
+				);
+			});
+		}
+		Shape::Box { half_extents } => {
+			let inv_box_rot = body_conv.pose.orientation.conjugate();
+			let mesh_to_box_rot = inv_box_rot * body_mesh.pose.orientation;
+			let mesh_to_box_pos = inv_box_rot * (body_mesh.pose.position - body_conv.pose.position);
+			let radius_sq = bound_radius * bound_radius;
+			mesh.query_triangles_with_edges(&query_aabb, |tri, active_edges| {
+				accumulate_box_triangle_contact(
+					h_conv,
+					h_mesh,
+					body_conv,
+					body_mesh.pose,
+					is_trigger,
+					center_local,
+					radius_sq,
+					half_extents,
+					mesh_to_box_rot,
+					mesh_to_box_pos,
+					tri,
+					active_edges,
+					slot,
+				);
+			});
+		}
+		_ => {
+			let radius_sq = bound_radius * bound_radius;
+			mesh.query_triangles_with_edges(&query_aabb, |tri, active_edges| {
+				accumulate_triangle_contact(
+					h_conv,
+					h_mesh,
+					body_conv,
+					body_mesh.pose,
+					is_trigger,
+					center_local,
+					radius_sq,
+					tri,
+					active_edges,
+					slot,
+				);
+			});
+		}
+	}
 
 	if let (Some(manifold), Some(old)) = (&mut slot.manifold, old_manifolds.get_manifold(&pair)) {
 		manifold.inherit_impulses(old, PhysicsConstants::CONTACT_POINT_MATCH_RADIUS_SQ);
@@ -161,22 +810,93 @@ pub(super) fn process_heightfield_collision<M: ManifoldLookup>(
 	let Shape::Heightfield(hf) = &body_hf.collider.shape else {
 		return;
 	};
-	let query_aabb = compute_tight_local_query_aabb(&body_conv.collider.local_aabb, body_conv.pose, body_hf.pose, 0.05);
+	let query_aabb = compute_tight_local_query_aabb(&body_conv.collider.local_aabb, body_conv.pose, body_hf.pose, 0.01);
 	let is_trigger = body_conv.collider.is_trigger || body_hf.collider.is_trigger;
+	let (center_local, bound_radius) = compute_local_bounding_sphere(body_conv, body_hf.pose);
 
-	hf.query_triangles_with_edges(&query_aabb, |tri, active_edges| {
-		accumulate_triangle_contact(
-			h_conv,
-			h_hf,
-			body_conv,
-			body_hf.pose,
-			is_trigger,
-			tri,
-			active_edges,
-			false,
-			slot,
-		);
-	});
+	match body_conv.collider.shape {
+		Shape::Sphere { radius } => {
+			hf.query_triangles_with_edges(&query_aabb, |tri, active_edges| {
+				accumulate_sphere_triangle_contact(
+					h_conv,
+					h_hf,
+					body_conv,
+					body_hf.pose,
+					is_trigger,
+					center_local,
+					radius,
+					tri,
+					active_edges,
+					slot,
+				);
+			});
+		}
+		Shape::Capsule { radius, height } => {
+			let inv_hf_rot = body_hf.pose.orientation.conjugate();
+			let axis_world = body_conv.pose.orientation * Vec3::Y;
+			let half_axis = axis_world * (height * 0.5);
+			let p0_local = inv_hf_rot * ((body_conv.pose.position - half_axis) - body_hf.pose.position);
+			let p1_local = inv_hf_rot * ((body_conv.pose.position + half_axis) - body_hf.pose.position);
+			let radius_sq = bound_radius * bound_radius;
+			hf.query_triangles_with_edges(&query_aabb, |tri, active_edges| {
+				accumulate_capsule_triangle_contact(
+					h_conv,
+					h_hf,
+					body_conv,
+					body_hf.pose,
+					is_trigger,
+					p0_local,
+					p1_local,
+					center_local,
+					radius_sq,
+					radius,
+					tri,
+					active_edges,
+					slot,
+				);
+			});
+		}
+		Shape::Box { half_extents } => {
+			let inv_box_rot = body_conv.pose.orientation.conjugate();
+			let hf_to_box_rot = inv_box_rot * body_hf.pose.orientation;
+			let hf_to_box_pos = inv_box_rot * (body_hf.pose.position - body_conv.pose.position);
+			let radius_sq = bound_radius * bound_radius;
+			hf.query_triangles_with_edges(&query_aabb, |tri, active_edges| {
+				accumulate_box_triangle_contact(
+					h_conv,
+					h_hf,
+					body_conv,
+					body_hf.pose,
+					is_trigger,
+					center_local,
+					radius_sq,
+					half_extents,
+					hf_to_box_rot,
+					hf_to_box_pos,
+					tri,
+					active_edges,
+					slot,
+				);
+			});
+		}
+		_ => {
+			let radius_sq = bound_radius * bound_radius;
+			hf.query_triangles_with_edges(&query_aabb, |tri, active_edges| {
+				accumulate_triangle_contact(
+					h_conv,
+					h_hf,
+					body_conv,
+					body_hf.pose,
+					is_trigger,
+					center_local,
+					radius_sq,
+					tri,
+					active_edges,
+					slot,
+				);
+			});
+		}
+	}
 
 	if let (Some(manifold), Some(old)) = (&mut slot.manifold, old_manifolds.get_manifold(&pair)) {
 		manifold.inherit_impulses(old, PhysicsConstants::CONTACT_POINT_MATCH_RADIUS_SQ);
@@ -486,5 +1206,148 @@ pub(super) fn process_compound_collision<M: ManifoldLookup>(
 			manifold.inherit_impulses(old, PhysicsConstants::CONTACT_POINT_MATCH_RADIUS_SQ);
 		}
 		slot.manifold = Some(manifold);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::body::{BodyDesc, BodyRecord};
+	use crate::collision_system::ManifoldStore;
+	use baryon_math::Quat;
+
+	fn make_view(handle: BodyHandle, record: &BodyRecord) -> BodyView<'_> {
+		BodyView {
+			handle,
+			pose: &record.pose,
+			motion: &record.motion,
+			mass_props: &record.mass_props,
+			material: &record.material,
+			collider: &record.collider,
+			state: &record.state,
+			linkage: None,
+		}
+	}
+
+	#[test]
+	fn analytic_box_and_capsule_triangle_match_gjk_epa() {
+		let tri = Triangle::new(
+			Vec3::new(-2.0, 0.0, -2.0),
+			Vec3::new(0.0, 0.0, 2.0),
+			Vec3::new(2.0, 0.0, -2.0),
+		);
+		let tri_pose = Pose::IDENTITY;
+		let tri_rec = BodyRecord::from_desc(BodyDesc {
+			pose: tri_pose,
+			shape: Shape::Triangle(tri),
+			body_type: baryon_core::BodyType::Static,
+			..Default::default()
+		})
+		.unwrap();
+
+		// Box face-on penetration
+		let box_pose = Pose::new(
+			Vec3::new(0.0, 0.42, -0.2),
+			Quat::from_axis_angle(Vec3::Y, 0.35),
+		);
+		let box_rec = BodyRecord::from_desc(BodyDesc {
+			pose: box_pose,
+			shape: Shape::Box {
+				half_extents: Vec3::splat(0.5),
+			},
+			mass: 1.0,
+			..Default::default()
+		})
+		.unwrap();
+		let h_a = BodyHandle::default();
+		let h_b = BodyHandle::default();
+		let pair = BodyPairKey::new(h_a, h_b);
+		let mut slot_analytic = PairContactSlot::new(pair);
+		let mut slot_gjk = PairContactSlot::new(pair);
+		let inv_box = box_pose.orientation.conjugate();
+		accumulate_box_triangle_contact(
+			h_a,
+			h_b,
+			make_view(h_a, &box_rec),
+			&tri_pose,
+			false,
+			box_pose.position,
+			4.0,
+			Vec3::splat(0.5),
+			inv_box,
+			inv_box * (-box_pose.position),
+			&tri,
+			0b111,
+			&mut slot_analytic,
+		);
+		accumulate_triangle_contact(
+			h_a,
+			h_b,
+			make_view(h_a, &box_rec),
+			&tri_pose,
+			false,
+			box_pose.position,
+			4.0,
+			&tri,
+			0b111,
+			&mut slot_gjk,
+		);
+		let ma = slot_analytic.manifold.expect("analytic box contact");
+		let mg = slot_gjk.manifold.expect("gjk box contact");
+		assert!((ma.normal.y - mg.normal.y).abs() < 1e-3);
+		assert!((ma.penetration - mg.penetration).abs() < 1e-3);
+		assert!(ma.contact_count >= 1);
+
+		// Capsule edge/face penetration
+		let cap_pose = Pose::new(
+			Vec3::new(0.1, 0.72, -0.2),
+			Quat::from_axis_angle(Vec3::Z, 0.4),
+		);
+		let cap_rec = BodyRecord::from_desc(BodyDesc {
+			pose: cap_pose,
+			shape: Shape::Capsule {
+				radius: 0.35,
+				height: 1.0,
+			},
+			mass: 1.0,
+			..Default::default()
+		})
+		.unwrap();
+		let axis = cap_pose.orientation * Vec3::Y * 0.5;
+		let mut cap_analytic = PairContactSlot::new(pair);
+		let mut cap_gjk = PairContactSlot::new(pair);
+		accumulate_capsule_triangle_contact(
+			h_a,
+			h_b,
+			make_view(h_a, &cap_rec),
+			&tri_pose,
+			false,
+			cap_pose.position - axis,
+			cap_pose.position + axis,
+			cap_pose.position,
+			4.0,
+			0.35,
+			&tri,
+			0b111,
+			&mut cap_analytic,
+		);
+		accumulate_triangle_contact(
+			h_a,
+			h_b,
+			make_view(h_a, &cap_rec),
+			&tri_pose,
+			false,
+			cap_pose.position,
+			4.0,
+			&tri,
+			0b111,
+			&mut cap_gjk,
+		);
+		let ca = cap_analytic.manifold.expect("analytic capsule contact");
+		let cg = cap_gjk.manifold.expect("gjk capsule contact");
+		assert!((ca.normal.dot(cg.normal) - 1.0).abs() < 1e-2);
+		assert!((ca.penetration - cg.penetration).abs() < 1e-2);
+		let _ = ManifoldStore::new();
+		let _ = make_view(h_b, &tri_rec);
 	}
 }

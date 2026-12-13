@@ -209,8 +209,23 @@ impl<'a> BodyMut<'a> {
 			}
 		});
 		wake_dynamic_island_from_seeds(self.storage, self.manifolds, self.joints, self.body_to_joints, to_wake);
+		let is_static = self.storage.states[self.dense].body_type == BodyType::Static;
 		let new_node = if let Some(node_idx) = old_node {
-			self.bvh.update_leaf(node_idx, &world_aabb)
+			if is_static {
+				self.bvh.update_leaf_with_margin(
+					node_idx,
+					&world_aabb,
+					DynamicBvh::<BodyHandle>::STATIC_FAT_MARGIN,
+				)
+			} else {
+				self.bvh.update_leaf(node_idx, &world_aabb)
+			}
+		} else if is_static {
+			self.bvh.insert_leaf_with_margin(
+				self.handle,
+				&world_aabb,
+				DynamicBvh::<BodyHandle>::STATIC_FAT_MARGIN,
+			)
 		} else {
 			self.bvh.insert_leaf(self.handle, &world_aabb)
 		};

@@ -12,6 +12,21 @@ Bu klasör, **Baryon (Safe Rust)** motorunu **JoltPhysics v5.7.0**, **NVIDIA Phy
 ```powershell
 powershell -ExecutionPolicy Bypass -File benchmarks/compare_4_engines/run_compare.ps1
 ```
+Harici C++ motor ikilileri varsayılan olarak `benchmarks/compare_4_engines/bin` altında aranır; farklı bir dizin için `$env:BENCH_CPP_DIR` veya `-BinDir` kullanabilirsiniz.
+
+## Faz Kırılımlı Darboğaz Matrisi (`cargo xtask perf`)
+4 motor karşılaştırması toplam adım süresini (`total_ms`) verir; darboğazın hangi alt sistemde olduğunu görmek için `StepProfile` tabanlı izole matris koşucusunu kullanın:
+```powershell
+# Tüm izole sahneleri 250/1000 cisim ve 1/4 thread ile çalıştırıp referans kaydet
+cargo xtask perf -- --scene all --sizes 250,1000 --threads 1,4 --save target/perf_baseline.json
+
+# Değişiklik sonrası baseline ile farkları (p50 ve faz bazlı delta) kıyasla
+cargo xtask perf -- --scene all --sizes 250,1000 --threads 1,4 --compare target/perf_baseline.json
+
+# samply / flamegraph için tek sahneyi sürekli döndür
+cargo xtask perf -- --scene mesh_slide --sizes 1000 --threads 4 --seconds 5
+```
+*Kalibrasyon notu:* Motorlar arası süreleri yorumlarken yalnız `ms` değil, uyanık cisim sayısı (`awake`), aday çift (`pairs`) ve aktif temas (`cont`) sayaçlarını da birlikte kontrol edin (ör. erken uyutma farkları toplam süreyi dramatik biçimde değiştirebilir).
 
 ## Observer & Doğruluk Testleri
 - Yeni eklenen 6 PEEL / Jolt / SimBenchmark sahnesini **Observer** içinde canlı açıp deneyebilirsiniz (`cargo run --manifest-path observer/Cargo.toml --release`).

@@ -7,11 +7,11 @@ mod linear;
 use super::types::{SolverBody, apply_dir_impulse, pair_mut};
 use crate::events::JointBreakEvent;
 use crate::joint::{Joint, JointKind};
-use baryon_core::{JointHandle, LockAxis, MassProps};
+use baryon_core::{BodyHandle, JointHandle, LockAxis, MassProps};
 use baryon_math::{Mat3, Pose, Quat, Vec3, try_normalize_vec3};
 
 #[cfg(feature = "parallel")]
-use super::types::{NgsPair, VelPair};
+use super::types::{AtomicSolverVel, NgsPair};
 
 pub(super) struct JointVelCtx<'a> {
 	pub(super) pose_a: Pose,
@@ -133,12 +133,12 @@ pub(crate) fn prepare_and_warm_start_joint(
 
 #[cfg(feature = "parallel")]
 #[inline]
-pub(crate) fn prepare_and_warm_start_joint_split(
+pub(crate) fn prepare_and_warm_start_joint_atomic(
 	joint: &mut Joint,
 	ia: usize,
 	ib: usize,
 	bodies: &[SolverBody],
-	vp: &mut VelPair,
+	atomic_vels: &[AtomicSolverVel],
 	dt: f32,
 ) {
 	if ia == ib {
@@ -146,21 +146,29 @@ pub(crate) fn prepare_and_warm_start_joint_split(
 	}
 	let ba = &bodies[ia];
 	let bb = &bodies[ib];
+	let (mut va, mut wa) = atomic_vels[ia].load();
+	let (mut vb, mut wb) = atomic_vels[ib].load();
 	let ctx = JointVelCtx {
 		pose_a: ba.pose,
-		va: &mut vp.va,
-		wa: &mut vp.wa,
+		va: &mut va,
+		wa: &mut wa,
 		inv_mass_a: ba.inv_mass_vec,
 		inv_i_a: ba.inv_inertia,
 		dyn_a: ba.is_dynamic,
 		pose_b: bb.pose,
-		vb: &mut vp.vb,
-		wb: &mut vp.wb,
+		vb: &mut vb,
+		wb: &mut wb,
 		inv_mass_b: bb.inv_mass_vec,
 		inv_i_b: bb.inv_inertia,
 		dyn_b: bb.is_dynamic,
 	};
 	prepare_and_warm_start_core(joint, ctx, dt);
+	if ba.is_dynamic {
+		atomic_vels[ia].store(va, wa);
+	}
+	if bb.is_dynamic {
+		atomic_vels[ib].store(vb, wb);
+	}
 }
 
 fn solve_joint_velocity_core(joint: &mut Joint, mut ctx: JointVelCtx<'_>, dt: f32) {
@@ -206,12 +214,12 @@ pub(crate) fn solve_joint_velocity(joint: &mut Joint, bodies: &mut [SolverBody],
 
 #[cfg(feature = "parallel")]
 #[inline]
-pub(crate) fn solve_joint_velocity_split(
+pub(crate) fn solve_joint_velocity_atomic(
 	joint: &mut Joint,
 	ia: usize,
 	ib: usize,
 	bodies: &[SolverBody],
-	vp: &mut VelPair,
+	atomic_vels: &[AtomicSolverVel],
 	dt: f32,
 ) {
 	if ia == ib {
@@ -219,21 +227,29 @@ pub(crate) fn solve_joint_velocity_split(
 	}
 	let ba = &bodies[ia];
 	let bb = &bodies[ib];
+	let (mut va, mut wa) = atomic_vels[ia].load();
+	let (mut vb, mut wb) = atomic_vels[ib].load();
 	let ctx = JointVelCtx {
 		pose_a: ba.pose,
-		va: &mut vp.va,
-		wa: &mut vp.wa,
+		va: &mut va,
+		wa: &mut wa,
 		inv_mass_a: ba.inv_mass_vec,
 		inv_i_a: ba.inv_inertia,
 		dyn_a: ba.is_dynamic,
 		pose_b: bb.pose,
-		vb: &mut vp.vb,
-		wb: &mut vp.wb,
+		vb: &mut vb,
+		wb: &mut wb,
 		inv_mass_b: bb.inv_mass_vec,
 		inv_i_b: bb.inv_inertia,
 		dyn_b: bb.is_dynamic,
 	};
 	solve_joint_velocity_core(joint, ctx, dt);
+	if ba.is_dynamic {
+		atomic_vels[ia].store(va, wa);
+	}
+	if bb.is_dynamic {
+		atomic_vels[ib].store(vb, wb);
+	}
 }
 
 fn solve_joint_position_ngs_core(joint: &Joint, mut ctx: JointNgsCtx<'_>) {
@@ -253,7 +269,14 @@ fn solve_joint_position_ngs_core(joint: &Joint, mut ctx: JointNgsCtx<'_>) {
 	}
 }
 
-pub(crate) fn solve_joint_position_ngs(joint: &Joint, bodies: &mut [SolverBody], ia: usize, ib: usize) {
+pub(crate) fn solve_joint_position_ngs(
+	joint: &Joint,
+	bodies: &mut [SolverBody],
+	body_sources: &[(BodyHandle, usize)],
+	storage_masses: &[MassProps],
+	ia: usize,
+	ib: usize,
+) {
 	let Some((ba, bb)) = pair_mut(bodies, ia, ib) else {
 		return;
 	};
@@ -261,23 +284,17 @@ pub(crate) fn solve_joint_position_ngs(joint: &Joint, bodies: &mut [SolverBody],
 		pose_a: &mut ba.pose,
 		inv_i_a: &mut ba.inv_inertia,
 		inv_mass_a: ba.inv_mass_vec,
-		mp_a: &ba.mass_props,
+		mp_a: &storage_masses[body_sources[ia].1],
 		locked_a: ba.locked_axes,
 		dyn_a: ba.is_dynamic,
 		pose_b: &mut bb.pose,
 		inv_i_b: &mut bb.inv_inertia,
 		inv_mass_b: bb.inv_mass_vec,
-		mp_b: &bb.mass_props,
+		mp_b: &storage_masses[body_sources[ib].1],
 		locked_b: bb.locked_axes,
 		dyn_b: bb.is_dynamic,
 	};
 	solve_joint_position_ngs_core(joint, ctx);
-	if ba.is_dynamic {
-		ba.mass_props.inverse_inertia_tensor = ba.inv_inertia;
-	}
-	if bb.is_dynamic {
-		bb.mass_props.inverse_inertia_tensor = bb.inv_inertia;
-	}
 }
 
 #[cfg(feature = "parallel")]
@@ -287,6 +304,8 @@ pub(crate) fn solve_joint_position_ngs_split(
 	ia: usize,
 	ib: usize,
 	bodies: &[SolverBody],
+	mp_a: &MassProps,
+	mp_b: &MassProps,
 	np: &mut NgsPair,
 ) {
 	if ia == ib {
@@ -298,13 +317,13 @@ pub(crate) fn solve_joint_position_ngs_split(
 		pose_a: &mut np.pose_a,
 		inv_i_a: &mut np.inv_i_a,
 		inv_mass_a: ba.inv_mass_vec,
-		mp_a: &ba.mass_props,
+		mp_a,
 		locked_a: ba.locked_axes,
 		dyn_a: ba.is_dynamic,
 		pose_b: &mut np.pose_b,
 		inv_i_b: &mut np.inv_i_b,
 		inv_mass_b: bb.inv_mass_vec,
-		mp_b: &bb.mass_props,
+		mp_b,
 		locked_b: bb.locked_axes,
 		dyn_b: bb.is_dynamic,
 	};

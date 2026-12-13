@@ -1,6 +1,8 @@
 // Copyright (C) 2025-2026 Kerim Aslan
 // SPDX-License-Identifier: GPL-3.0-only
 
+use std::sync::RwLock;
+
 use super::{PhysicsWorld, StepProfile};
 use crate::collision_system::ManifoldStore;
 use crate::snapshot::WorldSnapshot;
@@ -14,7 +16,7 @@ impl PhysicsWorld {
 			bodies: self.storage.to_records_slotmap(),
 			joints: self.joints.clone(),
 			body_to_joints: self.body_to_joints.clone(),
-			bvh: self.bvh.clone(),
+			bvh: self.bvh_for_query().clone(),
 			manifolds: self.manifolds.to_btree_map(),
 			settings: self.settings,
 			acceleration_field: self.acceleration_field,
@@ -28,7 +30,24 @@ impl PhysicsWorld {
 		self.storage = BodyStorage::from_records_slotmap(&snapshot.bodies);
 		self.joints = snapshot.joints.clone();
 		self.body_to_joints = snapshot.body_to_joints.clone();
-		self.bvh = snapshot.bvh.clone();
+		self.bvh = RwLock::new(snapshot.bvh.clone());
+		*self.bvh_query_dirty.get_mut() = false;
+		let bvh = self.bvh.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+		for (dense, &h) in self.storage.handles.iter().enumerate() {
+			if self.storage.colliders[dense].tree_node.is_none() {
+				let world_aabb = self.storage.colliders[dense].world_aabb(&self.storage.poses[dense]);
+				let node = if self.storage.states[dense].body_type == baryon_core::BodyType::Static {
+					bvh.insert_leaf_with_margin(
+						h,
+						&world_aabb,
+						baryon_collision::DynamicBvh::<baryon_core::BodyHandle>::STATIC_FAT_MARGIN,
+					)
+				} else {
+					bvh.insert_leaf(h, &world_aabb)
+				};
+				self.storage.colliders[dense].tree_node = Some(node);
+			}
+		}
 		self.manifolds = ManifoldStore::from_btree_map(&snapshot.manifolds);
 		self.settings = snapshot.settings.sanitized();
 		self.acceleration_field = snapshot.acceleration_field;

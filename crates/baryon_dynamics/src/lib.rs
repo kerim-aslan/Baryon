@@ -26,6 +26,6 @@ pub use world::{
 	AntiRollBarDesc, BodyMut, BuoyancyFluid, BuoyancySample, ContactFilter, ContactFilterContext, ContactModify,
 	ContactModifyContext, ExplosionDesc, FieldRegion, ForceFalloff, FractureOptions, FracturePiece, FractureResult,
 	GravityZoneDesc, JointMut, PhysicsWorld, QueryFilter, RadialForceFieldDesc, RaycastVehicle, RaycastVehicleDesc,
-	SliceJointPolicy, SliceOptions, SliceResult, StepProfile, TireModel, VehicleControl, WheelCastMode, WheelDesc,
-	WheelState, WindFieldDesc,
+	SliceJointPolicy, SliceOptions, SliceResult, SolverProfile, StepProfile, TireModel, VehicleControl, WheelCastMode,
+	WheelDesc, WheelState, WindFieldDesc,
 };

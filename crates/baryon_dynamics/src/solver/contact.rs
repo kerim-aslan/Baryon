@@ -3,13 +3,13 @@
 
 use super::types::{
 	Block2x2, PrecomputedManifold, PrecomputedPoint, SolverBody, WARM_START_CONTACT_FACTOR, WARM_START_TANGENT_FACTOR,
-	apply_ngs_raw, apply_vel_raw, dir_inv_mass, pair_mut,
+	apply_vel_raw, dir_inv_mass, pair_mut,
 };
 #[cfg(feature = "parallel")]
-use super::types::{NgsPair, VelPair};
+use super::types::AtomicSolverVel;
 use baryon_collision::ContactManifold;
-use baryon_core::{LockAxis, MassProps, PhysicsConstants};
-use baryon_math::{Mat3, Pose, Vec3};
+use baryon_core::PhysicsConstants;
+use baryon_math::{Mat3, Pose, Vec3, integrate_quat_delta};
 
 pub(super) fn prestep_contact(
 	m: &ContactManifold,
@@ -421,10 +421,33 @@ pub(super) fn solve_contact_velocity(pm: &mut PrecomputedManifold, bodies: &mut 
 
 #[cfg(feature = "parallel")]
 #[inline]
-pub(super) fn solve_contact_velocity_split(
+pub(super) fn warm_start_contact_atomic(
+	pm: &PrecomputedManifold,
+	bodies: &[SolverBody],
+	atomic_vels: &[AtomicSolverVel],
+) {
+	if pm.idx_a == pm.idx_b {
+		return;
+	}
+	let ba = &bodies[pm.idx_a];
+	let bb = &bodies[pm.idx_b];
+	let (mut va, mut wa) = atomic_vels[pm.idx_a].load();
+	let (mut vb, mut wb) = atomic_vels[pm.idx_b].load();
+	warm_start_contact_core(pm, ba, bb, &mut va, &mut wa, &mut vb, &mut wb);
+	if ba.is_dynamic {
+		atomic_vels[pm.idx_a].store(va, wa);
+	}
+	if bb.is_dynamic {
+		atomic_vels[pm.idx_b].store(vb, wb);
+	}
+}
+
+#[cfg(feature = "parallel")]
+#[inline]
+pub(super) fn solve_contact_velocity_atomic(
 	pm: &mut PrecomputedManifold,
 	bodies: &[SolverBody],
-	vp: &mut VelPair,
+	atomic_vels: &[AtomicSolverVel],
 	use_bias: bool,
 ) {
 	if pm.idx_a == pm.idx_b {
@@ -432,276 +455,460 @@ pub(super) fn solve_contact_velocity_split(
 	}
 	let ba = &bodies[pm.idx_a];
 	let bb = &bodies[pm.idx_b];
+	let (mut va, mut wa) = atomic_vels[pm.idx_a].load();
+	let (mut vb, mut wb) = atomic_vels[pm.idx_b].load();
 	solve_contact_velocity_core(
 		pm,
-		&mut vp.va,
-		&mut vp.wa,
+		&mut va,
+		&mut wa,
 		ba.inv_mass_vec,
 		ba.inv_inertia,
 		ba.is_dynamic,
-		&mut vp.vb,
-		&mut vp.wb,
+		&mut vb,
+		&mut wb,
 		bb.inv_mass_vec,
 		bb.inv_inertia,
 		bb.is_dynamic,
 		use_bias,
 	);
+	if ba.is_dynamic {
+		atomic_vels[pm.idx_a].store(va, wa);
+	}
+	if bb.is_dynamic {
+		atomic_vels[pm.idx_b].store(vb, wb);
+	}
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct NgsManifold {
+	pub(super) idx_a: u32,
+	pub(super) idx_b: u32,
+	pub(super) normal: Vec3,
+	pub(super) eff_inv_mass_n: f32,
+	pub(super) inv_mass_a_n: Vec3,
+	pub(super) inv_mass_b_n: Vec3,
+	pub(super) local_a: [Vec3; 4],
+	pub(super) local_b: [Vec3; 4],
+	pub(super) count: u8,
+	pub(super) valid_mask: u8,
+	pub(super) dyn_a: bool,
+	pub(super) dyn_b: bool,
+}
+
+impl NgsManifold {
+	#[inline]
+	pub(super) fn inactive(idx_a: usize, idx_b: usize) -> Self {
+		Self {
+			idx_a: idx_a as u32,
+			idx_b: idx_b as u32,
+			normal: Vec3::ZERO,
+			eff_inv_mass_n: 0.0,
+			inv_mass_a_n: Vec3::ZERO,
+			inv_mass_b_n: Vec3::ZERO,
+			local_a: [Vec3::ZERO; 4],
+			local_b: [Vec3::ZERO; 4],
+			count: 0,
+			valid_mask: 0,
+			dyn_a: false,
+			dyn_b: false,
+		}
+	}
+}
+
+#[inline]
+pub(super) fn build_ngs_manifold(
+	m: &ContactManifold,
+	ia: usize,
+	ib: usize,
+	ba: &SolverBody,
+	bb: &SolverBody,
+) -> Option<NgsManifold> {
+	if m.is_trigger_pair || m.contact_count == 0 || ia == ib || (!ba.is_dynamic && !bb.is_dynamic) {
+		return None;
+	}
+	let count = m.contact_count.min(4);
+	let n = m.normal;
+	let dyn_a = ba.is_dynamic;
+	let dyn_b = bb.is_dynamic;
+	let mut valid_mask = 0u8;
+	let mut local_a = [Vec3::ZERO; 4];
+	let mut local_b = [Vec3::ZERO; 4];
+
+	for i in 0..count {
+		let cp = &m.contacts[i];
+		if cp.penetration < 0.0 {
+			continue;
+		}
+		valid_mask |= 1 << i;
+		local_a[i] = if dyn_a {
+			cp.local_point_a
+		} else {
+			Vec3::new((ba.pose.position + ba.pose.orientation * cp.local_point_a).dot(n), 0.0, 0.0)
+		};
+		local_b[i] = if dyn_b {
+			cp.local_point_b
+		} else {
+			Vec3::new((bb.pose.position + bb.pose.orientation * cp.local_point_b).dot(n), 0.0, 0.0)
+		};
+	}
+
+	if valid_mask == 0 {
+		return None;
+	}
+
+	let inv_mass_a_n = ba.inv_mass_vec * n;
+	let inv_mass_b_n = bb.inv_mass_vec * n;
+	let eff_inv_mass_n = inv_mass_a_n.dot(n) + inv_mass_b_n.dot(n);
+
+	Some(NgsManifold {
+		idx_a: ia as u32,
+		idx_b: ib as u32,
+		normal: n,
+		eff_inv_mass_n,
+		inv_mass_a_n,
+		inv_mass_b_n,
+		local_a,
+		local_b,
+		count: count as u8,
+		valid_mask,
+		dyn_a,
+		dyn_b,
+	})
+}
+
+#[inline]
+fn apply_ngs_pose_delta(pose: &mut Pose, mut dp: Vec3, mut dtheta: Vec3) -> bool {
+	let dp_len_sq = dp.length_squared();
+	let max_lin = PhysicsConstants::MAX_LINEAR_CORRECTION;
+	if dp_len_sq > max_lin * max_lin {
+		dp *= max_lin / dp_len_sq.sqrt();
+	}
+	pose.position += dp;
+
+	let dth_sq = dtheta.length_squared();
+	let max_ang = PhysicsConstants::MAX_ANGULAR_CORRECTION;
+	if dth_sq > max_ang * max_ang {
+		dtheta *= max_ang / dth_sq.sqrt();
+	}
+	if dth_sq > 1e-24 {
+		pose.orientation = integrate_quat_delta(pose.orientation, dtheta);
+		true
+	} else {
+		false
+	}
+}
+
+#[inline]
+fn compute_p_base_n(nm: &NgsManifold, pose_a: &Pose, pose_b: &Pose) -> f32 {
+	let n = nm.normal;
+	match (nm.dyn_a, nm.dyn_b) {
+		(true, true) => (pose_a.position - pose_b.position).dot(n),
+		(true, false) => pose_a.position.dot(n),
+		(false, true) => -pose_b.position.dot(n),
+		(false, false) => 0.0,
+	}
+}
+
+#[inline]
+fn eval_contact_c(nm: &NgsManifold, i: usize, p_base_n: f32, n_la: Vec3, n_lb: Vec3) -> f32 {
+	let term_a = if nm.dyn_a { nm.local_a[i].dot(n_la) } else { nm.local_a[i].x };
+	let term_b = if nm.dyn_b { nm.local_b[i].dot(n_lb) } else { nm.local_b[i].x };
+	let pen_live = -(p_base_n + term_a - term_b);
+	if pen_live > PhysicsConstants::LINEAR_SLOP {
+		((pen_live - PhysicsConstants::LINEAR_SLOP) * PhysicsConstants::POSITION_CORRECTION_FACTOR)
+			.clamp(0.0, PhysicsConstants::MAX_LINEAR_CORRECTION)
+	} else {
+		0.0
+	}
 }
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn solve_contact_position_ngs_core(
-	m: &ContactManifold,
+fn solve_ngs_block_pair(
+	nm: &NgsManifold,
+	i0: usize,
+	i1: usize,
+	c0: f32,
+	c1: f32,
 	pose_a: &mut Pose,
-	inv_i_a: &mut Mat3,
-	inv_mass_a: Vec3,
-	mp_a: &MassProps,
-	locked_a: LockAxis,
-	dyn_a: bool,
+	inv_i_a: &Mat3,
 	pose_b: &mut Pose,
-	inv_i_b: &mut Mat3,
-	inv_mass_b: Vec3,
-	mp_b: &MassProps,
-	locked_b: LockAxis,
-	dyn_b: bool,
-) {
-	let n = m.normal;
-	let eff_inv_mass_n = dir_inv_mass(inv_mass_a, n) + dir_inv_mass(inv_mass_b, n);
-	let count = m.contact_count;
+	inv_i_b: &Mat3,
+) -> Option<(bool, bool, bool)> {
+	let n = nm.normal;
+	let mut k00 = nm.eff_inv_mass_n;
+	let mut k11 = nm.eff_inv_mass_n;
+	let mut k01 = nm.eff_inv_mass_n;
 
-	let mut r_a = [Vec3::ZERO; 4];
-	let mut r_b = [Vec3::ZERO; 4];
-	let mut c_target = [0.0_f32; 4];
-	let mut active = [false; 4];
-	let mut any_active = false;
+	let (ia_ra0, ia_ra1) = if nm.dyn_a {
+		let ra0_n = (pose_a.orientation * nm.local_a[i0]).cross(n);
+		let ra1_n = (pose_a.orientation * nm.local_a[i1]).cross(n);
+		let ia0 = *inv_i_a * ra0_n;
+		let ia1 = *inv_i_a * ra1_n;
+		k00 += ia0.dot(ra0_n);
+		k11 += ia1.dot(ra1_n);
+		k01 += ia0.dot(ra1_n);
+		(ia0, ia1)
+	} else {
+		(Vec3::ZERO, Vec3::ZERO)
+	};
 
-	for i in 0..count {
-		let cp = &m.contacts[i];
-		if cp.penetration < 0.0 {
-			continue;
-		}
-		let ra = pose_a.orientation * cp.local_point_a;
-		let rb = pose_b.orientation * cp.local_point_b;
-		let sep = ((pose_a.position + ra) - (pose_b.position + rb)).dot(n);
-		let pen_live = -sep;
-		if pen_live > PhysicsConstants::LINEAR_SLOP {
-			r_a[i] = ra;
-			r_b[i] = rb;
-			c_target[i] = ((pen_live - PhysicsConstants::LINEAR_SLOP) * PhysicsConstants::POSITION_CORRECTION_FACTOR)
-				.clamp(0.0, PhysicsConstants::MAX_LINEAR_CORRECTION);
-			if c_target[i] > 1e-6 {
-				active[i] = true;
-				any_active = true;
-			}
-		}
+	let (ib_rb0, ib_rb1) = if nm.dyn_b {
+		let rb0_n = (pose_b.orientation * nm.local_b[i0]).cross(n);
+		let rb1_n = (pose_b.orientation * nm.local_b[i1]).cross(n);
+		let ib0 = *inv_i_b * rb0_n;
+		let ib1 = *inv_i_b * rb1_n;
+		k00 += ib0.dot(rb0_n);
+		k11 += ib1.dot(rb1_n);
+		k01 += ib0.dot(rb1_n);
+		(ib0, ib1)
+	} else {
+		(Vec3::ZERO, Vec3::ZERO)
+	};
+
+	let block = Block2x2::from_raw(k00, k11, k01);
+	if !block.valid {
+		return None;
 	}
-
-	if !any_active {
-		return;
-	}
-
-	let mut solved = [false; 4];
-	let mut moved = false;
-	if count >= 2 && active[0] && active[1] {
-		let (ra0, rb0, ra1, rb1) = (r_a[0], r_b[0], r_a[1], r_b[1]);
-		let block = Block2x2::from_contact_pair_inertias(*inv_i_a, *inv_i_b, n, eff_inv_mass_n, (ra0, rb0), (ra1, rb1));
-		if block.valid {
-			let (dp0, dp1) = block.solve_lcp(-c_target[0], -c_target[1]);
-			let imp0 = n * dp0;
-			let imp1 = n * dp1;
-			let tot = imp0 + imp1;
-			apply_ngs_raw(
-				pose_a,
-				inv_i_a,
-				inv_mass_a,
-				mp_a,
-				locked_a,
-				dyn_a,
-				tot,
-				ra0.cross(imp0) + ra1.cross(imp1),
-			);
-			apply_ngs_raw(
-				pose_b,
-				inv_i_b,
-				inv_mass_b,
-				mp_b,
-				locked_b,
-				dyn_b,
-				-tot,
-				-(rb0.cross(imp0) + rb1.cross(imp1)),
-			);
-			solved[0] = true;
-			solved[1] = true;
-			moved = true;
-		}
-	}
-	if count == 4 {
-		let (ra2, rb2, c2, ra3, rb3, c3) = if moved {
-			let ra2 = pose_a.orientation * m.contacts[2].local_point_a;
-			let rb2 = pose_b.orientation * m.contacts[2].local_point_b;
-			let ra3 = pose_a.orientation * m.contacts[3].local_point_a;
-			let rb3 = pose_b.orientation * m.contacts[3].local_point_b;
-			let pen2 = -((pose_a.position + ra2) - (pose_b.position + rb2)).dot(n);
-			let pen3 = -((pose_a.position + ra3) - (pose_b.position + rb3)).dot(n);
-			let c2 = if m.contacts[2].penetration >= 0.0 && pen2 > PhysicsConstants::LINEAR_SLOP {
-				((pen2 - PhysicsConstants::LINEAR_SLOP) * PhysicsConstants::POSITION_CORRECTION_FACTOR)
-					.clamp(0.0, PhysicsConstants::MAX_LINEAR_CORRECTION)
-			} else {
-				0.0
-			};
-			let c3 = if m.contacts[3].penetration >= 0.0 && pen3 > PhysicsConstants::LINEAR_SLOP {
-				((pen3 - PhysicsConstants::LINEAR_SLOP) * PhysicsConstants::POSITION_CORRECTION_FACTOR)
-					.clamp(0.0, PhysicsConstants::MAX_LINEAR_CORRECTION)
-			} else {
-				0.0
-			};
-			(ra2, rb2, c2, ra3, rb3, c3)
+	let (dp0, dp1) = block.solve_lcp(-c0, -c1);
+	let dp_tot = dp0 + dp1;
+	if dp_tot > 0.0 {
+		let rot_a = if nm.dyn_a {
+			apply_ngs_pose_delta(pose_a, nm.inv_mass_a_n * dp_tot, ia_ra0 * dp0 + ia_ra1 * dp1)
 		} else {
-			(r_a[2], r_b[2], c_target[2], r_a[3], r_b[3], c_target[3])
+			false
 		};
-		if c2 > 1e-6 && c3 > 1e-6 {
-			let block =
-				Block2x2::from_contact_pair_inertias(*inv_i_a, *inv_i_b, n, eff_inv_mass_n, (ra2, rb2), (ra3, rb3));
-			if block.valid {
-				let (dp2, dp3) = block.solve_lcp(-c2, -c3);
-				let imp2 = n * dp2;
-				let imp3 = n * dp3;
-				let tot = imp2 + imp3;
-				apply_ngs_raw(
-					pose_a,
-					inv_i_a,
-					inv_mass_a,
-					mp_a,
-					locked_a,
-					dyn_a,
-					tot,
-					ra2.cross(imp2) + ra3.cross(imp3),
-				);
-				apply_ngs_raw(
-					pose_b,
-					inv_i_b,
-					inv_mass_b,
-					mp_b,
-					locked_b,
-					dyn_b,
-					-tot,
-					-(rb2.cross(imp2) + rb3.cross(imp3)),
-				);
-				solved[2] = true;
-				solved[3] = true;
-				moved = true;
-			}
+		let rot_b = if nm.dyn_b {
+			apply_ngs_pose_delta(pose_b, -nm.inv_mass_b_n * dp_tot, -(ib_rb0 * dp0 + ib_rb1 * dp1))
 		} else {
-			if m.contacts[2].penetration >= 0.0 && c2 <= 1e-6 {
-				solved[2] = true;
-			}
-			if m.contacts[3].penetration >= 0.0 && c3 <= 1e-6 {
-				solved[3] = true;
-			}
-		}
-	}
-
-	for i in 0..count {
-		if solved[i] {
-			continue;
-		}
-		let cp = &m.contacts[i];
-		if cp.penetration < 0.0 {
-			continue;
-		}
-		let (ra, rb, c) = if moved {
-			let ra = pose_a.orientation * cp.local_point_a;
-			let rb = pose_b.orientation * cp.local_point_b;
-			let sep = ((pose_a.position + ra) - (pose_b.position + rb)).dot(n);
-			let pen_live = -sep;
-			if pen_live <= PhysicsConstants::LINEAR_SLOP {
-				continue;
-			}
-			let c = ((pen_live - PhysicsConstants::LINEAR_SLOP) * PhysicsConstants::POSITION_CORRECTION_FACTOR)
-				.clamp(0.0, PhysicsConstants::MAX_LINEAR_CORRECTION);
-			(ra, rb, c)
-		} else {
-			if !active[i] {
-				continue;
-			}
-			(r_a[i], r_b[i], c_target[i])
+			false
 		};
-		let ra_n = ra.cross(n);
-		let rb_n = rb.cross(n);
-		let inv_n = eff_inv_mass_n + (*inv_i_a * ra_n).dot(ra_n) + (*inv_i_b * rb_n).dot(rb_n);
-		if inv_n > 1e-15 {
-			let dp = c / inv_n;
-			let imp = n * dp;
-			apply_ngs_raw(pose_a, inv_i_a, inv_mass_a, mp_a, locked_a, dyn_a, imp, ra.cross(imp));
-			apply_ngs_raw(pose_b, inv_i_b, inv_mass_b, mp_b, locked_b, dyn_b, -imp, -rb.cross(imp));
-			moved = true;
-		}
+		Some((true, rot_a, rot_b))
+	} else {
+		Some((false, false, false))
 	}
 }
 
-pub(super) fn solve_contact_position_ngs(m: &ContactManifold, bodies: &mut [SolverBody], ia: usize, ib: usize) {
-	let Some((ba, bb)) = pair_mut(bodies, ia, ib) else {
-		return;
-	};
-	solve_contact_position_ngs_core(
-		m,
-		&mut ba.pose,
-		&mut ba.inv_inertia,
-		ba.inv_mass_vec,
-		&ba.mass_props,
-		ba.locked_axes,
-		ba.is_dynamic,
-		&mut bb.pose,
-		&mut bb.inv_inertia,
-		bb.inv_mass_vec,
-		&bb.mass_props,
-		bb.locked_axes,
-		bb.is_dynamic,
-	);
-	if ba.is_dynamic {
-		ba.mass_props.inverse_inertia_tensor = ba.inv_inertia;
+#[inline]
+fn solve_ngs_manifold_core(
+	nm: &NgsManifold,
+	pose_a: &mut Pose,
+	inv_i_a: &Mat3,
+	pose_b: &mut Pose,
+	inv_i_b: &Mat3,
+) -> bool {
+	if nm.valid_mask == 0 {
+		return false;
 	}
-	if bb.is_dynamic {
-		bb.mass_props.inverse_inertia_tensor = bb.inv_inertia;
+
+	let n = nm.normal;
+	let count = nm.count as usize;
+	let mut n_la = if nm.dyn_a {
+		pose_a.orientation.conjugate() * n
+	} else {
+		Vec3::ZERO
+	};
+	let mut n_lb = if nm.dyn_b {
+		pose_b.orientation.conjugate() * n
+	} else {
+		Vec3::ZERO
+	};
+	let mut p_base_n = compute_p_base_n(nm, pose_a, pose_b);
+
+	let mut c_target = [0.0_f32; 4];
+	let mut active_mask = 0u8;
+	let mut bits = nm.valid_mask;
+	while bits != 0 {
+		let i = bits.trailing_zeros() as usize;
+		bits &= bits - 1;
+		let c = eval_contact_c(nm, i, p_base_n, n_la, n_lb);
+		if c > 1e-6 {
+			c_target[i] = c;
+			active_mask |= 1 << i;
+		}
+	}
+
+	if active_mask == 0 {
+		return false;
+	}
+
+	let mut solved_mask = 0u8;
+	let mut moved = false;
+	let mut changed = false;
+
+	if count >= 2
+		&& (active_mask & 0b0011) == 0b0011
+		&& let Some((pair_moved, rot_a, rot_b)) =
+			solve_ngs_block_pair(nm, 0, 1, c_target[0], c_target[1], pose_a, inv_i_a, pose_b, inv_i_b)
+	{
+		solved_mask |= 0b0011;
+		if pair_moved {
+			moved = true;
+			changed = true;
+			if count > 2 {
+				p_base_n = compute_p_base_n(nm, pose_a, pose_b);
+				if rot_a {
+					n_la = pose_a.orientation.conjugate() * n;
+				}
+				if rot_b {
+					n_lb = pose_b.orientation.conjugate() * n;
+				}
+			}
+		}
+	}
+
+	let mut c23_fresh = false;
+	if count == 4 {
+		let (c2, c3) = if moved {
+			c23_fresh = true;
+			let c2 = if (nm.valid_mask & (1 << 2)) != 0 {
+				eval_contact_c(nm, 2, p_base_n, n_la, n_lb)
+			} else {
+				0.0
+			};
+			let c3 = if (nm.valid_mask & (1 << 3)) != 0 {
+				eval_contact_c(nm, 3, p_base_n, n_la, n_lb)
+			} else {
+				0.0
+			};
+			c_target[2] = c2;
+			c_target[3] = c3;
+			(c2, c3)
+		} else {
+			(c_target[2], c_target[3])
+		};
+
+		if c2 > 1e-6 && c3 > 1e-6 {
+			if let Some((pair_moved, rot_a, rot_b)) =
+				solve_ngs_block_pair(nm, 2, 3, c2, c3, pose_a, inv_i_a, pose_b, inv_i_b)
+			{
+				solved_mask |= 0b1100;
+				if pair_moved {
+					moved = true;
+					changed = true;
+					c23_fresh = false;
+					if (nm.valid_mask & !solved_mask) != 0 {
+						p_base_n = compute_p_base_n(nm, pose_a, pose_b);
+						if rot_a {
+							n_la = pose_a.orientation.conjugate() * n;
+						}
+						if rot_b {
+							n_lb = pose_b.orientation.conjugate() * n;
+						}
+					}
+				}
+			}
+		} else {
+			if (nm.valid_mask & (1 << 2)) != 0 && c2 <= 1e-6 {
+				solved_mask |= 1 << 2;
+			}
+			if (nm.valid_mask & (1 << 3)) != 0 && c3 <= 1e-6 {
+				solved_mask |= 1 << 3;
+			}
+		}
+	}
+
+	let mut remaining = nm.valid_mask & !solved_mask;
+	while remaining != 0 {
+		let i = remaining.trailing_zeros() as usize;
+		remaining &= remaining - 1;
+		let c = if !moved || (c23_fresh && i >= 2) {
+			c_target[i]
+		} else {
+			eval_contact_c(nm, i, p_base_n, n_la, n_lb)
+		};
+		if c <= 1e-6 {
+			continue;
+		}
+		let mut inv_n = nm.eff_inv_mass_n;
+		let ia_ra = if nm.dyn_a {
+			let ra_n = (pose_a.orientation * nm.local_a[i]).cross(n);
+			let ia = *inv_i_a * ra_n;
+			inv_n += ia.dot(ra_n);
+			ia
+		} else {
+			Vec3::ZERO
+		};
+		let ib_rb = if nm.dyn_b {
+			let rb_n = (pose_b.orientation * nm.local_b[i]).cross(n);
+			let ib = *inv_i_b * rb_n;
+			inv_n += ib.dot(rb_n);
+			ib
+		} else {
+			Vec3::ZERO
+		};
+		if inv_n > 1e-15 {
+			let dp = c / inv_n;
+			let rot_a = if nm.dyn_a {
+				apply_ngs_pose_delta(pose_a, nm.inv_mass_a_n * dp, ia_ra * dp)
+			} else {
+				false
+			};
+			let rot_b = if nm.dyn_b {
+				apply_ngs_pose_delta(pose_b, -nm.inv_mass_b_n * dp, -ib_rb * dp)
+			} else {
+				false
+			};
+			moved = true;
+			changed = true;
+			if remaining != 0 {
+				p_base_n = compute_p_base_n(nm, pose_a, pose_b);
+				if rot_a {
+					n_la = pose_a.orientation.conjugate() * n;
+				}
+				if rot_b {
+					n_lb = pose_b.orientation.conjugate() * n;
+				}
+			}
+		}
+	}
+
+	changed
+}
+
+#[inline]
+pub(super) fn solve_ngs_manifold(nm: &NgsManifold, poses: &mut [Pose], inv_inertias: &[Mat3]) {
+	if nm.valid_mask == 0 {
+		return;
+	}
+	let ia = nm.idx_a as usize;
+	let ib = nm.idx_b as usize;
+	let mut pose_a = poses[ia];
+	let mut pose_b = poses[ib];
+	if solve_ngs_manifold_core(nm, &mut pose_a, &inv_inertias[ia], &mut pose_b, &inv_inertias[ib]) {
+		if nm.dyn_a {
+			poses[ia] = pose_a;
+		}
+		if nm.dyn_b {
+			poses[ib] = pose_b;
+		}
 	}
 }
 
 #[cfg(feature = "parallel")]
 #[inline]
-pub(super) fn solve_contact_position_ngs_split(
-	m: &ContactManifold,
-	ia: usize,
-	ib: usize,
-	bodies: &[SolverBody],
-	np: &mut NgsPair,
-) {
-	if ia == ib {
-		return;
-	}
-	let ba = &bodies[ia];
-	let bb = &bodies[ib];
-	solve_contact_position_ngs_core(
-		m,
-		&mut np.pose_a,
-		&mut np.inv_i_a,
-		ba.inv_mass_vec,
-		&ba.mass_props,
-		ba.locked_axes,
-		ba.is_dynamic,
-		&mut np.pose_b,
-		&mut np.inv_i_b,
-		bb.inv_mass_vec,
-		&bb.mass_props,
-		bb.locked_axes,
-		bb.is_dynamic,
-	);
+pub(super) fn solve_ngs_manifold_split(
+	nm: &NgsManifold,
+	poses: &[Pose],
+	inv_inertias: &[Mat3],
+) -> (Pose, Pose, bool) {
+	let ia = nm.idx_a as usize;
+	let ib = nm.idx_b as usize;
+	let mut pose_a = poses[ia];
+	let mut pose_b = poses[ib];
+	let changed = if nm.valid_mask != 0 {
+		solve_ngs_manifold_core(nm, &mut pose_a, &inv_inertias[ia], &mut pose_b, &inv_inertias[ib])
+	} else {
+		false
+	};
+	(pose_a, pose_b, changed)
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
 	use baryon_collision::ContactPoint;
-	use baryon_core::{BodyHandle, BodyState, BodyType, Material, Motion};
+	use baryon_core::{BodyHandle, BodyState, BodyType, MassProps, Material, Motion};
 
 	fn make_solver_body(pos: Vec3, vel: Vec3, is_dynamic: bool) -> SolverBody {
 		let mass_props = MassProps::default();

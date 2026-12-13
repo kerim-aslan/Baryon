@@ -41,8 +41,8 @@ pub mod world {
 		ContactFilter, ContactFilterContext, ContactModify, ContactModifyContext, ExplosionDesc, FieldRegion,
 		ForceFalloff, FractureOptions, FracturePiece, FractureResult, GravityZoneDesc, Joint, JointCommon, JointDesc,
 		JointKind, JointKindDesc, JointMut, PhysicsWorld, QueryFilter, RadialForceFieldDesc, RaycastVehicle,
-		RaycastVehicleDesc, SliceJointPolicy, SliceOptions, SliceResult, StepProfile, TireModel, VehicleControl,
-		WheelCastMode, WheelDesc, WheelState, WindFieldDesc,
+		RaycastVehicleDesc, SliceJointPolicy, SliceOptions, SliceResult, SolverProfile, StepProfile, TireModel,
+		VehicleControl, WheelCastMode, WheelDesc, WheelState, WindFieldDesc,
 	};
 }
 
@@ -59,6 +59,6 @@ pub use world::{
 	AntiRollBarDesc, BodyDesc, BodyMut, BodyView, BuoyancyFluid, BuoyancySample, ExplosionDesc, FieldRegion,
 	ForceFalloff, FractureOptions, FracturePiece, FractureResult, GravityZoneDesc, JointDesc, JointKind, JointKindDesc,
 	JointMut, PhysicsWorld, QueryFilter, RadialForceFieldDesc, RaycastVehicle, RaycastVehicleDesc, SliceJointPolicy,
-	SliceOptions, SliceResult, StepProfile, TireModel, VehicleControl, WheelCastMode, WheelDesc, WheelState,
-	WindFieldDesc,
+	SliceOptions, SliceResult, SolverProfile, StepProfile, TireModel, VehicleControl, WheelCastMode, WheelDesc,
+	WheelState, WindFieldDesc,
 };
