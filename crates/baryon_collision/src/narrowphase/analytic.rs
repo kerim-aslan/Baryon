@@ -114,64 +114,107 @@ impl NarrowPhase {
 			pose_b.orientation * Vec3::Z,
 		];
 		let d_vec = pose_a.position - pose_b.position;
+		let t = [d_vec.dot(axes_a[0]), d_vec.dot(axes_a[1]), d_vec.dot(axes_a[2])];
+
+		let r = [
+			[axes_a[0].dot(axes_b[0]), axes_a[0].dot(axes_b[1]), axes_a[0].dot(axes_b[2])],
+			[axes_a[1].dot(axes_b[0]), axes_a[1].dot(axes_b[1]), axes_a[1].dot(axes_b[2])],
+			[axes_a[2].dot(axes_b[0]), axes_a[2].dot(axes_b[1]), axes_a[2].dot(axes_b[2])],
+		];
+		let abs_r = [
+			[r[0][0].abs(), r[0][1].abs(), r[0][2].abs()],
+			[r[1][0].abs(), r[1][1].abs(), r[1][2].abs()],
+			[r[2][0].abs(), r[2][1].abs(), r[2][2].abs()],
+		];
 
 		let mut min_penetration = 1e30_f32;
 		let mut min_weighted_pen = 1e30_f32;
-		let mut best_axis = Vec3::ZERO;
 		let mut best_axis_index: isize = -1;
+		let mut best_sign = 1.0_f32;
+		let mut best_edge_inv_len = 1.0_f32;
 
-		let mut test_axis = |raw_axis: Vec3, axis_id: isize, bias: f32| -> bool {
-			let len_sq = raw_axis.length_squared();
-			if len_sq < 1e-6 {
-				return true;
-			}
-			let mut l = raw_axis * len_sq.sqrt().recip();
-			if l.dot(d_vec) < 0.0 {
-				l = -l;
-			}
-			let r_a =
-				ext_a.x * axes_a[0].dot(l).abs() + ext_a.y * axes_a[1].dot(l).abs() + ext_a.z * axes_a[2].dot(l).abs();
-			let r_b =
-				ext_b.x * axes_b[0].dot(l).abs() + ext_b.y * axes_b[1].dot(l).abs() + ext_b.z * axes_b[2].dot(l).abs();
-			let s = d_vec.dot(l).abs();
-			let pen = (r_a + r_b) - s;
+		// 1. A's face axes (0..3).
+		for i in 0..3 {
+			let ra = ext_a[i];
+			let rb = ext_b.x * abs_r[i][0] + ext_b.y * abs_r[i][1] + ext_b.z * abs_r[i][2];
+			let pen = (ra + rb) - t[i].abs();
 			if pen <= 0.0 {
 				return false;
 			}
-			let weighted_pen = pen * bias;
-			if weighted_pen < min_weighted_pen {
-				min_weighted_pen = weighted_pen;
+			if pen < min_weighted_pen {
+				min_weighted_pen = pen;
 				min_penetration = pen;
-				best_axis = l;
-				best_axis_index = axis_id;
+				best_axis_index = i as isize;
+				best_sign = if t[i] < 0.0 { -1.0 } else { 1.0 };
 			}
-			true
-		};
+		}
 
-		for (i, &ax) in axes_a.iter().enumerate() {
-			if !test_axis(ax, i as isize, 1.0) {
+		// 2. B's face axes (3..6).
+		for j in 0..3 {
+			let d_dot_b = t[0] * r[0][j] + t[1] * r[1][j] + t[2] * r[2][j];
+			let ra = ext_a.x * abs_r[0][j] + ext_a.y * abs_r[1][j] + ext_a.z * abs_r[2][j];
+			let rb = ext_b[j];
+			let pen = (ra + rb) - d_dot_b.abs();
+			if pen <= 0.0 {
 				return false;
 			}
-		}
-		for (i, &ax) in axes_b.iter().enumerate() {
-			if !test_axis(ax, (3 + i) as isize, 1.0) {
-				return false;
+			if pen < min_weighted_pen {
+				min_weighted_pen = pen;
+				min_penetration = pen;
+				best_axis_index = (3 + j) as isize;
+				best_sign = if d_dot_b < 0.0 { -1.0 } else { 1.0 };
 			}
 		}
-		let mut edge_idx = 6_isize;
-		for &ax_a in &axes_a {
-			for &ax_b in &axes_b {
-				let edge_axis = ax_a.cross(ax_b);
-				if !test_axis(edge_axis, edge_idx, 1.05) {
+
+		// 3. Edge cross axes a_i x b_j (6..15).
+		for i in 0..3 {
+			let i1 = (i + 1) % 3;
+			let i2 = (i + 2) % 3;
+			for j in 0..3 {
+				let len_sq = r[i2][j] * r[i2][j] + r[i1][j] * r[i1][j];
+				if len_sq < 1e-6 {
+					continue;
+				}
+				let j1 = (j + 1) % 3;
+				let j2 = (j + 2) % 3;
+				let s_signed = t[i2] * r[i1][j] - t[i1] * r[i2][j];
+				let ra_raw = ext_a[i1] * abs_r[i2][j] + ext_a[i2] * abs_r[i1][j];
+				let rb_raw = ext_b[j1] * abs_r[i][j2] + ext_b[j2] * abs_r[i][j1];
+				let raw_pen = (ra_raw + rb_raw) - s_signed.abs();
+				if raw_pen <= 0.0 {
 					return false;
 				}
-				edge_idx += 1;
+				// Since ||a_i x b_j|| <= 1.0, pen >= raw_pen; defer sqrt when raw_pen * 1.05 already cannot beat min_weighted_pen.
+				if raw_pen * 1.05 >= min_weighted_pen {
+					continue;
+				}
+				let inv_len = len_sq.sqrt().recip();
+				let pen = raw_pen * inv_len;
+				let weighted_pen = pen * 1.05;
+				if weighted_pen < min_weighted_pen {
+					min_weighted_pen = weighted_pen;
+					min_penetration = pen;
+					best_axis_index = (6 + i * 3 + j) as isize;
+					best_sign = if s_signed < 0.0 { -1.0 } else { 1.0 };
+					best_edge_inv_len = inv_len;
+				}
 			}
 		}
 
 		if best_axis_index < 0 {
 			return false;
 		}
+
+		let best_axis = if best_axis_index < 3 {
+			axes_a[best_axis_index as usize] * best_sign
+		} else if best_axis_index < 6 {
+			axes_b[(best_axis_index - 3) as usize] * best_sign
+		} else {
+			let rel = (best_axis_index - 6) as usize;
+			let ea = rel / 3;
+			let eb = rel % 3;
+			axes_a[ea].cross(axes_b[eb]) * (best_edge_inv_len * best_sign)
+		};
 
 		out_manifold.normal = best_axis;
 		out_manifold.penetration = min_penetration;
@@ -357,29 +400,66 @@ impl NarrowPhase {
 			let (d2, _, _) = eval(0.0);
 			best_dist_sq = d2;
 		} else {
-			let mut lo = 0.0_f32;
-			let mut hi = 1.0_f32;
-			const PHI: f32 = 0.618_034;
-			let mut m1 = hi - PHI * (hi - lo);
-			let mut m2 = lo + PHI * (hi - lo);
-			let mut f1 = eval(m1).0;
-			let mut f2 = eval(m2).0;
-			for _ in 0..16 {
-				if f1 < f2 {
-					hi = m2;
-					m2 = m1;
-					f2 = f1;
-					m1 = hi - PHI * (hi - lo);
-					f1 = eval(m1).0;
-				} else {
-					lo = m1;
-					m1 = m2;
-					f1 = f2;
-					m2 = lo + PHI * (hi - lo);
-					f2 = eval(m2).0;
+			// Exact piecewise-quadratic minimization across the sorted box slab plane crossings in [0, 1].
+			let mut breakpoints = [0.0_f32; 8];
+			breakpoints[0] = 0.0;
+			breakpoints[1] = 1.0;
+			let mut bp_len = 2usize;
+			for axis in 0..3 {
+				let s = seg[axis];
+				if s.abs() > 1e-12 {
+					let inv_s = 1.0 / s;
+					for bound in [-half_extents[axis], half_extents[axis]] {
+						let tc = (bound - p0_local[axis]) * inv_s;
+						if tc > 0.0 && tc < 1.0 && bp_len < 8 {
+							breakpoints[bp_len] = tc;
+							bp_len += 1;
+						}
+					}
 				}
 			}
-			for cand_t in [0.0, 1.0, 0.5 * (lo + hi)] {
+			for i in 1..bp_len {
+				let key = breakpoints[i];
+				let mut j = i;
+				while j > 0 && breakpoints[j - 1] > key {
+					breakpoints[j] = breakpoints[j - 1];
+					j -= 1;
+				}
+				breakpoints[j] = key;
+			}
+
+			for &cand_t in &breakpoints[..bp_len] {
+				let d2 = eval(cand_t).0;
+				if d2 < best_dist_sq {
+					best_dist_sq = d2;
+					best_t = cand_t;
+				}
+			}
+
+			for w in breakpoints[..bp_len].windows(2) {
+				let (t_a, t_b) = (w[0], w[1]);
+				if t_b - t_a <= 1e-7 {
+					continue;
+				}
+				let t_mid = 0.5 * (t_a + t_b);
+				let p_mid = p0_local + seg * t_mid;
+				let mut quad_a = 0.0_f32;
+				let mut quad_b = 0.0_f32;
+				for axis in 0..3 {
+					let s = seg[axis];
+					if p_mid[axis] > half_extents[axis] {
+						quad_a += s * s;
+						quad_b += s * (p0_local[axis] - half_extents[axis]);
+					} else if p_mid[axis] < -half_extents[axis] {
+						quad_a += s * s;
+						quad_b += s * (p0_local[axis] + half_extents[axis]);
+					}
+				}
+				let cand_t = if quad_a > 1e-12 {
+					(-quad_b / quad_a).clamp(t_a, t_b)
+				} else {
+					t_mid
+				};
 				let d2 = eval(cand_t).0;
 				if d2 < best_dist_sq {
 					best_dist_sq = d2;

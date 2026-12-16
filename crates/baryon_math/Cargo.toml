@@ -7,12 +7,11 @@ license.workspace = true
 
 [features]
 default = []
-wide_simd = ["dep:wide"]
+wide_simd = []
 serde = ["dep:serde"]
 
 [dependencies]
 serde = { workspace = true, optional = true }
-wide = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true

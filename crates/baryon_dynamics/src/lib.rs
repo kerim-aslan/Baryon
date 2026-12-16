@@ -3,6 +3,9 @@
 
 //! Rigid-body dynamics, constraint solving, CCD, islands, sleeping, and spatial queries for Baryon.
 
+#![forbid(unsafe_code)]
+#![feature(likely_unlikely)]
+
 mod body;
 mod collision_system;
 mod events;

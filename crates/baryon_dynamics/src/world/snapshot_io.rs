@@ -63,6 +63,7 @@ impl PhysicsWorld {
 				self.storage.colliders[dense].tree_node = Some(node);
 			}
 		}
+		*self.dynamic_bvh_empty.get_mut() = dynamic_bvh.is_empty();
 		self.manifolds = ManifoldStore::from_btree_map(&snapshot.manifolds);
 		self.settings = snapshot.settings.sanitized();
 		self.acceleration_field = snapshot.acceleration_field;

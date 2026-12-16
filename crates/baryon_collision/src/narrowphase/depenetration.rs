@@ -7,6 +7,7 @@ use crate::query::DepenetrationHit;
 use crate::shape::{Shape, Triangle};
 use baryon_core::BodyHandle;
 use baryon_math::{Aabb, Pose, Vec3};
+use core::hint::unlikely;
 
 impl NarrowPhase {
 	/// Computes the minimum translation vector (MTD) contact separating overlapping `shape_a`
@@ -47,9 +48,10 @@ impl NarrowPhase {
 			return deepest;
 		}
 
-		if matches!(shape_a, Shape::StaticMesh(_) | Shape::Heightfield(_))
-			&& matches!(shape_b, Shape::StaticMesh(_) | Shape::Heightfield(_))
-		{
+		if unlikely(
+			matches!(shape_a, Shape::StaticMesh(_) | Shape::Heightfield(_))
+				&& matches!(shape_b, Shape::StaticMesh(_) | Shape::Heightfield(_)),
+		) {
 			return None;
 		}
 
@@ -120,7 +122,7 @@ impl NarrowPhase {
 				if depth <= 0.0 {
 					return None;
 				}
-				let deepest_pt_b = manifold.contacts[..manifold.contact_count]
+				let deepest_pt_b = manifold.contacts[..manifold.contact_count as usize]
 					.iter()
 					.max_by(|c1, c2| c1.penetration.total_cmp(&c2.penetration))
 					.map_or(pose_b.position, |cp| pose_b.transform_point(cp.local_point_b));

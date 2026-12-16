@@ -9,7 +9,6 @@ use crate::collision_system::{
 };
 use crate::hierarchy::step_hierarchy;
 use crate::integrator::{integrate_positions, integrate_velocities};
-use crate::island::update_sleep;
 use baryon_core::BodyType;
 use std::sync::PoisonError;
 use std::time::Instant;
@@ -25,15 +24,20 @@ impl PhysicsWorld {
 		}
 		if self.dynamic_handles_dirty {
 			self.dynamic_handles.clear();
+			self.dynamic_dense.clear();
 			self.non_static_handles.clear();
+			self.non_static_dense.clear();
 			for &h in &self.ordered_handles {
 				if let Some(d) = self.storage.dense_index(h) {
 					let bt = self.storage.states[d].body_type;
 					if bt == BodyType::Dynamic {
 						self.dynamic_handles.push(h);
+						self.dynamic_dense.push(d);
 						self.non_static_handles.push(h);
+						self.non_static_dense.push(d);
 					} else if bt != BodyType::Static {
 						self.non_static_handles.push(h);
+						self.non_static_dense.push(d);
 					}
 				}
 			}
@@ -60,17 +64,43 @@ impl PhysicsWorld {
 		self.accumulator += delta_time;
 
 		let settings = self.settings;
-		let acceleration_field = self.acceleration_field;
 		let fixed_dt = settings.fixed_time_step;
 		if self.accumulator < fixed_dt {
 			return;
 		}
 		let t_step_start = Instant::now();
-		let mut profile = StepProfile::default();
 		self.solver_workspace.reset_step_profile();
-		let mut sub_steps_left = settings.max_sub_steps;
-
 		self.refresh_handle_caches();
+
+		#[cfg(feature = "parallel")]
+		if settings.thread_count > 1 {
+			let needs_rebuild = match self.thread_pool {
+				Some((n, _)) => n != settings.thread_count,
+				None => true,
+			};
+			if needs_rebuild {
+				self.thread_pool = rayon::ThreadPoolBuilder::new()
+					.num_threads(settings.thread_count)
+					.build()
+					.ok()
+					.map(|pool| (settings.thread_count, pool));
+			}
+			if let Some((n, pool)) = self.thread_pool.take() {
+				pool.install(|| self.run_substeps(fixed_dt, t_step_start));
+				self.thread_pool = Some((n, pool));
+				return;
+			}
+		}
+
+		self.run_substeps(fixed_dt, t_step_start);
+	}
+
+	#[allow(clippy::too_many_lines)]
+	fn run_substeps(&mut self, fixed_dt: f32, t_step_start: Instant) {
+		let settings = self.settings;
+		let acceleration_field = self.acceleration_field;
+		let mut profile = StepProfile::default();
+		let mut sub_steps_left = settings.max_sub_steps;
 
 		while self.accumulator >= fixed_dt && sub_steps_left > 0 {
 			sub_steps_left -= 1;
@@ -100,13 +130,18 @@ impl PhysicsWorld {
 				let t_ccd0 = Instant::now();
 				let expansion = settings.broad_phase_velocity_expansion.max(sub_dt);
 				if self.has_dirty_aabbs {
-					let dynamic_bvh = self.dynamic_bvh.get_mut().unwrap_or_else(PoisonError::into_inner);
-					sync_dirty_bodies(
-						&mut self.storage,
-						&self.ordered_handles,
-						&mut self.static_bvh,
-						dynamic_bvh,
-					);
+					self.broadphase_workspace.invalidate_static_meta();
+					let dyn_empty = {
+						let dynamic_bvh = self.dynamic_bvh.get_mut().unwrap_or_else(PoisonError::into_inner);
+						sync_dirty_bodies(
+							&mut self.storage,
+							&self.ordered_handles,
+							&mut self.static_bvh,
+							dynamic_bvh,
+						);
+						dynamic_bvh.is_empty()
+					};
+					*self.dynamic_bvh_empty.get_mut() = dyn_empty;
 					self.has_dirty_aabbs = false;
 				}
 				let bp_config = BroadphaseConfig {
@@ -123,7 +158,7 @@ impl PhysicsWorld {
 					sub_dt,
 					&mut self.scratch_arena.ccd_candidates,
 				) {
-					{
+					let dyn_empty = {
 						let dynamic_bvh = self.dynamic_bvh.get_mut().unwrap_or_else(PoisonError::into_inner);
 						prepare_broadphase_dynamic(
 							&mut self.storage,
@@ -132,7 +167,9 @@ impl PhysicsWorld {
 							&mut self.broadphase_workspace,
 							bp_config,
 						);
-					}
+						dynamic_bvh.is_empty()
+					};
+					*self.dynamic_bvh_empty.get_mut() = dyn_empty;
 					*self.bvh_query_dirty.get_mut() = false;
 					broadphase_prepared = true;
 					let dynamic_bvh = self.dynamic_bvh.get_mut().unwrap_or_else(PoisonError::into_inner);
@@ -148,6 +185,7 @@ impl PhysicsWorld {
 						settings.thread_count,
 						&self.scratch_arena.ccd_candidates,
 						&mut self.scratch_arena.ccd_updates,
+						&mut self.scratch_arena.ccd_update_chunks,
 					)
 				} else {
 					false
@@ -156,7 +194,7 @@ impl PhysicsWorld {
 
 				// 2. Broadphase update & candidate pair collection.
 				let t_bp0 = Instant::now();
-				{
+				let dyn_empty = {
 					let dynamic_bvh = self.dynamic_bvh.get_mut().unwrap_or_else(PoisonError::into_inner);
 					if broadphase_prepared {
 						if did_ccd {
@@ -177,6 +215,7 @@ impl PhysicsWorld {
 							&mut self.broadphase_workspace,
 							settings.thread_count,
 						);
+						dynamic_bvh.is_empty()
 					} else {
 						update_broadphase(
 							&mut self.storage,
@@ -186,9 +225,11 @@ impl PhysicsWorld {
 							&mut self.broadphase_workspace,
 							bp_config,
 						);
-						*self.bvh_query_dirty.get_mut() = false;
+						dynamic_bvh.is_empty()
 					}
-				}
+				};
+				*self.dynamic_bvh_empty.get_mut() = dyn_empty;
+				*self.bvh_query_dirty.get_mut() = false;
 				if !self.joints.is_empty() {
 					let body_to_joints = &self.body_to_joints;
 					let joints = &self.joints;
@@ -226,28 +267,36 @@ impl PhysicsWorld {
 					self.contact_filter.as_deref(),
 					self.contact_modify.as_deref(),
 					&mut self.scratch_arena.narrowphase_slots,
+					&mut self.scratch_arena.narrowphase_slot_chunks,
 					&mut self.scratch_arena.narrowphase_exits,
+					&self.non_static_handles,
+					&self.non_static_dense,
 					&mut self.last_collision_events,
 				);
 				profile.narrowphase_ms += elapsed_ms(t_np0);
 
 				// 4. Island construction.
 				let t_isl0 = Instant::now();
-				let islands = self.island_builder.build_islands(
+				let island_count = self.island_builder.build_islands(
 					&mut self.storage,
 					&self.dynamic_handles,
+					&self.dynamic_dense,
 					&mut self.manifolds,
 					&self.joints,
 					&self.joint_handles,
 				);
 				profile.island_ms += elapsed_ms(t_isl0);
-				profile.island_count = islands.len();
+				profile.island_count = island_count;
 
 				// 5. Velocity constraint solver.
 				let t_sol0 = Instant::now();
+				let impulse_events = self
+					.collect_contact_impulse_events
+					.then_some(&mut self.last_contact_impulse_events);
 				self.solver_workspace.solve_velocities(
 					&mut self.storage,
-					&islands,
+					island_count,
+					&self.island_builder.dense_to_island,
 					&mut self.manifolds,
 					&mut self.joints,
 					&self.joint_handles,
@@ -255,7 +304,7 @@ impl PhysicsWorld {
 					settings.velocity_iterations,
 					settings.thread_count,
 					&mut self.last_joint_break_events,
-					&mut self.last_contact_impulse_events,
+					impulse_events,
 				);
 				profile.solver_ms += elapsed_ms(t_sol0);
 
@@ -277,9 +326,8 @@ impl PhysicsWorld {
 
 				// 6c. Sleep state update.
 				if settings.sleeping_enabled() && sub == num_sub - 1 {
-					update_sleep(
+					self.island_builder.update_sleep(
 						&mut self.storage,
-						&islands,
 						&self.manifolds,
 						&self.joints,
 						&self.joint_handles,

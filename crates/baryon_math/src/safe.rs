@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::{DQuat, Mat3, Quat, Vec3};
+use core::hint::{likely, unlikely};
 
 /// Normalizes a `Vec3` safely, returning `None` if zero-length or non-finite.
 #[inline]
@@ -60,7 +61,7 @@ pub fn fma_f64(a: f64, b: f64, c: f64) -> f64 {
 #[inline]
 #[must_use]
 pub fn try_inverse_mat3(m: Mat3) -> Option<Mat3> {
-	if !m.is_finite() {
+	if unlikely(!m.is_finite()) {
 		return None;
 	}
 	let col_norm_sq = m
@@ -68,12 +69,12 @@ pub fn try_inverse_mat3(m: Mat3) -> Option<Mat3> {
 		.length_squared()
 		.max(m.y_axis.length_squared())
 		.max(m.z_axis.length_squared());
-	if !col_norm_sq.is_finite() || col_norm_sq <= 1e-30 {
+	if unlikely(!col_norm_sq.is_finite() || col_norm_sq <= 1e-30) {
 		return None;
 	}
 	let scale_cubed = col_norm_sq * col_norm_sq.sqrt();
 	let det = m.determinant();
-	if !det.is_finite() || det.abs() <= 1e-15 * scale_cubed {
+	if unlikely(!det.is_finite() || det.abs() <= 1e-15 * scale_cubed) {
 		return None;
 	}
 	let inv = m.inverse();
@@ -87,10 +88,10 @@ pub fn try_inverse_mat3(m: Mat3) -> Option<Mat3> {
 #[must_use]
 pub fn integrate_quat_delta(q: Quat, dtheta: Vec3) -> Quat {
 	let angle_sq_f32 = dtheta.length_squared();
-	if !angle_sq_f32.is_finite() || angle_sq_f32 <= 1e-24 {
+	if unlikely(!angle_sq_f32.is_finite() || angle_sq_f32 <= 1e-24) {
 		return q;
 	}
-	if angle_sq_f32 < 0.04 {
+	if likely(angle_sq_f32 < 0.04) {
 		let half_sq = 0.25 * angle_sq_f32;
 		let half_sq2 = half_sq * half_sq;
 		let s = 0.5 * (1.0 - half_sq * (1.0 / 6.0) + half_sq2 * (1.0 / 120.0));

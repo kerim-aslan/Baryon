@@ -29,9 +29,9 @@ impl ContactModify for ConveyorModify {
 		if self.reject_pair == Some(ctx.pair) {
 			return false;
 		}
-		ctx.manifold.friction_override = Some(2.0);
-		ctx.manifold.restitution_override = Some(0.0);
-		ctx.manifold.rolling_friction_override = Some(0.1);
+		ctx.manifold.set_friction_override(Some(2.0));
+		ctx.manifold.set_restitution_override(Some(0.0));
+		ctx.manifold.set_rolling_friction_override(Some(0.1));
 		ctx.manifold.tangent_velocity = self.tangent_vel;
 		true
 	}
@@ -103,9 +103,9 @@ fn hooks_filter_modify_discard_and_determinism() {
 	w.set_contact_modify(None);
 	w.step(1.0 / 60.0);
 	let conveyor_manifold = w.manifold(&BodyPairKey::new(box_conveyor, floor)).unwrap();
-	assert_eq!(conveyor_manifold.friction_override, None);
-	assert_eq!(conveyor_manifold.restitution_override, None);
-	assert_eq!(conveyor_manifold.rolling_friction_override, None);
+	assert_eq!(conveyor_manifold.friction_override(), None);
+	assert_eq!(conveyor_manifold.restitution_override(), None);
+	assert_eq!(conveyor_manifold.rolling_friction_override(), None);
 	assert_eq!(conveyor_manifold.tangent_velocity, Vec3::ZERO);
 
 	let build_many = |threads: usize| -> PhysicsWorld {

@@ -3,7 +3,8 @@
 
 use super::{ACTIVE_EDGE_01, ACTIVE_EDGE_12, ACTIVE_EDGE_20, ACTIVE_EDGES_ALL, Triangle, is_convex_dihedral};
 use baryon_core::PhysicsError;
-use baryon_math::{Aabb, Vec3, try_normalize_vec3};
+use baryon_math::{Aabb, F32x4, Mask32x4, Vec3, Vec3x4, Vec3x8, try_normalize_vec3};
+use core::hint::{likely, unlikely};
 use std::collections::BTreeMap;
 
 type QuantizedEdgeKey = ([i64; 3], [i64; 3]);
@@ -14,8 +15,81 @@ type EdgeAdjacencyMap = BTreeMap<QuantizedEdgeKey, Vec<(usize, Vec3)>>;
 struct MeshTriangleData {
 	tri: Triangle,
 	bounds: Aabb,
-	centroid: Vec3,
+	face_normal: Vec3,
 	active_edges: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BinBvhNode {
+	bounds: Aabb,
+	left_first: u32,
+	tri_count: u32,
+}
+
+/// 8-wide flattened SAH BVH internal node storing 8 child AABBs and child/leaf tags.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+struct MeshBvh8Node {
+	min: Vec3x8,
+	max: Vec3x8,
+	/// Index into `nodes` (when corresponding bit in `leaf_mask` is 0) or `leaves` (when bit is 1).
+	children: [u32; 8],
+	valid_mask: u8,
+	leaf_mask: u8,
+}
+
+impl MeshBvh8Node {
+	const EMPTY: Self = Self {
+		min: Vec3x8::splat(Aabb::EMPTY.min),
+		max: Vec3x8::splat(Aabb::EMPTY.max),
+		children: [0; 8],
+		valid_mask: 0,
+		leaf_mask: 0,
+	};
+}
+
+/// Up to 4 packed triangles laid out in 4-wide SoA for single-instruction Möller–Trumbore ray tests.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+struct LeafTri4 {
+	v0: Vec3x4,
+	e1: Vec3x4,
+	e2: Vec3x4,
+	/// Precomputed unnormalized `e1 × e2`; square root is deferred to the single winning hit.
+	normal: Vec3x4,
+	tri_start: u32,
+	tri_count: u8,
+	valid_mask: u8,
+}
+
+impl LeafTri4 {
+	fn pack(tris: &[MeshTriangleData], tri_start: usize) -> Self {
+		let count = tris.len().min(4);
+		let mut v0_arr = [Vec3::ZERO; 4];
+		let mut e1_arr = [Vec3::ZERO; 4];
+		let mut e2_arr = [Vec3::ZERO; 4];
+		let mut n_arr = [Vec3::Y; 4];
+		let mut valid_mask = 0u8;
+		for i in 0..count {
+			let t = &tris[i].tri;
+			let e1 = t.v1 - t.v0;
+			let e2 = t.v2 - t.v0;
+			v0_arr[i] = t.v0;
+			e1_arr[i] = e1;
+			e2_arr[i] = e2;
+			n_arr[i] = e1.cross(e2);
+			valid_mask |= 1u8 << i;
+		}
+		Self {
+			v0: Vec3x4::from_vecs(v0_arr),
+			e1: Vec3x4::from_vecs(e1_arr),
+			e2: Vec3x4::from_vecs(e2_arr),
+			normal: Vec3x4::from_vecs(n_arr),
+			tri_start: tri_start as u32,
+			tri_count: count as u8,
+			valid_mask,
+		}
+	}
 }
 
 #[inline]
@@ -32,26 +106,19 @@ fn edge_key(a: [i64; 3], b: [i64; 3]) -> ([i64; 3], [i64; 3]) {
 	if a <= b { (a, b) } else { (b, a) }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-struct MeshBvhNode {
-	bounds: Aabb,
-	left_first: u32,
-	tri_count: u32,
-}
-
-/// Static triangle mesh accelerated by an 8-bin SAH bounding volume hierarchy
-/// with precomputed active-edge flags to suppress internal seam ghost collisions.
+/// Static triangle mesh accelerated by an 8-wide flat SAH BVH, 4-wide SoA leaf triangles,
+/// and precomputed active-edge flags to suppress internal seam ghost collisions.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct StaticMeshData {
 	triangles: Vec<MeshTriangleData>,
-	nodes: Vec<MeshBvhNode>,
+	nodes: Vec<MeshBvh8Node>,
+	leaves: Vec<LeafTri4>,
 	bounds: Aabb,
 }
 
 impl StaticMeshData {
-	/// Builds a static mesh and SAH BVH from vertex and triangle index buffers.
+	/// Builds a static mesh, flat 8-wide SAH BVH, and 4-wide SoA leaves from vertex and index buffers.
 	///
 	/// # Errors
 	///
@@ -61,7 +128,9 @@ impl StaticMeshData {
 		if vertices.iter().any(|v| !v.is_finite()) {
 			return Err(PhysicsError::DegenerateGeometry);
 		}
-		let mut triangles = Vec::with_capacity(indices.len() / 3);
+		let tri_cap = indices.len() / 3;
+		let mut triangles = Vec::with_capacity(tri_cap);
+		let mut centroids = Vec::with_capacity(tri_cap);
 		let mut min_b = Vec3::splat(1e10);
 		let mut max_b = Vec3::splat(-1e10);
 
@@ -74,12 +143,14 @@ impl StaticMeshData {
 			let tri = Triangle::new(v0, v1, v2);
 			let tb = tri.bounds();
 			let centroid = (v0 + v1 + v2) * (1.0 / 3.0);
+			let face_normal = try_normalize_vec3((v1 - v0).cross(v2 - v0)).unwrap_or(Vec3::Y);
 			min_b = min_b.min(tb.min);
 			max_b = max_b.max(tb.max);
+			centroids.push(centroid);
 			triangles.push(MeshTriangleData {
 				tri,
 				bounds: tb,
-				centroid,
+				face_normal,
 				active_edges: ACTIVE_EDGES_ALL,
 			});
 		}
@@ -88,15 +159,16 @@ impl StaticMeshData {
 			return Ok(Self {
 				triangles,
 				nodes: Vec::new(),
+				leaves: Vec::new(),
 				bounds: Aabb::ZERO,
 			});
 		}
 
 		let mut edge_map: EdgeAdjacencyMap = BTreeMap::new();
-		let mut face_normals: Vec<Option<Vec3>> = Vec::with_capacity(triangles.len());
+		let mut valid_face_normals: Vec<Option<Vec3>> = Vec::with_capacity(triangles.len());
 		for (t_idx, td) in triangles.iter().enumerate() {
 			let n = try_normalize_vec3((td.tri.v1 - td.tri.v0).cross(td.tri.v2 - td.tri.v0));
-			face_normals.push(n);
+			valid_face_normals.push(n);
 			if let Some(normal) = n {
 				let q0 = quantize_vertex(td.tri.v0);
 				let q1 = quantize_vertex(td.tri.v1);
@@ -107,7 +179,7 @@ impl StaticMeshData {
 			}
 		}
 		for (t_idx, td) in triangles.iter_mut().enumerate() {
-			let Some(n_self) = face_normals[t_idx] else {
+			let Some(n_self) = valid_face_normals[t_idx] else {
 				td.active_edges = 0;
 				continue;
 			};
@@ -146,20 +218,24 @@ impl StaticMeshData {
 		}
 
 		let bounds = Aabb::new(min_b, max_b);
-		let mut nodes = Vec::with_capacity(triangles.len() * 2);
-		nodes.push(MeshBvhNode {
+		let mut bin_nodes = Vec::with_capacity(triangles.len() * 2);
+		bin_nodes.push(BinBvhNode {
 			bounds,
 			left_first: 0,
 			tri_count: triangles.len() as u32,
 		});
+		subdivide_bin_bvh(&mut triangles, &mut centroids, &mut bin_nodes, 0);
 
-		let mut mesh = Self {
+		let mut nodes = Vec::with_capacity((bin_nodes.len() / 4).max(1));
+		let mut leaves = Vec::with_capacity((triangles.len() / 2).max(1));
+		collapse_bin_to_bvh8(&triangles, &bin_nodes, &mut nodes, &mut leaves);
+
+		Ok(Self {
 			triangles,
 			nodes,
+			leaves,
 			bounds,
-		};
-		mesh.subdivide(0);
-		Ok(mesh)
+		})
 	}
 
 	/// Returns the local bounding box enclosing all mesh triangles.
@@ -176,6 +252,122 @@ impl StaticMeshData {
 		self.triangles.len()
 	}
 
+	/// Casts a local-space ray `(origin, dir)` up to `max_dist` against the flat 8-wide BVH
+	/// and 4-wide SoA leaf triangles, deferring unit-normal normalization to the winning hit.
+	#[must_use]
+	pub fn raycast_local(&self, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<(f32, Vec3)> {
+		if unlikely(self.nodes.is_empty() || !origin.is_finite() || !dir.is_finite() || !max_dist.is_finite() || max_dist < 0.0) {
+			return None;
+		}
+		let mut parallel_mask = 0u8;
+		let mut inv_dir = Vec3::ZERO;
+		for axis in 0..3 {
+			let d = dir[axis];
+			if d.abs() < 1e-12 {
+				parallel_mask |= 1 << axis;
+			} else {
+				inv_dir[axis] = 1.0 / d;
+			}
+		}
+
+		let root_hit = if likely(parallel_mask == 0) {
+			self.bounds.test_ray_inv_fast(origin, inv_dir, max_dist)
+		} else {
+			self.bounds.test_ray_inv(origin, inv_dir, parallel_mask, max_dist)
+		};
+		let root_t = root_hit?;
+
+		let mut best_t = max_dist;
+		let mut best_raw_normal = Vec3::Y;
+		let mut hit_any = false;
+
+		let orig4 = Vec3x4::splat(origin);
+		let dir4 = Vec3x4::splat(dir);
+		let orig8 = Vec3x8::splat(origin);
+		let inv_dir8 = Vec3x8::splat(inv_dir);
+
+		let mut stack = [(0u32, 0.0_f32); 128];
+		let mut sp = 1usize;
+		stack[0] = (0u32, root_t);
+		let mut overflow: Vec<(u32, f32)> = Vec::new();
+
+		while sp > 0 || !overflow.is_empty() {
+			let (node_idx, node_t) = if sp > 0 {
+				sp -= 1;
+				stack[sp]
+			} else {
+				overflow.pop().unwrap()
+			};
+			if node_t > best_t {
+				continue;
+			}
+
+			let node = &self.nodes[node_idx as usize];
+			let (t_enters, raw_mask) = if likely(parallel_mask == 0) {
+				Vec3x8::ray_slab_8wide(node.min, node.max, orig8, inv_dir8, best_t)
+			} else {
+				ray_slab_8wide_slow(node, origin, inv_dir, parallel_mask, best_t)
+			};
+
+			let hit_mask = raw_mask & node.valid_mask;
+			let mut leaf_hits = hit_mask & node.leaf_mask;
+			while leaf_hits != 0 {
+				let lane = leaf_hits.trailing_zeros() as usize;
+				leaf_hits &= leaf_hits - 1;
+				if t_enters[lane] <= best_t {
+					let leaf = &self.leaves[node.children[lane] as usize];
+					if let Some((t, raw_n)) = test_leaf_tri4_ray(leaf, orig4, dir4, best_t, hit_any) {
+						best_t = t;
+						best_raw_normal = raw_n;
+						hit_any = true;
+					}
+				}
+			}
+
+			let mut internal_hits = hit_mask & !node.leaf_mask;
+			if internal_hits != 0 {
+				let mut children_hits = [(0u32, 0.0_f32); 8];
+				let mut count = 0usize;
+				while internal_hits != 0 {
+					let lane = internal_hits.trailing_zeros() as usize;
+					internal_hits &= internal_hits - 1;
+					let t_c = t_enters[lane];
+					if t_c <= best_t {
+						children_hits[count] = (node.children[lane], t_c);
+						count += 1;
+					}
+				}
+				// Sort descending so nearest child stays on stack top and tightens `best_t`.
+				for i in 1..count {
+					let key = children_hits[i];
+					let mut j = i;
+					while j > 0 && children_hits[j - 1].1 < key.1 {
+						children_hits[j] = children_hits[j - 1];
+						j -= 1;
+					}
+					children_hits[j] = key;
+				}
+				for &(c_idx, c_t) in &children_hits[..count] {
+					if sp < stack.len() && overflow.is_empty() {
+						stack[sp] = (c_idx, c_t);
+						sp += 1;
+					} else {
+						overflow.push((c_idx, c_t));
+					}
+				}
+			}
+		}
+
+		if !hit_any {
+			return None;
+		}
+		let mut n = try_normalize_vec3(best_raw_normal).unwrap_or(Vec3::Y);
+		if n.dot(dir) > 0.0 {
+			n = -n;
+		}
+		Some((best_t, n))
+	}
+
 	/// Visits all triangles whose bounding boxes intersect `target_aabb`.
 	pub fn query_triangles(&self, target_aabb: &Aabb, mut callback: impl FnMut(&Triangle)) {
 		self.query_triangles_with_edges(target_aabb, |tri, _| callback(tri));
@@ -186,37 +378,46 @@ impl StaticMeshData {
 		if self.nodes.is_empty() || !self.bounds.intersects(target_aabb) {
 			return;
 		}
+		let q_min = Vec3x8::splat(target_aabb.min);
+		let q_max = Vec3x8::splat(target_aabb.max);
+
 		let mut stack = [0u32; 128];
 		let mut sp = 1usize;
 		stack[0] = 0u32;
 		let mut overflow: Vec<u32> = Vec::new();
 		while sp > 0 || !overflow.is_empty() {
-			let node_idx = if let Some(top) = overflow.pop() {
-				top
-			} else {
+			let node_idx = if sp > 0 {
 				sp -= 1;
 				stack[sp]
+			} else {
+				overflow.pop().unwrap()
 			};
 			let node = &self.nodes[node_idx as usize];
-			if !node.bounds.intersects(target_aabb) {
-				continue;
-			}
-			if node.tri_count > 0 {
-				let start = node.left_first as usize;
-				let end = start + node.tri_count as usize;
+			let hit_mask = Vec3x8::aabb_overlap_mask(node.min, node.max, q_min, q_max) & node.valid_mask;
+			let mut leaf_hits = hit_mask & node.leaf_mask;
+			while leaf_hits != 0 {
+				let lane = leaf_hits.trailing_zeros() as usize;
+				leaf_hits &= leaf_hits - 1;
+				let leaf = &self.leaves[node.children[lane] as usize];
+				let start = leaf.tri_start as usize;
+				let end = start + leaf.tri_count as usize;
 				for td in &self.triangles[start..end] {
 					if td.bounds.intersects(target_aabb) {
 						callback(&td.tri, td.active_edges);
 					}
 				}
-			} else {
-				for child in [node.left_first, node.left_first + 1] {
-					if sp < stack.len() && overflow.is_empty() {
-						stack[sp] = child;
-						sp += 1;
-					} else {
-						overflow.push(child);
-					}
+			}
+
+			let mut internal_hits = hit_mask & !node.leaf_mask;
+			while internal_hits != 0 {
+				let lane = internal_hits.trailing_zeros() as usize;
+				internal_hits &= internal_hits - 1;
+				let child = node.children[lane];
+				if sp < stack.len() && overflow.is_empty() {
+					stack[sp] = child;
+					sp += 1;
+				} else {
+					overflow.push(child);
 				}
 			}
 		}
@@ -236,75 +437,127 @@ impl StaticMeshData {
 		{
 			return;
 		}
-		let inv_dir = Vec3::new(
-			if dir.x.abs() >= 1e-12 { dir.x.recip() } else { 0.0 },
-			if dir.y.abs() >= 1e-12 { dir.y.recip() } else { 0.0 },
-			if dir.z.abs() >= 1e-12 { dir.z.recip() } else { 0.0 },
-		);
-		let root_bounds = &self.nodes[0].bounds;
-		if ray_aabb_slab_t(origin, dir, inv_dir, root_bounds.min - expand, root_bounds.max + expand, max_dist)
-			.is_none()
-		{
-			return;
+		let mut parallel_mask = 0u8;
+		let mut inv_dir = Vec3::ZERO;
+		for axis in 0..3 {
+			let d = dir[axis];
+			if d.abs() < 1e-12 {
+				parallel_mask |= 1 << axis;
+			} else {
+				inv_dir[axis] = d.recip();
+			}
 		}
+		let root_t = if likely(parallel_mask == 0) {
+			Aabb::new(self.bounds.min - expand, self.bounds.max + expand).test_ray_inv_fast(origin, inv_dir, max_dist)
+		} else {
+			Aabb::new(self.bounds.min - expand, self.bounds.max + expand).test_ray_inv(
+				origin,
+				inv_dir,
+				parallel_mask,
+				max_dist,
+			)
+		};
+		let Some(root_t) = root_t else {
+			return;
+		};
 
 		let mut best_t = max_dist;
+		let orig8 = Vec3x8::splat(origin);
+		let inv_dir8 = Vec3x8::splat(inv_dir);
+		let exp8 = Vec3x8::splat(expand);
 		let mut stack = [(0u32, 0.0_f32); 128];
 		let mut sp = 1usize;
-		stack[0] = (0u32, 0.0_f32);
+		stack[0] = (0u32, root_t);
 		let mut overflow: Vec<(u32, f32)> = Vec::new();
 
 		while sp > 0 || !overflow.is_empty() {
-			let (node_idx, node_t) = if let Some(top) = overflow.pop() {
-				top
-			} else {
+			let (node_idx, node_t) = if sp > 0 {
 				sp -= 1;
 				stack[sp]
+			} else {
+				overflow.pop().unwrap()
 			};
 			if node_t > best_t {
 				continue;
 			}
 			let node = &self.nodes[node_idx as usize];
-			if node.tri_count > 0 {
-				let start = node.left_first as usize;
-				let end = start + node.tri_count as usize;
-				for td in &self.triangles[start..end] {
-					if let Some(tri_t) =
-						ray_aabb_slab_t(origin, dir, inv_dir, td.bounds.min - expand, td.bounds.max + expand, best_t)
-						&& tri_t <= best_t
+			let (t_enters, raw_mask) = if likely(parallel_mask == 0) {
+				Vec3x8::ray_slab_8wide(node.min - exp8, node.max + exp8, orig8, inv_dir8, best_t)
+			} else {
+				let mins = (node.min - exp8).to_vecs();
+				let maxs = (node.max + exp8).to_vecs();
+				let mut t_arr = [f32::INFINITY; 8];
+				let mut mask = 0u8;
+				for k in 0..8 {
+					if (node.valid_mask & (1 << k)) != 0
+						&& let Some(t) = Aabb::new(mins[k], maxs[k]).test_ray_inv(origin, inv_dir, parallel_mask, best_t)
 					{
-						callback(&td.tri, &mut best_t);
+						t_arr[k] = t;
+						mask |= 1u8 << k;
 					}
 				}
-			} else {
-				let left = node.left_first as usize;
-				let right = left + 1;
-				let lb = &self.nodes[left].bounds;
-				let rb = &self.nodes[right].bounds;
-				let t_l = ray_aabb_slab_t(origin, dir, inv_dir, lb.min - expand, lb.max + expand, best_t);
-				let t_r = ray_aabb_slab_t(origin, dir, inv_dir, rb.min - expand, rb.max + expand, best_t);
-				let mut push_pair = |idx: u32, t: f32| {
-					if sp < stack.len() && overflow.is_empty() {
-						stack[sp] = (idx, t);
-						sp += 1;
-					} else {
-						overflow.push((idx, t));
-					}
-				};
-				match (t_l, t_r) {
-					(Some(tl), Some(tr)) => {
-						// Push farther child first so nearer child is popped first and tightens `best_t`.
-						if tl <= tr {
-							push_pair(right as u32, tr);
-							push_pair(left as u32, tl);
+				(t_arr, mask)
+			};
+
+			let hit_mask = raw_mask & node.valid_mask;
+			let mut leaf_hits = hit_mask & node.leaf_mask;
+			while leaf_hits != 0 {
+				let lane = leaf_hits.trailing_zeros() as usize;
+				leaf_hits &= leaf_hits - 1;
+				if t_enters[lane] <= best_t {
+					let leaf = &self.leaves[node.children[lane] as usize];
+					let start = leaf.tri_start as usize;
+					let end = start + leaf.tri_count as usize;
+					for td in &self.triangles[start..end] {
+						let tri_hit = if likely(parallel_mask == 0) {
+							Aabb::new(td.bounds.min - expand, td.bounds.max + expand)
+								.test_ray_inv_fast(origin, inv_dir, best_t)
 						} else {
-							push_pair(left as u32, tl);
-							push_pair(right as u32, tr);
+							Aabb::new(td.bounds.min - expand, td.bounds.max + expand).test_ray_inv(
+								origin,
+								inv_dir,
+								parallel_mask,
+								best_t,
+							)
+						};
+						if let Some(tri_t) = tri_hit
+							&& tri_t <= best_t
+						{
+							callback(&td.tri, &mut best_t);
 						}
 					}
-					(Some(tl), None) => push_pair(left as u32, tl),
-					(None, Some(tr)) => push_pair(right as u32, tr),
-					(None, None) => {}
+				}
+			}
+
+			let mut internal_hits = hit_mask & !node.leaf_mask;
+			if internal_hits != 0 {
+				let mut children_hits = [(0u32, 0.0_f32); 8];
+				let mut count = 0usize;
+				while internal_hits != 0 {
+					let lane = internal_hits.trailing_zeros() as usize;
+					internal_hits &= internal_hits - 1;
+					let t_c = t_enters[lane];
+					if t_c <= best_t {
+						children_hits[count] = (node.children[lane], t_c);
+						count += 1;
+					}
+				}
+				for i in 1..count {
+					let key = children_hits[i];
+					let mut j = i;
+					while j > 0 && children_hits[j - 1].1 < key.1 {
+						children_hits[j] = children_hits[j - 1];
+						j -= 1;
+					}
+					children_hits[j] = key;
+				}
+				for &(c_idx, c_t) in &children_hits[..count] {
+					if sp < stack.len() && overflow.is_empty() {
+						stack[sp] = (c_idx, c_t);
+						sp += 1;
+					} else {
+						overflow.push((c_idx, c_t));
+					}
 				}
 			}
 		}
@@ -318,7 +571,7 @@ impl StaticMeshData {
 		if self.nodes.is_empty() || !local_point.is_finite() || max_dist_sq.is_nan() || max_dist_sq < 0.0 {
 			return None;
 		}
-		let root_d2 = self.nodes[0].bounds.distance_squared_to_point(local_point);
+		let root_d2 = self.bounds.distance_squared_to_point(local_point);
 		if root_d2 > max_dist_sq {
 			return None;
 		}
@@ -328,25 +581,36 @@ impl StaticMeshData {
 		let mut best_tri_normal = Vec3::Y;
 		let mut found = false;
 
+		let pt8 = Vec3x8::splat(local_point);
 		let mut stack = [(0u32, 0.0_f32); 128];
 		let mut sp = 1usize;
 		stack[0] = (0u32, root_d2);
 		let mut overflow: Vec<(u32, f32)> = Vec::new();
 
 		while sp > 0 || !overflow.is_empty() {
-			let (node_idx, node_d2) = if let Some(top) = overflow.pop() {
-				top
-			} else {
+			let (node_idx, node_d2) = if sp > 0 {
 				sp -= 1;
 				stack[sp]
+			} else {
+				overflow.pop().unwrap()
 			};
 			if node_d2 > best_d2 {
 				continue;
 			}
+
 			let node = &self.nodes[node_idx as usize];
-			if node.tri_count > 0 {
-				let start = node.left_first as usize;
-				let end = start + node.tri_count as usize;
+			let d2s = Vec3x8::aabb_distance_squared_8wide(node.min, node.max, pt8);
+
+			let mut leaf_bits = node.valid_mask & node.leaf_mask;
+			while leaf_bits != 0 {
+				let lane = leaf_bits.trailing_zeros() as usize;
+				leaf_bits &= leaf_bits - 1;
+				if d2s[lane] > best_d2 {
+					continue;
+				}
+				let leaf = &self.leaves[node.children[lane] as usize];
+				let start = leaf.tri_start as usize;
+				let end = start + leaf.tri_count as usize;
 				for td in &self.triangles[start..end] {
 					if td.bounds.distance_squared_to_point(local_point) > best_d2 {
 						continue;
@@ -356,39 +620,41 @@ impl StaticMeshData {
 					if (!found && d2 <= max_dist_sq) || d2 < best_d2 {
 						best_d2 = d2;
 						best_pt = q;
-						best_tri_normal =
-							try_normalize_vec3((td.tri.v1 - td.tri.v0).cross(td.tri.v2 - td.tri.v0)).unwrap_or(Vec3::Y);
+						best_tri_normal = td.face_normal;
 						found = true;
 					}
 				}
-			} else {
-				let left = node.left_first as usize;
-				let right = left + 1;
-				let d2_l = self.nodes[left].bounds.distance_squared_to_point(local_point);
-				let d2_r = self.nodes[right].bounds.distance_squared_to_point(local_point);
-				let push_l = d2_l <= best_d2;
-				let push_r = d2_r <= best_d2;
-				let mut push_pair = |idx: u32, d2: f32| {
+			}
+
+			let mut internal_bits = node.valid_mask & !node.leaf_mask;
+			if internal_bits != 0 {
+				let mut children_hits = [(0u32, 0.0_f32); 8];
+				let mut count = 0usize;
+				while internal_bits != 0 {
+					let lane = internal_bits.trailing_zeros() as usize;
+					internal_bits &= internal_bits - 1;
+					let d2 = d2s[lane];
+					if d2 <= best_d2 {
+						children_hits[count] = (node.children[lane], d2);
+						count += 1;
+					}
+				}
+				for i in 1..count {
+					let key = children_hits[i];
+					let mut j = i;
+					while j > 0 && children_hits[j - 1].1 < key.1 {
+						children_hits[j] = children_hits[j - 1];
+						j -= 1;
+					}
+					children_hits[j] = key;
+				}
+				for &(c_idx, c_d2) in &children_hits[..count] {
 					if sp < stack.len() && overflow.is_empty() {
-						stack[sp] = (idx, d2);
+						stack[sp] = (c_idx, c_d2);
 						sp += 1;
 					} else {
-						overflow.push((idx, d2));
+						overflow.push((c_idx, c_d2));
 					}
-				};
-				match (push_l, push_r) {
-					(true, true) => {
-						if d2_l <= d2_r {
-							push_pair(right as u32, d2_r);
-							push_pair(left as u32, d2_l);
-						} else {
-							push_pair(left as u32, d2_l);
-							push_pair(right as u32, d2_r);
-						}
-					}
-					(true, false) => push_pair(left as u32, d2_l),
-					(false, true) => push_pair(right as u32, d2_r),
-					(false, false) => {}
 				}
 			}
 		}
@@ -408,48 +674,115 @@ impl StaticMeshData {
 		};
 		Some((best_pt, normal, best_d2.sqrt()))
 	}
+}
 
-	fn update_node_bounds(&mut self, node_idx: usize) {
-		let first = self.nodes[node_idx].left_first as usize;
-		let count = self.nodes[node_idx].tri_count as usize;
-		let mut min_b = Vec3::splat(1e10);
-		let mut max_b = Vec3::splat(-1e10);
-		for td in &self.triangles[first..first + count] {
-			min_b = min_b.min(td.bounds.min);
-			max_b = max_b.max(td.bounds.max);
+#[inline]
+fn test_leaf_tri4_ray(leaf: &LeafTri4, orig4: Vec3x4, dir4: Vec3x4, mut best_t: f32, hit_any: bool) -> Option<(f32, Vec3)> {
+	let h = dir4.cross(leaf.e2);
+	let a = leaf.e1.dot(h);
+	let det_ok = a.abs().cmp_ge_mask(F32x4::splat(1e-7));
+	let safe_a = F32x4::select_mask(det_ok, a, F32x4::ONE);
+	let f = F32x4::ONE / safe_a;
+	let s = orig4 - leaf.v0;
+	let u = f * s.dot(h);
+	let q = s.cross(leaf.e1);
+	let v = f * dir4.dot(q);
+	let t = f * leaf.e2.dot(q);
+
+	let hit_mask: Mask32x4 = det_ok
+		& u.cmp_ge_mask(F32x4::ZERO)
+		& u.cmp_le_mask(F32x4::ONE)
+		& v.cmp_ge_mask(F32x4::ZERO)
+		& (u + v).cmp_le_mask(F32x4::ONE)
+		& t.cmp_ge_mask(F32x4::ZERO)
+		& t.cmp_le_mask(F32x4::splat(best_t));
+
+	let mut bits = hit_mask.bitmask() & leaf.valid_mask;
+	if bits == 0 {
+		return None;
+	}
+	let t_arr = t.to_array();
+	let nx = leaf.normal.x.to_array();
+	let ny = leaf.normal.y.to_array();
+	let nz = leaf.normal.z.to_array();
+	let mut any = false;
+	let mut best_n = Vec3::Y;
+	while bits != 0 {
+		let lane = bits.trailing_zeros() as usize;
+		bits &= bits - 1;
+		let cand_t = t_arr[lane];
+		if (!hit_any && !any) || cand_t < best_t {
+			best_t = cand_t;
+			best_n = Vec3::new(nx[lane], ny[lane], nz[lane]);
+			any = true;
 		}
-		self.nodes[node_idx].bounds = Aabb::new(min_b, max_b);
+	}
+	any.then_some((best_t, best_n))
+}
+
+#[cold]
+fn ray_slab_8wide_slow(node: &MeshBvh8Node, origin: Vec3, inv_dir: Vec3, parallel_mask: u8, max_t: f32) -> ([f32; 8], u8) {
+	let mins = node.min.to_vecs();
+	let maxs = node.max.to_vecs();
+	let mut t_arr = [f32::INFINITY; 8];
+	let mut mask = 0u8;
+	for k in 0..8 {
+		if (node.valid_mask & (1 << k)) != 0
+			&& let Some(t) = Aabb::new(mins[k], maxs[k]).test_ray_inv(origin, inv_dir, parallel_mask, max_t)
+		{
+			t_arr[k] = t;
+			mask |= 1u8 << k;
+		}
+	}
+	(t_arr, mask)
+}
+
+fn update_bin_node_bounds(triangles: &[MeshTriangleData], nodes: &mut [BinBvhNode], node_idx: usize) {
+	let first = nodes[node_idx].left_first as usize;
+	let count = nodes[node_idx].tri_count as usize;
+	let mut min_b = Vec3::splat(1e10);
+	let mut max_b = Vec3::splat(-1e10);
+	for td in &triangles[first..first + count] {
+		min_b = min_b.min(td.bounds.min);
+		max_b = max_b.max(td.bounds.max);
+	}
+	nodes[node_idx].bounds = Aabb::new(min_b, max_b);
+}
+
+fn subdivide_bin_bvh(
+	triangles: &mut [MeshTriangleData],
+	centroids: &mut [Vec3],
+	nodes: &mut Vec<BinBvhNode>,
+	node_idx: usize,
+) {
+	let first = nodes[node_idx].left_first as usize;
+	let count = nodes[node_idx].tri_count as usize;
+	if count <= 4 {
+		return;
 	}
 
-	fn subdivide(&mut self, node_idx: usize) {
-		let first = self.nodes[node_idx].left_first as usize;
-		let count = self.nodes[node_idx].tri_count as usize;
-		if count <= 4 {
-			return;
-		}
+	let mut c_min = Vec3::splat(1e10);
+	let mut c_max = Vec3::splat(-1e10);
+	for &c in &centroids[first..first + count] {
+		c_min = c_min.min(c);
+		c_max = c_max.max(c);
+	}
 
-		let mut c_min = Vec3::splat(1e10);
-		let mut c_max = Vec3::splat(-1e10);
-		for td in &self.triangles[first..first + count] {
-			c_min = c_min.min(td.centroid);
-			c_max = c_max.max(td.centroid);
-		}
+	let extent = c_max - c_min;
+	let mut axis = 0usize;
+	if extent.y > extent.x {
+		axis = 1;
+	}
+	if extent.z > extent[axis] {
+		axis = 2;
+	}
 
-		let extent = c_max - c_min;
-		let mut axis = 0usize;
-		if extent.y > extent.x {
-			axis = 1;
-		}
-		if extent.z > extent[axis] {
-			axis = 2;
-		}
+	let axis_min = c_min[axis];
+	let axis_extent = extent[axis];
 
-		let axis_min = c_min[axis];
-		let axis_extent = extent[axis];
-		if axis_extent < 1e-6 {
-			return;
-		}
-
+	let left_cnt = if axis_extent < 1e-6 {
+		count / 2
+	} else {
 		const K_BINS: usize = 8;
 		#[derive(Clone, Copy)]
 		struct Bin {
@@ -462,8 +795,11 @@ impl StaticMeshData {
 		}; K_BINS];
 
 		let inv_extent = K_BINS as f32 / axis_extent;
-		for td in &self.triangles[first..first + count] {
-			let b = (((td.centroid[axis] - axis_min) * inv_extent) as isize).clamp(0, (K_BINS - 1) as isize) as usize;
+		for (td, c) in triangles[first..first + count]
+			.iter()
+			.zip(centroids[first..first + count].iter())
+		{
+			let b = (((c[axis] - axis_min) * inv_extent) as isize).clamp(0, (K_BINS - 1) as isize) as usize;
 			bins[b].count += 1;
 			bins[b].bounds.merge(&td.bounds);
 		}
@@ -509,10 +845,11 @@ impl StaticMeshData {
 		let mut i = first;
 		let mut j = first + count - 1;
 		while i <= j {
-			if self.triangles[i].centroid[axis] < split_pos {
+			if centroids[i][axis] < split_pos {
 				i += 1;
 			} else {
-				self.triangles.swap(i, j);
+				triangles.swap(i, j);
+				centroids.swap(i, j);
 				if j == 0 {
 					break;
 				}
@@ -520,55 +857,131 @@ impl StaticMeshData {
 			}
 		}
 
-		let mut left_cnt = i - first;
-		if left_cnt == 0 || left_cnt == count {
-			left_cnt = count / 2;
+		let lc = i - first;
+		if lc == 0 || lc == count {
+			count / 2
+		} else {
+			lc
 		}
+	};
 
-		let left_child_idx = self.nodes.len() as u32;
-		self.nodes.push(MeshBvhNode {
-			bounds: Aabb::ZERO,
-			left_first: first as u32,
-			tri_count: left_cnt as u32,
-		});
-		self.nodes.push(MeshBvhNode {
-			bounds: Aabb::ZERO,
-			left_first: (first + left_cnt) as u32,
-			tri_count: (count - left_cnt) as u32,
-		});
+	let left_child_idx = nodes.len() as u32;
+	nodes.push(BinBvhNode {
+		bounds: Aabb::ZERO,
+		left_first: first as u32,
+		tri_count: left_cnt as u32,
+	});
+	nodes.push(BinBvhNode {
+		bounds: Aabb::ZERO,
+		left_first: (first + left_cnt) as u32,
+		tri_count: (count - left_cnt) as u32,
+	});
 
-		self.nodes[node_idx].left_first = left_child_idx;
-		self.nodes[node_idx].tri_count = 0;
+	nodes[node_idx].left_first = left_child_idx;
+	nodes[node_idx].tri_count = 0;
 
-		self.update_node_bounds(left_child_idx as usize);
-		self.update_node_bounds(left_child_idx as usize + 1);
-		self.subdivide(left_child_idx as usize);
-		self.subdivide(left_child_idx as usize + 1);
-	}
+	update_bin_node_bounds(triangles, nodes, left_child_idx as usize);
+	update_bin_node_bounds(triangles, nodes, left_child_idx as usize + 1);
+	subdivide_bin_bvh(triangles, centroids, nodes, left_child_idx as usize);
+	subdivide_bin_bvh(triangles, centroids, nodes, left_child_idx as usize + 1);
 }
 
-/// Returns the earliest ray entry distance `t >= 0.0` against `[min, max]` within `max_t`,
-/// or `None` if the ray misses or enters beyond `max_t`.
-#[inline]
-fn ray_aabb_slab_t(origin: Vec3, dir: Vec3, inv_dir: Vec3, min: Vec3, max: Vec3, max_t: f32) -> Option<f32> {
-	let mut t_min = 0.0_f32;
-	let mut t_max = max_t;
-	for axis in 0..3 {
-		if dir[axis].abs() < 1e-12 {
-			if origin[axis] < min[axis] || origin[axis] > max[axis] {
-				return None;
+fn collapse_bin_to_bvh8(
+	triangles: &[MeshTriangleData],
+	bin_nodes: &[BinBvhNode],
+	out_nodes: &mut Vec<MeshBvh8Node>,
+	out_leaves: &mut Vec<LeafTri4>,
+) {
+	if bin_nodes[0].tri_count > 0 {
+		let first = bin_nodes[0].left_first as usize;
+		let count = bin_nodes[0].tri_count as usize;
+		let leaf_idx = out_leaves.len() as u32;
+		out_leaves.push(LeafTri4::pack(&triangles[first..first + count], first));
+		let mut mins = [Aabb::EMPTY.min; 8];
+		let mut maxs = [Aabb::EMPTY.max; 8];
+		mins[0] = bin_nodes[0].bounds.min;
+		maxs[0] = bin_nodes[0].bounds.max;
+		let mut children = [0u32; 8];
+		children[0] = leaf_idx;
+		out_nodes.push(MeshBvh8Node {
+			min: Vec3x8::from_vecs(mins),
+			max: Vec3x8::from_vecs(maxs),
+			children,
+			valid_mask: 1,
+			leaf_mask: 1,
+		});
+		return;
+	}
+
+	out_nodes.push(MeshBvh8Node::EMPTY);
+	let mut work: Vec<(usize, u32)> = Vec::new();
+	work.push((0, 0));
+
+	while let Some((bvh8_idx, bin_idx)) = work.pop() {
+		let root_left = bin_nodes[bin_idx as usize].left_first;
+		let mut frontier = [0u32; 8];
+		frontier[0] = root_left;
+		frontier[1] = root_left + 1;
+		let mut f_len = 2usize;
+
+		while f_len < 8 {
+			let mut best_slot = usize::MAX;
+			let mut best_area = -1.0_f32;
+			for slot in 0..f_len {
+				let bn = &bin_nodes[frontier[slot] as usize];
+				if bn.tri_count == 0 {
+					let area = bn.bounds.surface_area();
+					if area > best_area {
+						best_area = area;
+						best_slot = slot;
+					}
+				}
 			}
-		} else {
-			let t1 = (min[axis] - origin[axis]) * inv_dir[axis];
-			let t2 = (max[axis] - origin[axis]) * inv_dir[axis];
-			t_min = t_min.max(t1.min(t2));
-			t_max = t_max.min(t1.max(t2));
-			if t_min > t_max {
-				return None;
+			if best_slot == usize::MAX {
+				break;
+			}
+			let expand_left = bin_nodes[frontier[best_slot] as usize].left_first;
+			frontier[best_slot] = expand_left;
+			frontier[f_len] = expand_left + 1;
+			f_len += 1;
+		}
+
+		let mut mins = [Aabb::EMPTY.min; 8];
+		let mut maxs = [Aabb::EMPTY.max; 8];
+		let mut children = [0u32; 8];
+		let mut valid_mask = 0u8;
+		let mut leaf_mask = 0u8;
+
+		for lane in 0..f_len {
+			let c_bin = frontier[lane] as usize;
+			let bn = &bin_nodes[c_bin];
+			mins[lane] = bn.bounds.min;
+			maxs[lane] = bn.bounds.max;
+			valid_mask |= 1u8 << lane;
+
+			if bn.tri_count > 0 {
+				let first = bn.left_first as usize;
+				let count = bn.tri_count as usize;
+				let leaf_idx = out_leaves.len() as u32;
+				out_leaves.push(LeafTri4::pack(&triangles[first..first + count], first));
+				children[lane] = leaf_idx;
+				leaf_mask |= 1u8 << lane;
+			} else {
+				let child_bvh8_idx = out_nodes.len();
+				out_nodes.push(MeshBvh8Node::EMPTY);
+				children[lane] = child_bvh8_idx as u32;
+				work.push((child_bvh8_idx, c_bin as u32));
 			}
 		}
+
+		out_nodes[bvh8_idx] = MeshBvh8Node {
+			min: Vec3x8::from_vecs(mins),
+			max: Vec3x8::from_vecs(maxs),
+			children,
+			valid_mask,
+			leaf_mask,
+		};
 	}
-	Some(t_min)
 }
 
 #[cfg(test)]
@@ -622,6 +1035,9 @@ mod tests {
 
 		let ok = StaticMeshData::new(&v, &[0, 1, 2]).unwrap();
 		assert!((ok.bounds().max - Vec3::new(1.0, 0.0, 1.0)).length() < 1e-6);
+		let h = ok.raycast_local(Vec3::new(0.25, 2.0, 0.25), Vec3::NEG_Y, 10.0).unwrap();
+		assert!((h.0 - 2.0).abs() < 1e-5);
+		assert!((h.1 - Vec3::Y).length() < 1e-5);
 	}
 
 	#[test]
@@ -674,6 +1090,57 @@ mod tests {
 			// A radius smaller than the true distance must yield nothing.
 			if brute > 0.05 {
 				assert!(mesh.closest_point(p, (brute * 0.9) * (brute * 0.9)).is_none());
+			}
+		}
+	}
+
+	#[test]
+	fn bvh8_raycast_matches_brute_force() {
+		let (v, idx) = bumpy_grid(10);
+		let mesh = StaticMeshData::new(&v, &idx).unwrap();
+		let all: Vec<Triangle> = idx
+			.as_chunks::<3>()
+			.0
+			.iter()
+			.map(|&[a, b, c]| Triangle::new(v[a as usize], v[b as usize], v[c as usize]))
+			.collect();
+		let mut rng = Lcg(123);
+		for _ in 0..150 {
+			let origin = Vec3::new(rng.f() * 6.0, 5.0 + rng.f(), rng.f() * 6.0);
+			let target = Vec3::new(rng.f() * 4.0, 0.0, rng.f() * 4.0);
+			let dir = (target - origin).normalize();
+			let mut expected_t = 30.0_f32;
+			let mut expected_any = false;
+			for t in &all {
+				let e1 = t.v1 - t.v0;
+				let e2 = t.v2 - t.v0;
+				let h = dir.cross(e2);
+				let a = e1.dot(h);
+				if a.abs() < 1e-7 {
+					continue;
+				}
+				let f = 1.0 / a;
+				let s = origin - t.v0;
+				let u = f * s.dot(h);
+				if !(0.0..=1.0).contains(&u) {
+					continue;
+				}
+				let q = s.cross(e1);
+				let vv = f * dir.dot(q);
+				if vv < 0.0 || u + vv > 1.0 {
+					continue;
+				}
+				let cand_t = f * e2.dot(q);
+				if cand_t >= 0.0 && cand_t <= expected_t {
+					expected_t = cand_t;
+					expected_any = true;
+				}
+			}
+			let got = mesh.raycast_local(origin, dir, 30.0);
+			match (got, expected_any) {
+				(Some((gt, _)), true) => assert!((gt - expected_t).abs() < 1e-4, "got={gt} expected={expected_t}"),
+				(None, false) => {}
+				(g, e) => panic!("raycast mismatch: got={g:?} expected_any={e}"),
 			}
 		}
 	}

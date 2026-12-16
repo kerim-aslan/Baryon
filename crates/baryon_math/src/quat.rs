@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::{DVec3, Mat3, Vec3};
+use core::hint::{likely, unlikely};
 use core::ops::{Mul, Neg};
+use core::simd::cmp::SimdPartialOrd;
+use core::simd::num::SimdFloat;
+use core::simd::{f32x4, simd_swizzle};
 
 /// Unit quaternion representing a 3D rotation in `f32`.
 #[repr(C)]
@@ -168,21 +172,10 @@ impl Quat {
 	#[inline]
 	#[must_use]
 	pub fn dot(self, other: Self) -> f32 {
-		#[cfg(feature = "wide_simd")]
-		{
-			let a = wide::f32x4::new([self.x, self.y, self.z, self.w]);
-			let b = wide::f32x4::new([other.x, other.y, other.z, other.w]);
-			let p = (a * b).to_array();
-			p[0] + (p[1] + (p[2] + p[3]))
-		}
-		#[cfg(not(feature = "wide_simd"))]
-		{
-			crate::fma(
-				self.x,
-				other.x,
-				crate::fma(self.y, other.y, crate::fma(self.z, other.z, self.w * other.w)),
-			)
-		}
+		let a = f32x4::from_array([self.x, self.y, self.z, self.w]);
+		let b = f32x4::from_array([other.x, other.y, other.z, other.w]);
+		let p = a * b;
+		p[0] + (p[1] + (p[2] + p[3]))
 	}
 
 	/// Returns the squared norm of `self`.
@@ -210,31 +203,17 @@ impl Quat {
 	#[inline]
 	#[must_use]
 	pub fn try_normalize(self) -> Option<Self> {
-		if !self.is_finite() {
+		if unlikely(!self.is_finite()) {
 			return None;
 		}
-		#[cfg(feature = "wide_simd")]
-		{
-			let q = wide::f32x4::new([self.x, self.y, self.z, self.w]);
-			let q2 = (q * q).to_array();
-			let len_sq = q2[0] + (q2[1] + (q2[2] + q2[3]));
-			if len_sq > 1e-12 && len_sq.is_finite() {
-				let inv = wide::f32x4::splat(len_sq.sqrt().recip());
-				let res = (q * inv).to_array();
-				Some(Self::from_xyzw(res[0], res[1], res[2], res[3]))
-			} else {
-				None
-			}
-		}
-		#[cfg(not(feature = "wide_simd"))]
-		{
-			let len_sq = self.length_squared();
-			if len_sq > 1e-12 && len_sq.is_finite() {
-				let inv = len_sq.sqrt().recip();
-				Some(Self::from_xyzw(self.x * inv, self.y * inv, self.z * inv, self.w * inv))
-			} else {
-				None
-			}
+		let q = f32x4::from_array([self.x, self.y, self.z, self.w]);
+		let q2 = q * q;
+		let len_sq = q2[0] + (q2[1] + (q2[2] + q2[3]));
+		if likely(len_sq > 1e-12 && len_sq.is_finite()) {
+			let res = q * f32x4::splat(len_sq.sqrt().recip());
+			Some(Self::from_xyzw(res[0], res[1], res[2], res[3]))
+		} else {
+			None
 		}
 	}
 
@@ -256,22 +235,9 @@ impl Quat {
 	#[inline]
 	#[must_use]
 	pub fn abs_diff_eq(self, other: Self, max_abs_diff: f32) -> bool {
-		#[cfg(feature = "wide_simd")]
-		{
-			use wide::CmpLe;
-			let a = wide::f32x4::new([self.x, self.y, self.z, self.w]);
-			let b = wide::f32x4::new([other.x, other.y, other.z, other.w]);
-			let diff = (a - b).abs();
-			let eps = wide::f32x4::splat(max_abs_diff);
-			(diff.cmp_le(eps).move_mask() & 0x0F) == 0x0F
-		}
-		#[cfg(not(feature = "wide_simd"))]
-		{
-			(self.x - other.x).abs() <= max_abs_diff
-				&& (self.y - other.y).abs() <= max_abs_diff
-				&& (self.z - other.z).abs() <= max_abs_diff
-				&& (self.w - other.w).abs() <= max_abs_diff
-		}
+		let a = f32x4::from_array([self.x, self.y, self.z, self.w]);
+		let b = f32x4::from_array([other.x, other.y, other.z, other.w]);
+		(a - b).abs().simd_le(f32x4::splat(max_abs_diff)).all()
 	}
 
 	/// Extracts `(axis, angle)` in radians (shortest arc `[0, PI]`) from a unit quaternion.
@@ -296,19 +262,18 @@ impl Quat {
 	#[inline]
 	#[must_use]
 	pub fn mul_vec3(self, v: Vec3) -> Vec3 {
-		#[cfg(feature = "wide_simd")]
-		{
-			let qv = crate::Vec3A::new(self.x, self.y, self.z);
-			let vv = crate::Vec3A::from_vec3(v);
-			let t = qv.cross(vv) * 2.0;
-			(vv + t * self.w + qv.cross(t)).to_vec3()
-		}
-		#[cfg(not(feature = "wide_simd"))]
-		{
-			let qv = Vec3::new(self.x, self.y, self.z);
-			let t = qv.cross(v) * 2.0;
-			v + t * self.w + qv.cross(t)
-		}
+		let q = f32x4::from_array([self.x, self.y, self.z, 0.0]);
+		let vv = f32x4::from_array([v.x, v.y, v.z, 0.0]);
+		let q_yzx = simd_swizzle!(q, [1, 2, 0, 3]);
+		let q_zxy = simd_swizzle!(q, [2, 0, 1, 3]);
+		let v_zxy = simd_swizzle!(vv, [2, 0, 1, 3]);
+		let v_yzx = simd_swizzle!(vv, [1, 2, 0, 3]);
+		let t = (q_yzx * v_zxy - q_zxy * v_yzx) * f32x4::splat(2.0);
+		let t_zxy = simd_swizzle!(t, [2, 0, 1, 3]);
+		let t_yzx = simd_swizzle!(t, [1, 2, 0, 3]);
+		let qxt = q_yzx * t_zxy - q_zxy * t_yzx;
+		let res = vv + t * f32x4::splat(self.w) + qxt;
+		Vec3::new(res[0], res[1], res[2])
 	}
 
 	/// Spherical linear interpolation between `self` and `other` taking the shortest arc.
@@ -346,43 +311,15 @@ impl Mul for Quat {
 	type Output = Self;
 	#[inline]
 	fn mul(self, rhs: Self) -> Self {
-		#[cfg(feature = "wide_simd")]
-		{
-			let t0 = wide::f32x4::splat(self.w) * wide::f32x4::new([rhs.x, rhs.y, rhs.z, rhs.w]);
-			let t1 =
-				wide::f32x4::new([self.x, self.y, self.z, -self.x]) * wide::f32x4::new([rhs.w, rhs.w, rhs.w, rhs.x]);
-			let t2 =
-				wide::f32x4::new([self.y, self.z, self.x, -self.y]) * wide::f32x4::new([rhs.z, rhs.x, rhs.y, rhs.y]);
-			let t3 = wide::f32x4::new([-self.z, -self.x, -self.y, -self.z])
-				* wide::f32x4::new([rhs.y, rhs.z, rhs.x, rhs.z]);
-			let res = (t0 + (t1 + (t2 + t3))).to_array();
-			Self::from_xyzw(res[0], res[1], res[2], res[3])
-		}
-		#[cfg(not(feature = "wide_simd"))]
-		{
-			Self::from_xyzw(
-				crate::fma(
-					self.w,
-					rhs.x,
-					crate::fma(self.x, rhs.w, crate::fma(self.y, rhs.z, -(self.z * rhs.y))),
-				),
-				crate::fma(
-					self.w,
-					rhs.y,
-					crate::fma(self.y, rhs.w, crate::fma(self.z, rhs.x, -(self.x * rhs.z))),
-				),
-				crate::fma(
-					self.w,
-					rhs.z,
-					crate::fma(self.z, rhs.w, crate::fma(self.x, rhs.y, -(self.y * rhs.x))),
-				),
-				crate::fma(
-					self.w,
-					rhs.w,
-					-crate::fma(self.x, rhs.x, crate::fma(self.y, rhs.y, self.z * rhs.z)),
-				),
-			)
-		}
+		let s = f32x4::from_array([self.x, self.y, self.z, self.w]);
+		let r = f32x4::from_array([rhs.x, rhs.y, rhs.z, rhs.w]);
+		let s_neg = -s;
+		let t0 = simd_swizzle!(s, [3, 3, 3, 3]) * r;
+		let t1 = simd_swizzle!(s, s_neg, [0, 1, 2, 4]) * simd_swizzle!(r, [3, 3, 3, 0]);
+		let t2 = simd_swizzle!(s, s_neg, [1, 2, 0, 5]) * simd_swizzle!(r, [2, 0, 1, 1]);
+		let t3 = simd_swizzle!(s_neg, [2, 0, 1, 2]) * simd_swizzle!(r, [1, 2, 0, 2]);
+		let res = t0 + (t1 + (t2 + t3));
+		Self::from_xyzw(res[0], res[1], res[2], res[3])
 	}
 }
 

@@ -409,7 +409,8 @@ impl MochiGpuContext {
 				};
 				self.spawn_mesh_entity(pose, Vec3::ONE, mesh, material, cast_shadows);
 			}
-			Shape::ConvexHull { vertices } => {
+			Shape::ConvexHull(hull) => {
+    			let vertices = hull.vertices();
 				let col = rgba_u8_to_f32(rgba);
 				if vertices.len() <= 24 {
 					for i in 0..vertices.len() {

@@ -206,7 +206,7 @@ fn surface_witness_invariant_and_epa_origin_on_face() {
 		&mut m,
 	));
 	assert_eq!(m.contact_count, 4);
-	for cp in &m.contacts[..m.contact_count] {
+	for cp in &m.contacts[..m.contact_count as usize] {
 		let wa = pose_a.transform_point(cp.local_point_a);
 		let wb = pose_b.transform_point(cp.local_point_b);
 		let sep = (wa - wb).dot(m.normal);
@@ -498,8 +498,8 @@ fn arc_shape_sharing_is_o1() {
 	let hull_a = Shape::convex_hull(vec![Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z]);
 	let hull_b = hull_a.clone();
 	match (&hull_a, &hull_b) {
-		(Shape::ConvexHull { vertices: va }, Shape::ConvexHull { vertices: vb }) => {
-			assert!(Arc::ptr_eq(va, vb));
+		(Shape::ConvexHull(ha), Shape::ConvexHull(hb)) => {
+			assert!(Arc::ptr_eq(ha, hb));
 		}
 		_ => panic!("expected ConvexHull"),
 	}

@@ -5,7 +5,7 @@ use super::speculative::try_generate_speculative_contact;
 use super::terrain_compound::{process_compound_collision, process_heightfield_collision, process_mesh_collision};
 use super::{ManifoldLookup, PairContactSlot};
 use crate::body::BodyView;
-use baryon_collision::{ClippedManifoldQuery, CollisionInfo, ContactManifold, NarrowPhase, Shape};
+use baryon_collision::{ClippedManifoldQuery, CollisionInfo, ContactManifold, NarrowPhase, Shape, make_surface_contact};
 use baryon_core::{BodyPairKey, BodyType, PhysicsConstants};
 use baryon_math::Vec3;
 
@@ -76,23 +76,23 @@ fn process_box_box_collision<M: ManifoldLookup>(
 	};
 	let is_trigger = body_a.collider.is_trigger || body_b.collider.is_trigger;
 	let mut manifold = ContactManifold::new(pair.0, pair.1);
+	let old_opt = old_manifolds.get_manifold(&pair);
 	if NarrowPhase::test_box_box(*ext_a, body_a.pose, *ext_b, body_b.pose, &mut manifold) {
 		if manifold.penetration > PhysicsConstants::WAKE_PENETRATION_THRESHOLD {
 			slot.mark_wake(pair.0, pair.1);
 		}
 		manifold.is_trigger_pair = is_trigger;
-		manifold.compute_tangents();
-		if let Some(old) = old_manifolds.get_manifold(&pair) {
+		if let Some(old) = old_opt {
 			manifold.inherit_impulses(old, PhysicsConstants::CONTACT_POINT_MATCH_RADIUS_SQ);
 		}
 		slot.manifold = Some(manifold);
-	} else if let Some(old) = old_manifolds.get_manifold(&pair)
+	} else if let Some(old) = old_opt
 		&& old.contact_count > 0
 		&& old.penetration >= 0.0
 	{
 		let mut min_sep = PhysicsConstants::INFINITY;
 		let mut max_tan_sq = 0.0_f32;
-		for old_cp in &old.contacts[..old.contact_count] {
+		for old_cp in &old.contacts[..old.contact_count as usize] {
 			let r_a = body_a.pose.orientation * old_cp.local_point_a;
 			let r_b = body_b.pose.orientation * old_cp.local_point_b;
 			let diff = (body_a.pose.position + r_a) - (body_b.pose.position + r_b);
@@ -106,12 +106,12 @@ fn process_box_box_collision<M: ManifoldLookup>(
 		{
 			let mut reused = old.clone();
 			reused.is_trigger_pair = is_trigger;
-			reused.friction_override = None;
-			reused.restitution_override = None;
-			reused.rolling_friction_override = None;
+			reused.set_friction_override(None);
+			reused.set_restitution_override(None);
+			reused.set_rolling_friction_override(None);
 			reused.tangent_velocity = Vec3::ZERO;
 			reused.penetration = (-min_sep).max(0.0);
-			for cp in &mut reused.contacts[..reused.contact_count] {
+			for cp in &mut reused.contacts[..reused.contact_count as usize] {
 				cp.penetration = reused.penetration;
 				let wa = body_a.pose.transform_point(cp.local_point_a);
 				let wb = body_b.pose.transform_point(cp.local_point_b);
@@ -130,6 +130,14 @@ fn process_convex_collision<M: ManifoldLookup>(
 	slot: &mut PairContactSlot,
 ) {
 	let is_trigger = body_a.collider.is_trigger || body_b.collider.is_trigger;
+	let old_opt = old_manifolds.get_manifold(&pair);
+	let is_single_sphere_pair = matches!(
+		(&body_a.collider.shape, &body_b.collider.shape),
+		(
+			Shape::Sphere { .. },
+			Shape::Sphere { .. } | Shape::Box { .. } | Shape::Capsule { .. }
+		) | (Shape::Box { .. } | Shape::Capsule { .. }, Shape::Sphere { .. })
+	);
 	let info_opt = match (&body_a.collider.shape, &body_b.collider.shape) {
 		(Shape::Sphere { radius: ra }, Shape::Sphere { radius: rb }) => {
 			NarrowPhase::test_sphere_sphere(*ra, body_a.pose, *rb, body_b.pose)
@@ -165,9 +173,14 @@ fn process_convex_collision<M: ManifoldLookup>(
 			})
 		}
 		_ => {
-			if let Some(simplex) =
-				NarrowPhase::gjk(&body_a.collider.shape, body_a.pose, &body_b.collider.shape, body_b.pose)
-			{
+			let warm_dir = old_opt.filter(|old| old.contact_count > 0).map(|old| -old.normal);
+			if let Some(simplex) = NarrowPhase::gjk_warm(
+				&body_a.collider.shape,
+				body_a.pose,
+				&body_b.collider.shape,
+				body_b.pose,
+				warm_dir,
+			) {
 				let mut info = NarrowPhase::epa(
 					&simplex,
 					&body_a.collider.shape,
@@ -178,7 +191,7 @@ fn process_convex_collision<M: ManifoldLookup>(
 				// EPA normal points A -> B; ContactManifold requires B -> A.
 				info.normal = -info.normal;
 				Some(info)
-			} else if let Some(old) = old_manifolds.get_manifold(&pair)
+			} else if let Some(old) = old_opt
 				&& old.contact_count > 0
 				&& old.penetration >= 0.0
 			{
@@ -216,20 +229,31 @@ fn process_convex_collision<M: ManifoldLookup>(
 		manifold.penetration = info.penetration;
 		manifold.compute_tangents();
 
-		NarrowPhase::build_clipped_manifold(
-			ClippedManifoldQuery {
-				shape_a: &body_a.collider.shape,
-				pose_a: body_a.pose,
-				shape_b: &body_b.collider.shape,
-				pose_b: body_b.pose,
-				normal_b_to_a: info.normal,
-				fallback_point: info.contact_point,
-				fallback_penetration: info.penetration,
-			},
-			&mut manifold,
-		);
+		if is_single_sphere_pair {
+			manifold.add_contact(make_surface_contact(
+				info.contact_point,
+				info.normal,
+				info.penetration.max(0.0),
+				body_a.pose,
+				body_b.pose,
+				1,
+			));
+		} else {
+			NarrowPhase::build_clipped_manifold(
+				ClippedManifoldQuery {
+					shape_a: &body_a.collider.shape,
+					pose_a: body_a.pose,
+					shape_b: &body_b.collider.shape,
+					pose_b: body_b.pose,
+					normal_b_to_a: info.normal,
+					fallback_point: info.contact_point,
+					fallback_penetration: info.penetration,
+				},
+				&mut manifold,
+			);
+		}
 
-		if let Some(old) = old_manifolds.get_manifold(&pair) {
+		if let Some(old) = old_opt {
 			manifold.inherit_impulses(old, PhysicsConstants::CONTACT_POINT_MATCH_RADIUS_SQ);
 		}
 		slot.manifold = Some(manifold);

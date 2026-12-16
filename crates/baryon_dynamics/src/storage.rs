@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::body::{BodyRecord, BodyView, ColliderState};
-use baryon_core::{BodyHandle, BodyState, Linkage, MassProps, Material, Motion};
+use baryon_core::{BodyHandle, BodyState, Linkage, MassProps, MassPropsCold, MassPropsHot, Material, Motion, MotionCold, MotionHot};
 use baryon_math::Pose;
 use slotmap::SlotMap;
 
@@ -12,8 +12,10 @@ pub(crate) struct BodyStorage {
 	pub(crate) slot_to_dense: SlotMap<BodyHandle, u32>,
 	pub(crate) handles: Vec<BodyHandle>,
 	pub(crate) poses: Vec<Pose>,
-	pub(crate) motions: Vec<Motion>,
-	pub(crate) masses: Vec<MassProps>,
+	pub(crate) motions_hot: Vec<MotionHot>,
+	pub(crate) motions_cold: Vec<MotionCold>,
+	pub(crate) masses_hot: Vec<MassPropsHot>,
+	pub(crate) masses_cold: Vec<MassPropsCold>,
 	pub(crate) materials: Vec<Material>,
 	pub(crate) states: Vec<BodyState>,
 	pub(crate) colliders: Vec<ColliderState>,
@@ -36,8 +38,10 @@ impl BodyStorage {
 		self.slot_to_dense.clear();
 		self.handles.clear();
 		self.poses.clear();
-		self.motions.clear();
-		self.masses.clear();
+		self.motions_hot.clear();
+		self.motions_cold.clear();
+		self.masses_hot.clear();
+		self.masses_cold.clear();
 		self.materials.clear();
 		self.states.clear();
 		self.colliders.clear();
@@ -59,10 +63,14 @@ impl BodyStorage {
 	pub(crate) fn insert(&mut self, record: BodyRecord) -> BodyHandle {
 		let dense = self.handles.len() as u32;
 		let handle = self.slot_to_dense.insert(dense);
+		let (mh, mc) = record.motion.to_hot_cold();
+		let (mph, mpc) = record.mass_props.to_hot_cold();
 		self.handles.push(handle);
 		self.poses.push(record.pose);
-		self.motions.push(record.motion);
-		self.masses.push(record.mass_props);
+		self.motions_hot.push(mh);
+		self.motions_cold.push(mc);
+		self.masses_hot.push(mph);
+		self.masses_cold.push(mpc);
 		self.materials.push(record.material);
 		self.states.push(record.state);
 		self.colliders.push(record.collider);
@@ -74,8 +82,10 @@ impl BodyStorage {
 		let dense = self.slot_to_dense.remove(handle)? as usize;
 		let _ = self.handles.swap_remove(dense);
 		let pose = self.poses.swap_remove(dense);
-		let motion = self.motions.swap_remove(dense);
-		let mass_props = self.masses.swap_remove(dense);
+		let mh = self.motions_hot.swap_remove(dense);
+		let mc = self.motions_cold.swap_remove(dense);
+		let mph = self.masses_hot.swap_remove(dense);
+		let mpc = self.masses_cold.swap_remove(dense);
 		let material = self.materials.swap_remove(dense);
 		let state = self.states.swap_remove(dense);
 		let collider = self.colliders.swap_remove(dense);
@@ -90,8 +100,8 @@ impl BodyStorage {
 
 		Some(BodyRecord {
 			pose,
-			motion,
-			mass_props,
+			motion: Motion::from_hot_cold(mh, mc),
+			mass_props: MassProps::from_hot_cold(mph, mpc),
 			material,
 			state,
 			collider,
@@ -105,8 +115,8 @@ impl BodyStorage {
 		BodyView {
 			handle: self.handles[dense],
 			pose: &self.poses[dense],
-			motion: &self.motions[dense],
-			mass_props: &self.masses[dense],
+			motion: Motion::from_hot_cold(self.motions_hot[dense], self.motions_cold[dense]),
+			mass_props: MassProps::from_hot_cold(self.masses_hot[dense], self.masses_cold[dense]),
 			material: &self.materials[dense],
 			state: &self.states[dense],
 			collider: &self.colliders[dense],
@@ -124,6 +134,39 @@ impl BodyStorage {
 	#[inline]
 	pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = BodyView<'_>> {
 		(0..self.handles.len()).map(|idx| self.view_dense(idx))
+	}
+
+	#[inline]
+	#[must_use]
+	pub(crate) fn motion(&self, dense: usize) -> Motion {
+		Motion::from_hot_cold(self.motions_hot[dense], self.motions_cold[dense])
+	}
+
+	#[inline]
+	#[must_use]
+	pub(crate) fn mass_props(&self, dense: usize) -> MassProps {
+		MassProps::from_hot_cold(self.masses_hot[dense], self.masses_cold[dense])
+	}
+
+	#[inline]
+	pub(crate) fn update_world_inertia(&mut self, dense: usize) {
+		let orient = self.poses[dense].orientation;
+		let st = self.states[dense];
+		self.masses_hot[dense].inverse_inertia_tensor =
+			self.masses_cold[dense].compute_world_inertia(orient, st.body_type, st.locked_axes);
+	}
+
+	#[inline]
+	pub(crate) fn set_local_inertia(
+		&mut self,
+		dense: usize,
+		inertia: baryon_math::Mat3,
+	) -> Result<(), baryon_core::PhysicsError> {
+		let inv_local =
+			baryon_math::try_inverse_mat3(inertia).ok_or(baryon_core::PhysicsError::SingularInertiaTensor)?;
+		self.masses_cold[dense].local_inertia_tensor = inertia;
+		self.masses_cold[dense].inverse_local_inertia_tensor = inv_local;
+		Ok(())
 	}
 }
 
@@ -188,8 +231,8 @@ impl BodyStorage {
 				self.handles[i],
 				BodyRecord {
 					pose: self.poses[i],
-					motion: self.motions[i],
-					mass_props: self.masses[i],
+					motion: Motion::from_hot_cold(self.motions_hot[i], self.motions_cold[i]),
+					mass_props: MassProps::from_hot_cold(self.masses_hot[i], self.masses_cold[i]),
 					material: self.materials[i],
 					state: self.states[i],
 					collider: self.colliders[i].clone(),
@@ -206,8 +249,10 @@ impl BodyStorage {
 		let n = records.len();
 		let mut handles = Vec::with_capacity(n);
 		let mut poses = Vec::with_capacity(n);
-		let mut motions = Vec::with_capacity(n);
-		let mut masses = Vec::with_capacity(n);
+		let mut motions_hot = Vec::with_capacity(n);
+		let mut motions_cold = Vec::with_capacity(n);
+		let mut masses_hot = Vec::with_capacity(n);
+		let mut masses_cold = Vec::with_capacity(n);
 		let mut materials = Vec::with_capacity(n);
 		let mut states = Vec::with_capacity(n);
 		let mut colliders = Vec::with_capacity(n);
@@ -216,10 +261,14 @@ impl BodyStorage {
 
 		for (handle, rec) in records {
 			let dense = handles.len() as u32;
+			let (mh, mc) = rec.motion.to_hot_cold();
+			let (mph, mpc) = rec.mass_props.to_hot_cold();
 			handles.push(handle);
 			poses.push(rec.pose);
-			motions.push(rec.motion);
-			masses.push(rec.mass_props);
+			motions_hot.push(mh);
+			motions_cold.push(mc);
+			masses_hot.push(mph);
+			masses_cold.push(mpc);
 			materials.push(rec.material);
 			states.push(rec.state);
 			colliders.push(rec.collider.clone());
@@ -232,8 +281,10 @@ impl BodyStorage {
 			slot_to_dense,
 			handles,
 			poses,
-			motions,
-			masses,
+			motions_hot,
+			motions_cold,
+			masses_hot,
+			masses_cold,
 			materials,
 			states,
 			colliders,

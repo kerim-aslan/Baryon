@@ -11,10 +11,41 @@ Push-Location $repoRoot
 
 if (-not $SkipBaryon) {
     Write-Host "=== [1/5] Baryon Head-to-Head + 1..${MaxThreads}T ConvexVsMesh (Safe Rust --release) ===" -ForegroundColor Cyan
-    cargo test --release --test benchmark_suites run_baryon_head_to_head_suite -- --ignored --nocapture
-    if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
-    cargo test --release --test benchmark_suites run_baryon_multicore_scaling_suite -- --ignored --nocapture
-    if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
+    $pgoProfile = Join-Path $repoRoot "target\pgo-data\merged.profdata"
+    $hasPgo = Test-Path $pgoProfile
+    $prevEncodedRustflags = $env:CARGO_ENCODED_RUSTFLAGS
+    $prevRustflags = $env:RUSTFLAGS
+    try {
+        if ($hasPgo) {
+            $pgoFlags = @(
+                "-C",
+                "target-feature=+sse4.1,+sse4.2,+avx,+avx2,+bmi1,+bmi2,+popcnt,+lzcnt,-fma",
+                "-Z",
+                "tune-cpu=native",
+                "-Z",
+                "location-detail=none",
+                "-Cprofile-use=$pgoProfile"
+            ) -join [char]0x1f
+            Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+            $env:CARGO_ENCODED_RUSTFLAGS = $pgoFlags
+            Write-Host "Using PGO profile: $pgoProfile" -ForegroundColor DarkCyan
+        }
+        cargo test --release --test benchmark_suites run_baryon_head_to_head_suite -- --ignored --nocapture
+        if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
+        cargo test --release --test benchmark_suites run_baryon_multicore_scaling_suite -- --ignored --nocapture
+        if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
+    } finally {
+        if ($null -eq $prevEncodedRustflags) {
+            Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
+        } else {
+            $env:CARGO_ENCODED_RUSTFLAGS = $prevEncodedRustflags
+        }
+        if ($null -eq $prevRustflags) {
+            Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+        } else {
+            $env:RUSTFLAGS = $prevRustflags
+        }
+    }
 } else {
     Write-Host "=== [1/5] Skipping Baryon (-SkipBaryon specified) ===" -ForegroundColor DarkGray
 }

@@ -108,28 +108,29 @@ impl PhysicsWorld {
 		}
 
 		let sub = compute_submerged_volume(&col.shape, &pose, surface)?;
-		let motion = &mut self.storage.motions[dense];
-		let mass_props = &self.storage.masses[dense];
+		let mot_hot = self.storage.motions_hot[dense];
+		let mot_cold = &mut self.storage.motions_cold[dense];
+		let mass_cold = &self.storage.masses_cold[dense];
 
-		let g_eff = self.acceleration_field * motion.gravity_scale;
+		let g_eff = self.acceleration_field * mot_cold.gravity_scale;
 		let f_buoyancy = -g_eff * (fluid.density * sub.volume);
 		let r_cb = sub.center_of_buoyancy - pose.position;
-		let v_cb = motion.linear_velocity + motion.angular_velocity.cross(r_cb);
+		let v_cb = mot_hot.linear_velocity + mot_hot.angular_velocity.cross(r_cb);
 		let v_rel = v_cb - fluid.flow_velocity;
-		let f_drag = -v_rel * (fluid.linear_drag * mass_props.mass * sub.submerged_fraction);
+		let f_drag = -v_rel * (fluid.linear_drag * mass_cold.mass * sub.submerged_fraction);
 		let total_force = f_buoyancy + f_drag;
 
 		let rot = Mat3::from_quat(pose.orientation);
-		let i_world = rot * mass_props.local_inertia_tensor * rot.transpose();
-		let tau_ang_drag = -(i_world * motion.angular_velocity) * (fluid.angular_drag * sub.submerged_fraction);
+		let i_world = rot * mass_cold.local_inertia_tensor * rot.transpose();
+		let tau_ang_drag = -(i_world * mot_hot.angular_velocity) * (fluid.angular_drag * sub.submerged_fraction);
 		let total_torque = r_cb.cross(total_force) + tau_ang_drag;
 
 		if !total_force.is_finite() || !total_torque.is_finite() {
 			return None;
 		}
 
-		motion.external_force += total_force;
-		motion.external_torque += total_torque;
+		mot_cold.external_force += total_force;
+		mot_cold.external_torque += total_torque;
 		if total_force.length_squared() > 1e-12 || total_torque.length_squared() > 1e-12 {
 			self.storage.states[dense].wake();
 		}

@@ -1,10 +1,10 @@
 // Copyright (C) 2025-2026 Kerim Aslan
 // SPDX-License-Identifier: GPL-3.0-only
 
-use super::{ACTIVE_EDGE_01, ACTIVE_EDGE_12, ACTIVE_EDGE_20, Triangle, is_convex_dihedral};
+use super::{ACTIVE_EDGE_01, ACTIVE_EDGE_12, ACTIVE_EDGE_20, ACTIVE_EDGES_ALL, Triangle, is_convex_dihedral};
 use baryon_math::{Aabb, Vec3, try_normalize_vec3};
 
-/// Grid-sampled heightfield terrain shape with active-edge filtering across grid seams.
+/// Grid-sampled heightfield terrain shape with precomputed active-edge flags and 2D DDA raycasting.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct HeightfieldData {
@@ -12,6 +12,8 @@ pub struct HeightfieldData {
 	length_samples: usize,
 	cell_size: f32,
 	heights: Vec<f32>,
+	#[cfg_attr(feature = "serde", serde(default))]
+	cell_active_edges: Vec<u8>,
 	bounds: Aabb,
 	centered: bool,
 }
@@ -58,11 +60,86 @@ impl HeightfieldData {
 			Aabb::new(Vec3::new(0.0, min_h, 0.0), Vec3::new(total_w, max_h, total_l))
 		};
 
+		let cells_w = width_samples - 1;
+		let cells_l = length_samples - 1;
+		let cell_count = cells_w * cells_l;
+		let offset_x = if centered { total_w * 0.5 } else { 0.0 };
+		let offset_z = if centered { total_l * 0.5 } else { 0.0 };
+		let vertex_at = |x: usize, z: usize| -> Vec3 {
+			let cx = x.min(width_samples - 1);
+			let cz = z.min(length_samples - 1);
+			let h = heights[cz * width_samples + cx];
+			Vec3::new(cx as f32 * cell_size - offset_x, h, cz as f32 * cell_size - offset_z)
+		};
+
+		let mut tri1_normals = Vec::with_capacity(cell_count);
+		let mut tri2_normals = Vec::with_capacity(cell_count);
+		for j in 0..cells_l {
+			for i in 0..cells_w {
+				let p00 = vertex_at(i, j);
+				let p10 = vertex_at(i + 1, j);
+				let p01 = vertex_at(i, j + 1);
+				let p11 = vertex_at(i + 1, j + 1);
+				tri1_normals.push(try_normalize_vec3((p01 - p00).cross(p11 - p00)));
+				tri2_normals.push(try_normalize_vec3((p11 - p00).cross(p10 - p00)));
+			}
+		}
+
+		let mut cell_active_edges = Vec::with_capacity(cell_count);
+		for j in 0..cells_l {
+			for i in 0..cells_w {
+				let c_idx = j * cells_w + i;
+				let p00 = vertex_at(i, j);
+				let p10 = vertex_at(i + 1, j);
+				let p01 = vertex_at(i, j + 1);
+				let p11 = vertex_at(i + 1, j + 1);
+				let n1_opt = tri1_normals[c_idx];
+				let n2_opt = tri2_normals[c_idx];
+
+				let mut mask1 = 0u8;
+				if let Some(n1) = n1_opt {
+					if i == 0
+						|| tri2_normals[c_idx - 1].is_none_or(|na| is_convex_dihedral(p00, p01, n1, na))
+					{
+						mask1 |= ACTIVE_EDGE_01;
+					}
+					if j + 1 >= cells_l
+						|| tri2_normals[(j + 1) * cells_w + i].is_none_or(|na| is_convex_dihedral(p01, p11, n1, na))
+					{
+						mask1 |= ACTIVE_EDGE_12;
+					}
+					if n2_opt.is_none_or(|na| is_convex_dihedral(p11, p00, n1, na)) {
+						mask1 |= ACTIVE_EDGE_20;
+					}
+				}
+
+				let mut mask2 = 0u8;
+				if let Some(n2) = n2_opt {
+					if n1_opt.is_none_or(|na| is_convex_dihedral(p00, p11, n2, na)) {
+						mask2 |= ACTIVE_EDGE_01;
+					}
+					if i + 1 >= cells_w
+						|| tri1_normals[c_idx + 1].is_none_or(|na| is_convex_dihedral(p11, p10, n2, na))
+					{
+						mask2 |= ACTIVE_EDGE_12;
+					}
+					if j == 0
+						|| tri1_normals[(j - 1) * cells_w + i].is_none_or(|na| is_convex_dihedral(p10, p00, n2, na))
+					{
+						mask2 |= ACTIVE_EDGE_20;
+					}
+				}
+
+				cell_active_edges.push((mask1 & 0b111) | ((mask2 & 0b111) << 3));
+			}
+		}
+
 		Self {
 			width_samples,
 			length_samples,
 			cell_size,
 			heights,
+			cell_active_edges,
 			bounds,
 			centered,
 		}
@@ -138,8 +215,10 @@ impl HeightfieldData {
 		if !self.bounds.intersects(target_aabb) {
 			return;
 		}
-		let total_w = (self.width_samples - 1) as f32 * self.cell_size;
-		let total_l = (self.length_samples - 1) as f32 * self.cell_size;
+		let cells_w = self.width_samples - 1;
+		let cells_l = self.length_samples - 1;
+		let total_w = cells_w as f32 * self.cell_size;
+		let total_l = cells_l as f32 * self.cell_size;
 		let offset_x = if self.centered { total_w * 0.5 } else { 0.0 };
 		let offset_z = if self.centered { total_l * 0.5 } else { 0.0 };
 
@@ -150,16 +229,7 @@ impl HeightfieldData {
 		let i1 = (((target_aabb.max.x + offset_x) / self.cell_size).floor() as isize).clamp(0, max_i) as usize;
 		let j0 = (((target_aabb.min.z + offset_z) / self.cell_size).floor() as isize).clamp(0, max_j) as usize;
 		let j1 = (((target_aabb.max.z + offset_z) / self.cell_size).floor() as isize).clamp(0, max_j) as usize;
-
-		let cell_normals = |ci: usize, cj: usize| -> (Option<Vec3>, Option<Vec3>) {
-			let v00 = self.get_vertex(ci, cj);
-			let v10 = self.get_vertex(ci + 1, cj);
-			let v01 = self.get_vertex(ci, cj + 1);
-			let v11 = self.get_vertex(ci + 1, cj + 1);
-			let n1 = try_normalize_vec3((v01 - v00).cross(v11 - v00));
-			let n2 = try_normalize_vec3((v11 - v00).cross(v10 - v00));
-			(n1, n2)
-		};
+		let has_packed_edges = self.cell_active_edges.len() == cells_w * cells_l;
 
 		for j in j0..=j1 {
 			for i in i0..=i1 {
@@ -170,58 +240,139 @@ impl HeightfieldData {
 
 				let tri1 = Triangle::new(p00, p01, p11);
 				let tri2 = Triangle::new(p00, p11, p10);
-				let n1_opt = try_normalize_vec3((p01 - p00).cross(p11 - p00));
-				let n2_opt = try_normalize_vec3((p11 - p00).cross(p10 - p00));
+				let (mask1, mask2) = if has_packed_edges {
+					let packed = self.cell_active_edges[j * cells_w + i];
+					(packed & 0b111, (packed >> 3) & 0b111)
+				} else {
+					(ACTIVE_EDGES_ALL, ACTIVE_EDGES_ALL)
+				};
 
 				if target_aabb.intersects(&tri1.bounds()) {
-					let mut mask = 0u8;
-					if let Some(n1) = n1_opt {
-						if i == 0
-							|| cell_normals(i - 1, j)
-								.1
-								.is_none_or(|na| is_convex_dihedral(p00, p01, n1, na))
-						{
-							mask |= ACTIVE_EDGE_01;
-						}
-						if j + 1 >= self.length_samples - 1
-							|| cell_normals(i, j + 1)
-								.1
-								.is_none_or(|na| is_convex_dihedral(p01, p11, n1, na))
-						{
-							mask |= ACTIVE_EDGE_12;
-						}
-						if n2_opt.is_none_or(|na| is_convex_dihedral(p11, p00, n1, na)) {
-							mask |= ACTIVE_EDGE_20;
-						}
-					}
-					callback(&tri1, mask);
+					callback(&tri1, mask1);
 				}
-
 				if target_aabb.intersects(&tri2.bounds()) {
-					let mut mask = 0u8;
-					if let Some(n2) = n2_opt {
-						if n1_opt.is_none_or(|na| is_convex_dihedral(p00, p11, n2, na)) {
-							mask |= ACTIVE_EDGE_01;
-						}
-						if i + 1 >= self.width_samples - 1
-							|| cell_normals(i + 1, j)
-								.0
-								.is_none_or(|na| is_convex_dihedral(p11, p10, n2, na))
-						{
-							mask |= ACTIVE_EDGE_12;
-						}
-						if j == 0
-							|| cell_normals(i, j - 1)
-								.0
-								.is_none_or(|na| is_convex_dihedral(p10, p00, n2, na))
-						{
-							mask |= ACTIVE_EDGE_20;
-						}
-					}
-					callback(&tri2, mask);
+					callback(&tri2, mask2);
 				}
 			}
 		}
+	}
+
+	/// Casts a local-space ray `(origin, dir)` up to `max_dist` via 2D Amanatides–Woo grid DDA.
+	#[must_use]
+	pub fn raycast_local(&self, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<(f32, Vec3)> {
+		if !origin.is_finite() || !dir.is_finite() || !max_dist.is_finite() || max_dist < 0.0 {
+			return None;
+		}
+		let (t_enter, t_exit) = ray_aabb_interval(origin, dir, &self.bounds, max_dist)?;
+
+		let cells_w = self.width_samples - 1;
+		let cells_l = self.length_samples - 1;
+		let max_i = (cells_w - 1) as isize;
+		let max_j = (cells_l - 1) as isize;
+		let offset_x = if self.centered {
+			(cells_w as f32 * self.cell_size) * 0.5
+		} else {
+			0.0
+		};
+		let offset_z = if self.centered {
+			(cells_l as f32 * self.cell_size) * 0.5
+		} else {
+			0.0
+		};
+
+		let p_start = origin + dir * t_enter;
+		let mut i = (((p_start.x + offset_x) / self.cell_size).floor() as isize).clamp(0, max_i);
+		let mut j = (((p_start.z + offset_z) / self.cell_size).floor() as isize).clamp(0, max_j);
+
+		let step_x: isize = if dir.x > 1e-12 {
+			1
+		} else if dir.x < -1e-12 {
+			-1
+		} else {
+			0
+		};
+		let step_z: isize = if dir.z > 1e-12 {
+			1
+		} else if dir.z < -1e-12 {
+			-1
+		} else {
+			0
+		};
+
+		let t_delta_x = if step_x != 0 {
+			self.cell_size / dir.x.abs()
+		} else {
+			f32::INFINITY
+		};
+		let t_delta_z = if step_z != 0 {
+			self.cell_size / dir.z.abs()
+		} else {
+			f32::INFINITY
+		};
+
+		let mut t_max_x = if step_x > 0 {
+			let next_x = (i + 1) as f32 * self.cell_size - offset_x;
+			(next_x - origin.x) / dir.x
+		} else if step_x < 0 {
+			let next_x = i as f32 * self.cell_size - offset_x;
+			(next_x - origin.x) / dir.x
+		} else {
+			f32::INFINITY
+		};
+		let mut t_max_z = if step_z > 0 {
+			let next_z = (j + 1) as f32 * self.cell_size - offset_z;
+			(next_z - origin.z) / dir.z
+		} else if step_z < 0 {
+			let next_z = j as f32 * self.cell_size - offset_z;
+			(next_z - origin.z) / dir.z
+		} else {
+			f32::INFINITY
+		};
+
+		let mut best_t = max_dist;
+		let mut best_norm = Vec3::Y;
+		let mut hit_any = false;
+		let mut t_cur = t_enter;
+
+		loop {
+			if t_cur > best_t || t_cur > t_exit {
+				break;
+			}
+			let ui = i as usize;
+			let uj = j as usize;
+			let p00 = self.get_vertex(ui, uj);
+			let p10 = self.get_vertex(ui + 1, uj);
+			let p01 = self.get_vertex(ui, uj + 1);
+			let p11 = self.get_vertex(ui + 1, uj + 1);
+
+			for (v0, v1, v2) in [(p00, p01, p11), (p00, p11, p10)] {
+				if let Some((t, n)) = raycast_tri_local(v0, v1, v2, origin, dir, best_t)
+					&& (!hit_any || t < best_t)
+				{
+					best_t = t;
+					best_norm = n;
+					hit_any = true;
+				}
+			}
+
+			let t_next = t_max_x.min(t_max_z);
+			if (hit_any && best_t <= t_next + 1e-5) || t_next > t_exit {
+				break;
+			}
+			t_cur = t_next;
+			if t_max_x < t_max_z {
+				i += step_x;
+				t_max_x += t_delta_x;
+			} else {
+				j += step_z;
+				t_max_z += t_delta_z;
+			}
+			if i < 0 || i > max_i || j < 0 || j > max_j {
+				break;
+			}
+		}
+
+		hit_any.then_some((best_t, best_norm))
 	}
 
 	/// Finds the closest point on the heightfield surface to `local_point` within `max_dist_sq`.
@@ -336,6 +487,62 @@ impl HeightfieldData {
 	}
 }
 
+#[inline]
+fn ray_aabb_interval(origin: Vec3, dir: Vec3, aabb: &Aabb, max_dist: f32) -> Option<(f32, f32)> {
+	let mut t_min = 0.0_f32;
+	let mut t_max = max_dist;
+	for axis in 0..3 {
+		let d = dir[axis];
+		if d.abs() < 1e-12 {
+			if origin[axis] < aabb.min[axis] || origin[axis] > aabb.max[axis] {
+				return None;
+			}
+		} else {
+			let inv = 1.0 / d;
+			let t1 = (aabb.min[axis] - origin[axis]) * inv;
+			let t2 = (aabb.max[axis] - origin[axis]) * inv;
+			t_min = t_min.max(t1.min(t2));
+			t_max = t_max.min(t1.max(t2));
+			if t_min > t_max {
+				return None;
+			}
+		}
+	}
+	Some((t_min, t_max))
+}
+
+#[inline]
+fn raycast_tri_local(v0: Vec3, v1: Vec3, v2: Vec3, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<(f32, Vec3)> {
+	let e1 = v1 - v0;
+	let e2 = v2 - v0;
+	let h = dir.cross(e2);
+	let a = e1.dot(h);
+	if a.abs() < 1e-7 {
+		return None;
+	}
+	let f = 1.0 / a;
+	let s = origin - v0;
+	let u = f * s.dot(h);
+	if !(0.0..=1.0).contains(&u) {
+		return None;
+	}
+	let q = s.cross(e1);
+	let v = f * dir.dot(q);
+	if v < 0.0 || u + v > 1.0 {
+		return None;
+	}
+	let t = f * e2.dot(q);
+	if t >= 0.0 && t <= max_dist {
+		let mut n = try_normalize_vec3(e1.cross(e2)).unwrap_or(Vec3::Y);
+		if n.dot(dir) > 0.0 {
+			n = -n;
+		}
+		Some((t, n))
+	} else {
+		None
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -424,5 +631,37 @@ mod tests {
 		}
 		assert!(hf.closest_point(Vec3::splat(f32::NAN), 1.0).is_none());
 		assert!(hf.closest_point(Vec3::ZERO, -1.0).is_none());
+	}
+
+	#[test]
+	fn heightfield_dda_raycast_matches_brute_force() {
+		let hf = sample_field(true);
+		let tris = all_triangles(&hf);
+		let mut s = 77u32;
+		let mut rnd = || {
+			s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+			(s >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0
+		};
+		for _ in 0..150 {
+			let origin = Vec3::new(rnd() * 6.0, 3.0 + rnd() * 2.0, rnd() * 5.0);
+			let target = Vec3::new(rnd() * 4.0, -1.0, rnd() * 4.0);
+			let dir = (target - origin).normalize();
+			let mut expected_t = 25.0_f32;
+			let mut expected_any = false;
+			for t in &tris {
+				if let Some((ct, _)) = raycast_tri_local(t.v0, t.v1, t.v2, origin, dir, expected_t)
+					&& (!expected_any || ct < expected_t)
+				{
+					expected_t = ct;
+					expected_any = true;
+				}
+			}
+			let got = hf.raycast_local(origin, dir, 25.0);
+			match (got, expected_any) {
+				(Some((gt, _)), true) => assert!((gt - expected_t).abs() < 1e-4, "got={gt} expected={expected_t}"),
+				(None, false) => {}
+				(g, e) => panic!("DDA mismatch: got={g:?} expected_any={e}"),
+			}
+		}
 	}
 }

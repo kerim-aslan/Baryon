@@ -116,8 +116,8 @@ impl PhysicsWorld {
 		}
 
 		let old_pose = self.storage.poses[dense];
-		let old_motion = self.storage.motions[dense];
-		let old_mass_props = self.storage.masses[dense];
+		let old_motion = self.storage.motion(dense);
+		let old_mass_props = self.storage.mass_props(dense);
 		let old_material = self.storage.materials[dense];
 		let old_state = self.storage.states[dense];
 		let old_filter = self.storage.colliders[dense].filter;

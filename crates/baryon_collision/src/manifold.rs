@@ -22,8 +22,6 @@ pub struct ContactPoint {
 	pub tangent_impulse1: f32,
 	/// Accumulated second tangent friction impulse.
 	pub tangent_impulse2: f32,
-	/// Accumulated split impulse (unused by post-integration NGS; preserved for solver metadata).
-	pub split_impulse: f32,
 	/// Precomputed restitution / speculative velocity bias.
 	pub velocity_bias: f32,
 	/// Persistent geometric feature identifier (face/edge/vertex pair) for warm-starting.
@@ -53,22 +51,29 @@ pub struct ContactManifold {
 	/// Fixed-capacity array of up to 4 active contact points.
 	pub contacts: [ContactPoint; 4],
 	/// Number of valid points in `contacts`.
-	pub contact_count: usize,
-	/// Optional per-manifold friction override supplied by `ContactModify`.
+	pub contact_count: u8,
+	/// Bitflags indicating active per-manifold overrides (bit 0 = friction, bit 1 = restitution, bit 2 = rolling_friction).
 	#[cfg_attr(feature = "serde", serde(default))]
-	pub friction_override: Option<f32>,
-	/// Optional per-manifold restitution override supplied by `ContactModify`.
+	pub override_flags: u8,
+	/// Per-manifold friction override value when bit 0 of `override_flags` is set.
 	#[cfg_attr(feature = "serde", serde(default))]
-	pub restitution_override: Option<f32>,
-	/// Optional per-manifold rolling friction override supplied by `ContactModify`.
+	pub friction_override_val: f32,
+	/// Per-manifold restitution override value when bit 1 of `override_flags` is set.
 	#[cfg_attr(feature = "serde", serde(default))]
-	pub rolling_friction_override: Option<f32>,
+	pub restitution_override_val: f32,
+	/// Per-manifold rolling friction override value when bit 2 of `override_flags` is set.
+	#[cfg_attr(feature = "serde", serde(default))]
+	pub rolling_friction_override_val: f32,
 	/// Relative surface conveyor velocity supplied by `ContactModify`.
 	#[cfg_attr(feature = "serde", serde(default))]
 	pub tangent_velocity: Vec3,
 }
 
 impl ContactManifold {
+	const OVERRIDE_FRICTION_BIT: u8 = 1 << 0;
+	const OVERRIDE_RESTITUTION_BIT: u8 = 1 << 1;
+	const OVERRIDE_ROLLING_FRICTION_BIT: u8 = 1 << 2;
+
 	/// Creates an empty manifold for `(body_a, body_b)`.
 	#[must_use]
 	pub fn new(body_a: BodyHandle, body_b: BodyHandle) -> Self {
@@ -82,10 +87,80 @@ impl ContactManifold {
 			is_trigger_pair: false,
 			contacts: [ContactPoint::default(); 4],
 			contact_count: 0,
-			friction_override: None,
-			restitution_override: None,
-			rolling_friction_override: None,
+			override_flags: 0,
+			friction_override_val: 0.0,
+			restitution_override_val: 0.0,
+			rolling_friction_override_val: 0.0,
 			tangent_velocity: Vec3::ZERO,
+		}
+	}
+
+	/// Returns the optional per-manifold friction override supplied by `ContactModify`.
+	#[inline]
+	#[must_use]
+	pub const fn friction_override(&self) -> Option<f32> {
+		if (self.override_flags & Self::OVERRIDE_FRICTION_BIT) != 0 {
+			Some(self.friction_override_val)
+		} else {
+			None
+		}
+	}
+
+	/// Sets or clears the per-manifold friction override.
+	#[inline]
+	pub fn set_friction_override(&mut self, value: Option<f32>) {
+		if let Some(v) = value {
+			self.override_flags |= Self::OVERRIDE_FRICTION_BIT;
+			self.friction_override_val = v;
+		} else {
+			self.override_flags &= !Self::OVERRIDE_FRICTION_BIT;
+			self.friction_override_val = 0.0;
+		}
+	}
+
+	/// Returns the optional per-manifold restitution override supplied by `ContactModify`.
+	#[inline]
+	#[must_use]
+	pub const fn restitution_override(&self) -> Option<f32> {
+		if (self.override_flags & Self::OVERRIDE_RESTITUTION_BIT) != 0 {
+			Some(self.restitution_override_val)
+		} else {
+			None
+		}
+	}
+
+	/// Sets or clears the per-manifold restitution override.
+	#[inline]
+	pub fn set_restitution_override(&mut self, value: Option<f32>) {
+		if let Some(v) = value {
+			self.override_flags |= Self::OVERRIDE_RESTITUTION_BIT;
+			self.restitution_override_val = v;
+		} else {
+			self.override_flags &= !Self::OVERRIDE_RESTITUTION_BIT;
+			self.restitution_override_val = 0.0;
+		}
+	}
+
+	/// Returns the optional per-manifold rolling friction override supplied by `ContactModify`.
+	#[inline]
+	#[must_use]
+	pub const fn rolling_friction_override(&self) -> Option<f32> {
+		if (self.override_flags & Self::OVERRIDE_ROLLING_FRICTION_BIT) != 0 {
+			Some(self.rolling_friction_override_val)
+		} else {
+			None
+		}
+	}
+
+	/// Sets or clears the per-manifold rolling friction override.
+	#[inline]
+	pub fn set_rolling_friction_override(&mut self, value: Option<f32>) {
+		if let Some(v) = value {
+			self.override_flags |= Self::OVERRIDE_ROLLING_FRICTION_BIT;
+			self.rolling_friction_override_val = v;
+		} else {
+			self.override_flags &= !Self::OVERRIDE_ROLLING_FRICTION_BIT;
+			self.rolling_friction_override_val = 0.0;
 		}
 	}
 
@@ -118,7 +193,8 @@ impl ContactManifold {
 	/// Inserts `cp` into the manifold, deduplicating nearby points and applying
 	/// 5->4 area-maximization reduction while preserving the deepest contact.
 	pub fn add_contact(&mut self, cp: ContactPoint) {
-		for existing in &mut self.contacts[..self.contact_count] {
+		let count = self.contact_count as usize;
+		for existing in &mut self.contacts[..count] {
 			if (existing.local_point_a - cp.local_point_a).length_squared() < 1e-6 {
 				if cp.penetration > existing.penetration {
 					let n_imp = existing.normal_impulse;
@@ -134,7 +210,7 @@ impl ContactManifold {
 		}
 
 		if self.contact_count < 4 {
-			self.contacts[self.contact_count] = cp;
+			self.contacts[self.contact_count as usize] = cp;
 			self.contact_count += 1;
 			return;
 		}
@@ -265,11 +341,11 @@ impl ContactManifold {
 		}
 		let mut used_old = [false; 4];
 		let feature_drift_sq = match_radius_sq * 4.0;
-		for new_cp in &mut self.contacts[..self.contact_count] {
+		for new_cp in &mut self.contacts[..self.contact_count as usize] {
 			let mut best_match: Option<usize> = None;
 
 			if new_cp.feature_id != 0 {
-				for (o_idx, old_cp) in old.contacts[..old.contact_count].iter().enumerate() {
+				for (o_idx, old_cp) in old.contacts[..old.contact_count as usize].iter().enumerate() {
 					if used_old[o_idx] || old_cp.feature_id != new_cp.feature_id {
 						continue;
 					}
@@ -284,7 +360,7 @@ impl ContactManifold {
 
 			if best_match.is_none() {
 				let mut closest_dist_sq = match_radius_sq;
-				for (o_idx, old_cp) in old.contacts[..old.contact_count].iter().enumerate() {
+				for (o_idx, old_cp) in old.contacts[..old.contact_count as usize].iter().enumerate() {
 					if used_old[o_idx] {
 						continue;
 					}
@@ -341,7 +417,7 @@ mod tests {
 		m.reduce_contacts(&candidates);
 		assert_eq!(m.contact_count, 4);
 		assert!(
-			m.contacts[..m.contact_count].iter().any(|c| c.feature_id == 5),
+			m.contacts[..m.contact_count as usize].iter().any(|c| c.feature_id == 5),
 			"deepest contact must be retained after 4-point reduction"
 		);
 	}

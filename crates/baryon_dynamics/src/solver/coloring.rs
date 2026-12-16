@@ -7,7 +7,7 @@ pub(super) const MIN_RAYON_BUCKET_SIZE: usize = 128;
 #[cfg(feature = "parallel")]
 pub(super) const MIN_RAYON_CHUNK_SIZE: usize = 32;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct ColorBuckets {
 	pub(crate) order: Vec<usize>,
 	pub(crate) ranges: Vec<(usize, usize)>,
@@ -15,114 +15,142 @@ pub(crate) struct ColorBuckets {
 	pub(crate) max_bucket_len: usize,
 }
 
-/// Deterministic greedy graph coloring over dynamic body endpoints.
-pub(crate) fn color_constraints(
+impl ColorBuckets {
+	pub(crate) fn clear(&mut self) {
+		self.order.clear();
+		self.ranges.clear();
+		#[cfg(feature = "parallel")]
+		{
+			self.max_bucket_len = 0;
+		}
+	}
+}
+
+/// Reusable scratch buffers for deterministic graph coloring and permutation.
+#[derive(Debug, Default)]
+pub(crate) struct ColoringScratch {
+	body_masks: Vec<u64>,
+	overflow_colors: Vec<Vec<u32>>,
+	overflow_used: bool,
+	stamp: Vec<u32>,
+	epoch: u32,
+	assigned: Vec<(usize, usize)>,
+	color_counts: Vec<usize>,
+	write_pos: Vec<usize>,
+	pub(crate) perm_dest: Vec<usize>,
+}
+
+/// Deterministic greedy graph coloring over dynamic body endpoints, reusing scratch buffers.
+pub(crate) fn color_constraints_into(
 	num_bodies: usize,
 	is_dynamic: impl Fn(usize) -> bool,
 	pairs: impl Iterator<Item = (usize, (usize, usize))>,
 	expected_len: usize,
-) -> ColorBuckets {
+	scratch: &mut ColoringScratch,
+	out: &mut ColorBuckets,
+) {
+	out.clear();
 	if expected_len == 0 {
-		return ColorBuckets {
-			order: Vec::new(),
-			ranges: Vec::new(),
-			#[cfg(feature = "parallel")]
-			max_bucket_len: 0,
-		};
+		return;
 	}
 
-	let mut body_masks: Vec<u64> = vec![0; num_bodies];
-	let mut overflow_colors: Vec<Vec<u32>> = Vec::new();
-	let mut stamp: Vec<u32> = Vec::new();
-	let mut epoch: u32 = 0;
-
-	let mut assigned: Vec<(usize, usize)> = Vec::with_capacity(expected_len);
-	let mut color_counts: Vec<usize> = Vec::new();
+	scratch.body_masks.clear();
+	scratch.body_masks.resize(num_bodies, 0);
+	if scratch.overflow_used {
+		for v in &mut scratch.overflow_colors {
+			v.clear();
+		}
+		scratch.overflow_used = false;
+	}
+	scratch.assigned.clear();
+	scratch.assigned.reserve(expected_len);
+	scratch.color_counts.clear();
 
 	for (orig_idx, (ia, ib)) in pairs {
 		let dyn_a = is_dynamic(ia);
 		let dyn_b = is_dynamic(ib);
 
-		let used_mask = (if dyn_a { body_masks[ia] } else { 0 }) | (if dyn_b { body_masks[ib] } else { 0 });
+		let used_mask =
+			(if dyn_a { scratch.body_masks[ia] } else { 0 }) | (if dyn_b { scratch.body_masks[ib] } else { 0 });
 
 		let color = if used_mask != u64::MAX {
 			let c = used_mask.trailing_ones() as usize;
 			let bit = 1u64 << c;
 			if dyn_a {
-				body_masks[ia] |= bit;
+				scratch.body_masks[ia] |= bit;
 			}
 			if dyn_b {
-				body_masks[ib] |= bit;
+				scratch.body_masks[ib] |= bit;
 			}
 			c
 		} else {
-			if overflow_colors.is_empty() {
-				overflow_colors.resize_with(num_bodies, Vec::new);
+			if !scratch.overflow_used {
+				if scratch.overflow_colors.len() < num_bodies {
+					scratch.overflow_colors.resize_with(num_bodies, Vec::new);
+				}
+				scratch.overflow_used = true;
 			}
-			epoch = epoch.wrapping_add(1);
-			if epoch == 0 {
-				stamp.fill(0);
-				epoch = 1;
+			scratch.epoch = scratch.epoch.wrapping_add(1);
+			if scratch.epoch == 0 {
+				scratch.stamp.fill(0);
+				scratch.epoch = 1;
 			}
+			let epoch = scratch.epoch;
 			if dyn_a {
-				for &c in &overflow_colors[ia] {
+				for &c in &scratch.overflow_colors[ia] {
 					let off = (c as usize) - 64;
-					if off >= stamp.len() {
-						stamp.resize(off + 1, 0);
+					if off >= scratch.stamp.len() {
+						scratch.stamp.resize(off + 1, 0);
 					}
-					stamp[off] = epoch;
+					scratch.stamp[off] = epoch;
 				}
 			}
 			if dyn_b {
-				for &c in &overflow_colors[ib] {
+				for &c in &scratch.overflow_colors[ib] {
 					let off = (c as usize) - 64;
-					if off >= stamp.len() {
-						stamp.resize(off + 1, 0);
+					if off >= scratch.stamp.len() {
+						scratch.stamp.resize(off + 1, 0);
 					}
-					stamp[off] = epoch;
+					scratch.stamp[off] = epoch;
 				}
 			}
 			let mut off = 0usize;
-			while off < stamp.len() && stamp[off] == epoch {
+			while off < scratch.stamp.len() && scratch.stamp[off] == epoch {
 				off += 1;
 			}
 			let c = 64 + off;
 			let c_u32 = c as u32;
 			if dyn_a {
-				overflow_colors[ia].push(c_u32);
+				scratch.overflow_colors[ia].push(c_u32);
 			}
 			if dyn_b {
-				overflow_colors[ib].push(c_u32);
+				scratch.overflow_colors[ib].push(c_u32);
 			}
 			c
 		};
 
-		if color >= color_counts.len() {
-			color_counts.resize(color + 1, 0);
+		if color >= scratch.color_counts.len() {
+			scratch.color_counts.resize(color + 1, 0);
 		}
-		color_counts[color] += 1;
-		assigned.push((orig_idx, color));
+		scratch.color_counts[color] += 1;
+		scratch.assigned.push((orig_idx, color));
 	}
 
-	let n = assigned.len();
+	let n = scratch.assigned.len();
 	if n == 0 {
-		return ColorBuckets {
-			order: Vec::new(),
-			ranges: Vec::new(),
-			#[cfg(feature = "parallel")]
-			max_bucket_len: 0,
-		};
+		return;
 	}
 
-	let num_colors = color_counts.len();
-	let mut ranges = Vec::with_capacity(num_colors);
-	let mut write_pos = Vec::with_capacity(num_colors);
+	let num_colors = scratch.color_counts.len();
+	out.ranges.reserve(num_colors);
+	scratch.write_pos.clear();
+	scratch.write_pos.reserve(num_colors);
 	#[cfg(feature = "parallel")]
 	let mut max_bucket_len = 0usize;
 	let mut offset = 0usize;
-	for &count in &color_counts {
-		ranges.push((offset, offset + count));
-		write_pos.push(offset);
+	for &count in &scratch.color_counts {
+		out.ranges.push((offset, offset + count));
+		scratch.write_pos.push(offset);
 		#[cfg(feature = "parallel")]
 		if count > max_bucket_len {
 			max_bucket_len = count;
@@ -130,23 +158,34 @@ pub(crate) fn color_constraints(
 		offset += count;
 	}
 
-	let mut order = vec![0usize; n];
-	for (orig_idx, color) in assigned {
-		let pos = write_pos[color];
-		order[pos] = orig_idx;
-		write_pos[color] = pos + 1;
+	out.order.resize(n, 0);
+	for &(orig_idx, color) in &scratch.assigned {
+		let pos = scratch.write_pos[color];
+		out.order[pos] = orig_idx;
+		scratch.write_pos[color] = pos + 1;
 	}
-
-	ColorBuckets {
-		order,
-		ranges,
-		#[cfg(feature = "parallel")]
-		max_bucket_len,
+	#[cfg(feature = "parallel")]
+	{
+		out.max_bucket_len = max_bucket_len;
 	}
 }
 
+/// Deterministic greedy graph coloring over dynamic body endpoints.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn color_constraints(
+	num_bodies: usize,
+	is_dynamic: impl Fn(usize) -> bool,
+	pairs: impl Iterator<Item = (usize, (usize, usize))>,
+	expected_len: usize,
+) -> ColorBuckets {
+	let mut scratch = ColoringScratch::default();
+	let mut out = ColorBuckets::default();
+	color_constraints_into(num_bodies, is_dynamic, pairs, expected_len, &mut scratch, &mut out);
+	out
+}
+
 /// Applies a permutation `perm` in-place to two parallel slices `a` and `b`.
-pub(super) fn apply_permutation_in_place<A, B>(a: &mut [A], b: &mut [B], perm: &[usize]) {
+pub(super) fn apply_permutation_in_place<A, B>(a: &mut [A], b: &mut [B], perm: &[usize], dest: &mut Vec<usize>) {
 	let n = perm.len();
 	debug_assert_eq!(a.len(), n);
 	debug_assert_eq!(b.len(), n);
@@ -154,7 +193,8 @@ pub(super) fn apply_permutation_in_place<A, B>(a: &mut [A], b: &mut [B], perm: &
 		return;
 	}
 
-	let mut dest = vec![0usize; n];
+	dest.clear();
+	dest.resize(n, 0);
 	for (final_pos, &orig_pos) in perm.iter().enumerate() {
 		dest[orig_pos] = final_pos;
 	}

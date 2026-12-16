@@ -76,6 +76,28 @@ impl Default for BodyDesc {
 	}
 }
 
+#[inline]
+pub(crate) fn compute_shape_bounding_radius(shape: &Shape) -> f32 {
+	match shape {
+		Shape::Sphere { radius } => *radius,
+		Shape::Box { half_extents } => half_extents.length(),
+		Shape::Capsule { radius, height } => 0.5 * height + radius,
+		Shape::Cylinder { radius, half_height } => radius.hypot(*half_height),
+		Shape::Cone { radius, height } => (0.75 * height).max(radius.hypot(0.25 * height)),
+		Shape::Triangle(t) => t
+			.v0
+			.length_squared()
+			.max(t.v1.length_squared())
+			.max(t.v2.length_squared())
+			.sqrt(),
+		Shape::ConvexHull(hull) => hull.bounding_radius(),
+		_ => {
+			let aabb = shape.compute_local_aabb();
+			aabb.min.abs().max(aabb.max.abs()).length()
+		}
+	}
+}
+
 /// Collider geometry, cached local bounds, and broadphase bookkeeping for a body.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -84,6 +106,9 @@ pub struct ColliderState {
 	pub shape: Shape,
 	/// Precomputed local-space AABB derived from `shape`.
 	pub local_aabb: Aabb,
+	/// Precomputed local bounding radius from `shape` origin.
+	#[cfg_attr(feature = "serde", serde(default))]
+	pub bounding_radius: f32,
 	/// Collision layer/mask filter.
 	pub filter: CollisionFilter,
 	/// Whether this collider acts purely as a trigger/sensor.
@@ -99,9 +124,11 @@ impl ColliderState {
 	#[must_use]
 	pub fn new(shape: Shape, filter: CollisionFilter, is_trigger: bool) -> Self {
 		let local_aabb = shape.compute_local_aabb();
+		let bounding_radius = compute_shape_bounding_radius(&shape);
 		Self {
 			shape,
 			local_aabb,
+			bounding_radius,
 			filter,
 			is_trigger,
 			tree_node: None,
@@ -109,11 +136,32 @@ impl ColliderState {
 		}
 	}
 
+	/// Returns the cached local bounding radius around the shape origin.
+	#[inline]
+	#[must_use]
+	pub fn bounding_radius(&self) -> f32 {
+		if self.bounding_radius > 0.0 {
+			self.bounding_radius
+		} else {
+			compute_shape_bounding_radius(&self.shape)
+		}
+	}
+
 	/// Transforms the cached local bounds by `pose` into world space.
 	#[inline]
 	#[must_use]
 	pub fn world_aabb(&self, pose: &Pose) -> Aabb {
-		self.local_aabb.transform_by_pose(pose)
+		match self.shape {
+			Shape::Sphere { radius } => {
+				let r = Vec3::splat(radius);
+				Aabb::new(pose.position - r, pose.position + r)
+			}
+			Shape::Capsule { radius, height } => {
+				let ext = (pose.orientation * Vec3::Y).abs() * (0.5 * height) + Vec3::splat(radius);
+				Aabb::new(pose.position - ext, pose.position + ext)
+			}
+			_ => self.local_aabb.transform_by_pose(pose),
+		}
 	}
 }
 
@@ -227,9 +275,9 @@ pub struct BodyView<'a> {
 	/// World-space pose.
 	pub pose: &'a Pose,
 	/// Velocity and damping state.
-	pub motion: &'a Motion,
+	pub motion: Motion,
 	/// Mass and inertia tensors.
-	pub mass_props: &'a MassProps,
+	pub mass_props: MassProps,
 	/// Surface material properties.
 	pub material: &'a Material,
 	/// Body type, flags, and locked axes.

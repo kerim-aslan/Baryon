@@ -31,6 +31,10 @@ fn main() -> ExitCode {
 			let rest: Vec<String> = args.collect();
 			run_perf(&rest)
 		}
+		"pgo" => {
+			let rest: Vec<String> = args.collect();
+			run_pgo(&rest)
+		}
 		"observer" => run_observer(),
 		"ci" => run_ci(),
 		"help" | "--help" | "-h" => {
@@ -68,6 +72,7 @@ fn print_usage() {
          \tdoc         Build docs for baryon and crates/* with RUSTDOCFLAGS=-D warnings\n\
          \tbench       Compile all Criterion micro-benchmarks (cargo bench --no-run)\n\
          \tperf        Run phase-breakdown performance matrix (pass --help after -- for options)\n\
+         \tpgo         Build release workspace using 3-step Profile-Guided Optimization\n\
          \tobserver    Lint and test observer/ if present\n\
          \thelp        Show this message"
 	);
@@ -86,6 +91,9 @@ fn cargo_cmd(args: &[&str], extra_env: &[(&str, &str)], cwd: Option<&Path>) -> R
 		cmd.current_dir(dir);
 	}
 	for &(k, v) in extra_env {
+		if k == "CARGO_ENCODED_RUSTFLAGS" {
+			cmd.env_remove("RUSTFLAGS");
+		}
 		cmd.env(k, v);
 	}
 	let status = cmd.status().map_err(|e| {
@@ -208,6 +216,113 @@ fn run_perf(extra_args: &[String]) -> Result<(), ()> {
 		args.push(arg.as_str());
 	}
 	cargo_cmd(&args, &[], None)
+}
+
+const BASE_PGO_ARGS: &[&str] = &[
+	"-C",
+	"target-feature=+sse4.1,+sse4.2,+avx,+avx2,+bmi1,+bmi2,+popcnt,+lzcnt,-fma",
+	"-Z",
+	"tune-cpu=native",
+	"-Z",
+	"location-detail=none",
+];
+
+fn find_llvm_profdata() -> Option<PathBuf> {
+	let exe = if cfg!(windows) {
+		"llvm-profdata.exe"
+	} else {
+		"llvm-profdata"
+	};
+	if Command::new(exe).arg("--version").output().is_ok_and(|o| o.status.success()) {
+		return Some(PathBuf::from(exe));
+	}
+	let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
+	let sysroot_out = Command::new(&rustc).args(["--print", "sysroot"]).output().ok()?;
+	if !sysroot_out.status.success() {
+		return None;
+	}
+	let sysroot = PathBuf::from(String::from_utf8_lossy(&sysroot_out.stdout).trim());
+	let host_out = Command::new(&rustc).arg("-vV").output().ok()?;
+	let host_str = String::from_utf8_lossy(&host_out.stdout);
+	let host = host_str
+		.lines()
+		.find_map(|l| l.strip_prefix("host:"))
+		.map(str::trim)?;
+	let candidate = sysroot.join("lib").join("rustlib").join(host).join("bin").join(exe);
+	candidate.is_file().then_some(candidate)
+}
+
+fn run_pgo(extra_args: &[String]) -> Result<(), ()> {
+	let forwarded = if extra_args.first().map(String::as_str) == Some("--") {
+		&extra_args[1..]
+	} else {
+		extra_args
+	};
+	if forwarded.iter().any(|a| a == "--help" || a == "-h") {
+		println!(
+			"Usage: cargo xtask pgo [-- <perf_matrix args...>]\n\
+             Runs the 3-step PGO pipeline:\n\
+             \t1. Instrument and run perf_matrix (-Cprofile-generate)\n\
+             \t2. Merge profiles with llvm-profdata merge\n\
+             \t3. Build release workspace (-Cprofile-use)"
+		);
+		return Ok(());
+	}
+
+	let root = workspace_root();
+	let pgo_dir = root.join("target").join("pgo-data");
+	if pgo_dir.exists() {
+		fs::remove_dir_all(&pgo_dir).map_err(|e| {
+			eprintln!("Failed to clean {}: {e}", pgo_dir.display());
+		})?;
+	}
+	fs::create_dir_all(&pgo_dir).map_err(|e| {
+		eprintln!("Failed to create {}: {e}", pgo_dir.display());
+	})?;
+
+	let profdata = find_llvm_profdata().ok_or_else(|| {
+		eprintln!("Could not locate llvm-profdata in PATH or rustc sysroot (try `rustup component add llvm-tools-preview`).");
+	})?;
+
+	let pgo_dir_str = pgo_dir.to_string_lossy().into_owned();
+	let mut gen_args: Vec<String> = BASE_PGO_ARGS.iter().map(|s| (*s).to_owned()).collect();
+	gen_args.push(format!("-Cprofile-generate={pgo_dir_str}"));
+	let gen_flags = gen_args.join("\x1f");
+	println!("==> Step 1/3: Generating PGO profiles in {pgo_dir_str}");
+	let mut train_args: Vec<&str> = vec!["bench", "--bench", "perf_matrix", "--"];
+	if forwarded.is_empty() {
+		train_args.extend(["--scene", "all", "--sizes", "250,1000", "--threads", "1,4"]);
+	} else {
+		for arg in forwarded {
+			train_args.push(arg.as_str());
+		}
+	}
+	cargo_cmd(&train_args, &[("CARGO_ENCODED_RUSTFLAGS", &gen_flags)], Some(&root))?;
+
+	let merged = pgo_dir.join("merged.profdata");
+	let merged_str = merged.to_string_lossy().into_owned();
+	println!("==> Step 2/3: Merging PGO profiles -> {merged_str}");
+	let merge_status = Command::new(&profdata)
+		.args(["merge", "-o", &merged_str, &pgo_dir_str])
+		.current_dir(&root)
+		.status()
+		.map_err(|e| {
+			eprintln!("Failed to execute {}: {e}", profdata.display());
+		})?;
+	if !merge_status.success() {
+		eprintln!("llvm-profdata merge failed ({merge_status})");
+		return Err(());
+	}
+
+	let mut use_args: Vec<String> = BASE_PGO_ARGS.iter().map(|s| (*s).to_owned()).collect();
+	use_args.push(format!("-Cprofile-use={merged_str}"));
+	let use_flags = use_args.join("\x1f");
+	println!("==> Step 3/3: Building release workspace with PGO profile");
+	cargo_cmd(
+		&["build", "--release", "--workspace"],
+		&[("CARGO_ENCODED_RUSTFLAGS", &use_flags)],
+		Some(&root),
+	)
 }
 
 fn run_observer() -> Result<(), ()> {

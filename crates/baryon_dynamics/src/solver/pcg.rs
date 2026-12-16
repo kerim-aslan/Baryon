@@ -2,27 +2,21 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::joints::build_point_effective_mass_k;
-use super::types::{PcgScratch, SolverBody, apply_dir_impulse, dir_inv_mass};
+use super::types::{
+	PcgBsItem, PcgBsNgsItem, PcgDistItem, PcgDistNgsItem, PcgScratch, SolverBody, SolverVel, apply_dir_impulse,
+	apply_vel_raw, dir_inv_mass,
+};
 use crate::joint::{Joint, JointKind};
-use baryon_core::{BodyHandle, JointHandle, MassProps};
+use baryon_core::{BodyHandle, JointHandle, MassPropsCold};
 use baryon_math::{Mat3, Vec3, try_inverse_mat3};
 
-pub(super) fn solve_ball_socket_velocity_pcg(
-	joints: &mut [(JointHandle, Joint)],
+pub(super) fn prepare_ball_socket_velocity_pcg(
+	joints: &[(JointHandle, Joint)],
 	joint_indices: &[(usize, usize)],
-	bodies: &mut [SolverBody],
+	bodies: &[SolverBody],
 	scratch: &mut PcgScratch,
 ) {
-	struct PcgBs {
-		j_idx: usize,
-		ia: usize,
-		ib: usize,
-		r_a: Vec3,
-		r_b: Vec3,
-		k_mat: Mat3,
-		inv_k: Mat3,
-	}
-	let mut items = Vec::with_capacity(joints.len());
+	scratch.bs_items.clear();
 	for (j_idx, (_, j)) in joints.iter().enumerate() {
 		if !j.common.is_enabled || j.common.is_broken {
 			continue;
@@ -46,7 +40,7 @@ pub(super) fn solve_ball_socket_velocity_pcg(
 		let reg = (diag_scale * 1e-6).max(1e-12);
 		let k_reg = k_mat + Mat3::from_diagonal(Vec3::splat(reg));
 		if let Some(inv_k) = try_inverse_mat3(k_reg) {
-			items.push(PcgBs {
+			scratch.bs_items.push(PcgBsItem {
 				j_idx,
 				ia,
 				ib,
@@ -57,7 +51,15 @@ pub(super) fn solve_ball_socket_velocity_pcg(
 			});
 		}
 	}
-	let m = items.len();
+}
+
+pub(super) fn solve_ball_socket_velocity_pcg(
+	joints: &mut [(JointHandle, Joint)],
+	bodies: &[SolverBody],
+	vels: &mut [SolverVel],
+	scratch: &mut PcgScratch,
+) {
+	let m = scratch.bs_items.len();
 	if m == 0 {
 		return;
 	}
@@ -76,10 +78,10 @@ pub(super) fn solve_ball_socket_velocity_pcg(
 	let mut res_sq0 = 0.0_f64;
 	let mut rz_old = 0.0_f64;
 
-	for (i, item) in items.iter().enumerate() {
-		let (ba, bb) = (&bodies[item.ia], &bodies[item.ib]);
-		let va = ba.linear_velocity + ba.angular_velocity.cross(item.r_a);
-		let vb = bb.linear_velocity + bb.angular_velocity.cross(item.r_b);
+	for (i, item) in scratch.bs_items.iter().enumerate() {
+		let (va_s, vb_s) = (&vels[item.ia], &vels[item.ib]);
+		let va = va_s.linear + va_s.angular.cross(item.r_a);
+		let vb = vb_s.linear + vb_s.angular.cross(item.r_b);
 		let rhs = -(va - vb);
 		scratch.res_vec[i] = rhs;
 		res_sq0 += rhs.as_dvec3().length_squared();
@@ -106,7 +108,7 @@ pub(super) fn solve_ball_socket_velocity_pcg(
 	for _ in 0..max_iter {
 		scratch.f_acc.fill(Vec3::ZERO);
 		scratch.tau_acc.fill(Vec3::ZERO);
-		for (i, item) in items.iter().enumerate() {
+		for (i, item) in scratch.bs_items.iter().enumerate() {
 			let pi = scratch.p_vec[i];
 			scratch.f_acc[item.ia] += pi;
 			scratch.tau_acc[item.ia] += item.r_a.cross(pi);
@@ -123,7 +125,7 @@ pub(super) fn solve_ball_socket_velocity_pcg(
 			}
 		}
 		let mut p_ap = 0.0_f64;
-		for (i, item) in items.iter().enumerate() {
+		for (i, item) in scratch.bs_items.iter().enumerate() {
 			let dva = scratch.dv[item.ia] + scratch.dw[item.ia].cross(item.r_a);
 			let dvb = scratch.dv[item.ib] + scratch.dw[item.ib].cross(item.r_b);
 			scratch.q_vec[i] = (dva - dvb) + (item.k_mat * scratch.p_vec[i]) * 1e-7;
@@ -143,7 +145,7 @@ pub(super) fn solve_ball_socket_velocity_pcg(
 			break;
 		}
 		let mut rz_new = 0.0_f64;
-		for (i, item) in items.iter().enumerate() {
+		for (i, item) in scratch.bs_items.iter().enumerate() {
 			scratch.z_vec[i] = item.inv_k * scratch.res_vec[i];
 			rz_new += scratch.res_vec[i].as_dvec3().dot(scratch.z_vec[i].as_dvec3());
 		}
@@ -159,7 +161,7 @@ pub(super) fn solve_ball_socket_velocity_pcg(
 
 	scratch.f_acc.fill(Vec3::ZERO);
 	scratch.tau_acc.fill(Vec3::ZERO);
-	for (i, item) in items.iter().enumerate() {
+	for (i, item) in scratch.bs_items.iter().enumerate() {
 		let li = scratch.lam_vec[i];
 		scratch.f_acc[item.ia] += li;
 		scratch.tau_acc[item.ia] += item.r_a.cross(li);
@@ -169,28 +171,26 @@ pub(super) fn solve_ball_socket_velocity_pcg(
 			*acc_impulse_linear += li;
 		}
 	}
-	for (bi, b) in bodies.iter_mut().enumerate() {
-		b.apply_vel(scratch.f_acc[bi], scratch.tau_acc[bi]);
+	for (bi, (b, v)) in bodies.iter().zip(vels.iter_mut()).enumerate() {
+		apply_vel_raw(
+			&mut v.linear,
+			&mut v.angular,
+			b.inv_mass_vec,
+			b.inv_inertia,
+			b.is_dynamic,
+			scratch.f_acc[bi],
+			scratch.tau_acc[bi],
+		);
 	}
 }
 
-pub(super) fn solve_distance_velocity_pcg(
-	joints: &mut [(JointHandle, Joint)],
+pub(super) fn prepare_distance_velocity_pcg(
+	joints: &[(JointHandle, Joint)],
 	joint_indices: &[(usize, usize)],
-	bodies: &mut [SolverBody],
+	bodies: &[SolverBody],
 	scratch: &mut PcgScratch,
 ) {
-	struct PcgDist {
-		j_idx: usize,
-		ia: usize,
-		ib: usize,
-		r_a: Vec3,
-		r_b: Vec3,
-		u: Vec3,
-		k_diag: f32,
-		inv_k_diag: f32,
-	}
-	let mut items = Vec::with_capacity(joints.len());
+	scratch.dist_items.clear();
 	for (j_idx, (_, j)) in joints.iter().enumerate() {
 		if !j.common.is_enabled || j.common.is_broken {
 			continue;
@@ -218,7 +218,7 @@ pub(super) fn solve_distance_velocity_pcg(
 			+ (ba.inv_inertia * r_a_u).dot(r_a_u)
 			+ (bb.inv_inertia * r_b_u).dot(r_b_u);
 		if k_diag > 1e-12 {
-			items.push(PcgDist {
+			scratch.dist_items.push(PcgDistItem {
 				j_idx,
 				ia,
 				ib,
@@ -230,7 +230,15 @@ pub(super) fn solve_distance_velocity_pcg(
 			});
 		}
 	}
-	let m = items.len();
+}
+
+pub(super) fn solve_distance_velocity_pcg(
+	joints: &mut [(JointHandle, Joint)],
+	bodies: &[SolverBody],
+	vels: &mut [SolverVel],
+	scratch: &mut PcgScratch,
+) {
+	let m = scratch.dist_items.len();
 	if m == 0 {
 		return;
 	}
@@ -249,10 +257,10 @@ pub(super) fn solve_distance_velocity_pcg(
 	let mut res_sq0 = 0.0_f64;
 	let mut rz_old = 0.0_f64;
 
-	for (i, item) in items.iter().enumerate() {
-		let (ba, bb) = (&bodies[item.ia], &bodies[item.ib]);
-		let va = ba.linear_velocity + ba.angular_velocity.cross(item.r_a);
-		let vb = bb.linear_velocity + bb.angular_velocity.cross(item.r_b);
+	for (i, item) in scratch.dist_items.iter().enumerate() {
+		let (va_s, vb_s) = (&vels[item.ia], &vels[item.ib]);
+		let va = va_s.linear + va_s.angular.cross(item.r_a);
+		let vb = vb_s.linear + vb_s.angular.cross(item.r_b);
 		let rhs = -(va - vb).dot(item.u);
 		scratch.res_s[i] = rhs;
 		res_sq0 += f64::from(rhs) * f64::from(rhs);
@@ -279,7 +287,7 @@ pub(super) fn solve_distance_velocity_pcg(
 	for _ in 0..max_iter {
 		scratch.f_acc.fill(Vec3::ZERO);
 		scratch.tau_acc.fill(Vec3::ZERO);
-		for (i, item) in items.iter().enumerate() {
+		for (i, item) in scratch.dist_items.iter().enumerate() {
 			let imp = item.u * scratch.p_s[i];
 			scratch.f_acc[item.ia] += imp;
 			scratch.tau_acc[item.ia] += item.r_a.cross(imp);
@@ -296,7 +304,7 @@ pub(super) fn solve_distance_velocity_pcg(
 			}
 		}
 		let mut p_ap = 0.0_f64;
-		for (i, item) in items.iter().enumerate() {
+		for (i, item) in scratch.dist_items.iter().enumerate() {
 			let dva = scratch.dv[item.ia] + scratch.dw[item.ia].cross(item.r_a);
 			let dvb = scratch.dv[item.ib] + scratch.dw[item.ib].cross(item.r_b);
 			scratch.q_s[i] = (item.k_diag * scratch.p_s[i]) * 1e-7 + (dva - dvb).dot(item.u);
@@ -316,7 +324,7 @@ pub(super) fn solve_distance_velocity_pcg(
 			break;
 		}
 		let mut rz_new = 0.0_f64;
-		for (i, item) in items.iter().enumerate() {
+		for (i, item) in scratch.dist_items.iter().enumerate() {
 			scratch.z_s[i] = item.inv_k_diag * scratch.res_s[i];
 			rz_new += f64::from(scratch.res_s[i]) * f64::from(scratch.z_s[i]);
 		}
@@ -332,7 +340,7 @@ pub(super) fn solve_distance_velocity_pcg(
 
 	scratch.f_acc.fill(Vec3::ZERO);
 	scratch.tau_acc.fill(Vec3::ZERO);
-	for (i, item) in items.iter().enumerate() {
+	for (i, item) in scratch.dist_items.iter().enumerate() {
 		let imp = item.u * scratch.lam_s[i];
 		scratch.f_acc[item.ia] += imp;
 		scratch.tau_acc[item.ia] += item.r_a.cross(imp);
@@ -345,8 +353,16 @@ pub(super) fn solve_distance_velocity_pcg(
 			*accumulated_impulse += scratch.lam_s[i];
 		}
 	}
-	for (bi, b) in bodies.iter_mut().enumerate() {
-		b.apply_vel(scratch.f_acc[bi], scratch.tau_acc[bi]);
+	for (bi, (b, v)) in bodies.iter().zip(vels.iter_mut()).enumerate() {
+		apply_vel_raw(
+			&mut v.linear,
+			&mut v.angular,
+			b.inv_mass_vec,
+			b.inv_inertia,
+			b.is_dynamic,
+			scratch.f_acc[bi],
+			scratch.tau_acc[bi],
+		);
 	}
 }
 
@@ -355,19 +371,10 @@ pub(super) fn solve_ball_socket_position_pcg(
 	joint_indices: &[(usize, usize)],
 	bodies: &mut [SolverBody],
 	body_sources: &[(BodyHandle, usize)],
-	storage_masses: &[MassProps],
+	masses_cold: &[MassPropsCold],
 	scratch: &mut PcgScratch,
 ) {
-	struct PcgBsNgs {
-		ia: usize,
-		ib: usize,
-		r_a: Vec3,
-		r_b: Vec3,
-		pos_error: Vec3,
-		k_mat: Mat3,
-		inv_k: Mat3,
-	}
-	let mut items = Vec::with_capacity(joints.len());
+	scratch.bs_ngs_items.clear();
 	for (j_idx, (_, j)) in joints.iter().enumerate() {
 		if !j.common.is_enabled || j.common.is_broken {
 			continue;
@@ -392,7 +399,7 @@ pub(super) fn solve_ball_socket_position_pcg(
 		let reg = (diag_scale * 1e-6).max(1e-12);
 		let k_reg = k_mat + Mat3::from_diagonal(Vec3::splat(reg));
 		if let Some(inv_k) = try_inverse_mat3(k_reg) {
-			items.push(PcgBsNgs {
+			scratch.bs_ngs_items.push(PcgBsNgsItem {
 				ia,
 				ib,
 				r_a,
@@ -403,7 +410,7 @@ pub(super) fn solve_ball_socket_position_pcg(
 			});
 		}
 	}
-	let m = items.len();
+	let m = scratch.bs_ngs_items.len();
 	if m == 0 {
 		return;
 	}
@@ -421,7 +428,7 @@ pub(super) fn solve_ball_socket_position_pcg(
 
 	let mut res_sq0 = 0.0_f64;
 	let mut rz_old = 0.0_f64;
-	for (i, item) in items.iter().enumerate() {
+	for (i, item) in scratch.bs_ngs_items.iter().enumerate() {
 		let rhs = -item.pos_error * 0.85;
 		scratch.res_vec[i] = rhs;
 		res_sq0 += rhs.as_dvec3().length_squared();
@@ -447,7 +454,7 @@ pub(super) fn solve_ball_socket_position_pcg(
 	for _ in 0..max_iter {
 		scratch.f_acc.fill(Vec3::ZERO);
 		scratch.tau_acc.fill(Vec3::ZERO);
-		for (i, item) in items.iter().enumerate() {
+		for (i, item) in scratch.bs_ngs_items.iter().enumerate() {
 			let pi = scratch.p_vec[i];
 			scratch.f_acc[item.ia] += pi;
 			scratch.tau_acc[item.ia] += item.r_a.cross(pi);
@@ -464,7 +471,7 @@ pub(super) fn solve_ball_socket_position_pcg(
 			}
 		}
 		let mut p_ap = 0.0_f64;
-		for (i, item) in items.iter().enumerate() {
+		for (i, item) in scratch.bs_ngs_items.iter().enumerate() {
 			let dva = scratch.dv[item.ia] + scratch.dw[item.ia].cross(item.r_a);
 			let dvb = scratch.dv[item.ib] + scratch.dw[item.ib].cross(item.r_b);
 			scratch.q_vec[i] = (dva - dvb) + (item.k_mat * scratch.p_vec[i]) * 1e-7;
@@ -484,7 +491,7 @@ pub(super) fn solve_ball_socket_position_pcg(
 			break;
 		}
 		let mut rz_new = 0.0_f64;
-		for (i, item) in items.iter().enumerate() {
+		for (i, item) in scratch.bs_ngs_items.iter().enumerate() {
 			scratch.z_vec[i] = item.inv_k * scratch.res_vec[i];
 			rz_new += scratch.res_vec[i].as_dvec3().dot(scratch.z_vec[i].as_dvec3());
 		}
@@ -500,7 +507,7 @@ pub(super) fn solve_ball_socket_position_pcg(
 
 	scratch.f_acc.fill(Vec3::ZERO);
 	scratch.tau_acc.fill(Vec3::ZERO);
-	for (i, item) in items.iter().enumerate() {
+	for (i, item) in scratch.bs_ngs_items.iter().enumerate() {
 		let li = scratch.lam_vec[i];
 		scratch.f_acc[item.ia] += li;
 		scratch.tau_acc[item.ia] += item.r_a.cross(li);
@@ -508,7 +515,7 @@ pub(super) fn solve_ball_socket_position_pcg(
 		scratch.tau_acc[item.ib] -= item.r_b.cross(li);
 	}
 	for (bi, b) in bodies.iter_mut().enumerate() {
-		b.apply_ngs(&storage_masses[body_sources[bi].1], scratch.f_acc[bi], scratch.tau_acc[bi]);
+		b.apply_ngs(&masses_cold[body_sources[bi].1], scratch.f_acc[bi], scratch.tau_acc[bi]);
 	}
 }
 
@@ -517,20 +524,10 @@ pub(super) fn solve_distance_position_pcg(
 	joint_indices: &[(usize, usize)],
 	bodies: &mut [SolverBody],
 	body_sources: &[(BodyHandle, usize)],
-	storage_masses: &[MassProps],
+	masses_cold: &[MassPropsCold],
 	scratch: &mut PcgScratch,
 ) {
-	struct PcgDistNgs {
-		ia: usize,
-		ib: usize,
-		r_a: Vec3,
-		r_b: Vec3,
-		u: Vec3,
-		pos_error: f32,
-		k_diag: f32,
-		inv_k_diag: f32,
-	}
-	let mut items = Vec::with_capacity(joints.len());
+	scratch.dist_ngs_items.clear();
 	for (j_idx, (_, j)) in joints.iter().enumerate() {
 		if !j.common.is_enabled || j.common.is_broken {
 			continue;
@@ -563,7 +560,7 @@ pub(super) fn solve_distance_position_pcg(
 			+ (ba.inv_inertia * r_a_u).dot(r_a_u)
 			+ (bb.inv_inertia * r_b_u).dot(r_b_u);
 		if k_diag > 1e-12 {
-			items.push(PcgDistNgs {
+			scratch.dist_ngs_items.push(PcgDistNgsItem {
 				ia,
 				ib,
 				r_a,
@@ -575,7 +572,7 @@ pub(super) fn solve_distance_position_pcg(
 			});
 		}
 	}
-	let m = items.len();
+	let m = scratch.dist_ngs_items.len();
 	if m == 0 {
 		return;
 	}
@@ -593,7 +590,7 @@ pub(super) fn solve_distance_position_pcg(
 
 	let mut res_sq0 = 0.0_f64;
 	let mut rz_old = 0.0_f64;
-	for (i, item) in items.iter().enumerate() {
+	for (i, item) in scratch.dist_ngs_items.iter().enumerate() {
 		let rhs = -item.pos_error * 0.85;
 		scratch.res_s[i] = rhs;
 		res_sq0 += f64::from(rhs) * f64::from(rhs);
@@ -619,7 +616,7 @@ pub(super) fn solve_distance_position_pcg(
 	for _ in 0..max_iter {
 		scratch.f_acc.fill(Vec3::ZERO);
 		scratch.tau_acc.fill(Vec3::ZERO);
-		for (i, item) in items.iter().enumerate() {
+		for (i, item) in scratch.dist_ngs_items.iter().enumerate() {
 			let imp = item.u * scratch.p_s[i];
 			scratch.f_acc[item.ia] += imp;
 			scratch.tau_acc[item.ia] += item.r_a.cross(imp);
@@ -636,7 +633,7 @@ pub(super) fn solve_distance_position_pcg(
 			}
 		}
 		let mut p_ap = 0.0_f64;
-		for (i, item) in items.iter().enumerate() {
+		for (i, item) in scratch.dist_ngs_items.iter().enumerate() {
 			let dva = scratch.dv[item.ia] + scratch.dw[item.ia].cross(item.r_a);
 			let dvb = scratch.dv[item.ib] + scratch.dw[item.ib].cross(item.r_b);
 			scratch.q_s[i] = (item.k_diag * scratch.p_s[i]) * 1e-7 + (dva - dvb).dot(item.u);
@@ -656,7 +653,7 @@ pub(super) fn solve_distance_position_pcg(
 			break;
 		}
 		let mut rz_new = 0.0_f64;
-		for (i, item) in items.iter().enumerate() {
+		for (i, item) in scratch.dist_ngs_items.iter().enumerate() {
 			scratch.z_s[i] = item.inv_k_diag * scratch.res_s[i];
 			rz_new += f64::from(scratch.res_s[i]) * f64::from(scratch.z_s[i]);
 		}
@@ -672,7 +669,7 @@ pub(super) fn solve_distance_position_pcg(
 
 	scratch.f_acc.fill(Vec3::ZERO);
 	scratch.tau_acc.fill(Vec3::ZERO);
-	for (i, item) in items.iter().enumerate() {
+	for (i, item) in scratch.dist_ngs_items.iter().enumerate() {
 		let imp = item.u * scratch.lam_s[i];
 		scratch.f_acc[item.ia] += imp;
 		scratch.tau_acc[item.ia] += item.r_a.cross(imp);
@@ -680,7 +677,7 @@ pub(super) fn solve_distance_position_pcg(
 		scratch.tau_acc[item.ib] -= item.r_b.cross(imp);
 	}
 	for (bi, b) in bodies.iter_mut().enumerate() {
-		b.apply_ngs(&storage_masses[body_sources[bi].1], scratch.f_acc[bi], scratch.tau_acc[bi]);
+		b.apply_ngs(&masses_cold[body_sources[bi].1], scratch.f_acc[bi], scratch.tau_acc[bi]);
 	}
 }
 
@@ -691,8 +688,8 @@ mod tests {
 	use baryon_core::{BodyHandle, BodyState, BodyType, MassProps, Material, Motion};
 	use baryon_math::Pose;
 
-	fn make_body(pos: Vec3, vel: Vec3, is_dynamic: bool) -> SolverBody {
-		let mass_props = MassProps::default();
+	fn make_body(pos: Vec3, vel: Vec3, is_dynamic: bool) -> (SolverBody, SolverVel) {
+		let (mh, _) = MassProps::default().to_hot_cold();
 		let mut state = BodyState {
 			body_type: if is_dynamic {
 				BodyType::Dynamic
@@ -702,17 +699,20 @@ mod tests {
 			..BodyState::default()
 		};
 		state.set_sleeping(false);
-		let motion = Motion {
+		let (mot_h, _) = Motion {
 			linear_velocity: vel,
 			..Motion::default()
-		};
-		SolverBody::from_components(
-			BodyHandle::default(),
-			&Pose::from_position(pos),
-			&motion,
-			&mass_props,
-			&Material::default(),
-			&state,
+		}
+		.to_hot_cold();
+		(
+			SolverBody::from_hot(
+				BodyHandle::default(),
+				&Pose::from_position(pos),
+				&mh,
+				&Material::default(),
+				&state,
+			),
+			SolverVel::from_motion_hot(&mot_h),
 		)
 	}
 
@@ -745,12 +745,13 @@ mod tests {
 
 	#[test]
 	fn pcg_ball_socket_velocity_and_position_converge_on_chain() {
-		// 3-body chain: body 0 static anchor, body 1 & body 2 dynamic links.
-		let mut bodies = vec![
+		let (mut bodies, mut vels): (Vec<_>, Vec<_>) = [
 			make_body(Vec3::ZERO, Vec3::ZERO, false),
 			make_body(Vec3::new(0.0, -1.2, 0.0), Vec3::new(3.0, -4.0, 0.0), true),
 			make_body(Vec3::new(0.0, -2.5, 0.0), Vec3::new(-2.0, -5.0, 0.0), true),
-		];
+		]
+		.into_iter()
+		.unzip();
 		let mut joints = vec![
 			ball_socket_joint(Vec3::ZERO, Vec3::new(0.0, 0.5, 0.0)),
 			ball_socket_joint(Vec3::new(0.0, -0.5, 0.0), Vec3::new(0.0, 0.5, 0.0)),
@@ -758,19 +759,18 @@ mod tests {
 		let indices = [(0usize, 1usize), (1usize, 2usize)];
 		let mut scratch = PcgScratch::default();
 
-		solve_ball_socket_velocity_pcg(&mut joints, &indices, &mut bodies, &mut scratch);
-		// Relative anchor velocity at joint 0 should be near zero after PCG solve.
+		prepare_ball_socket_velocity_pcg(&joints, &indices, &bodies, &mut scratch);
+		solve_ball_socket_velocity_pcg(&mut joints, &bodies, &mut vels, &mut scratch);
 		let r1 = bodies[1].pose.orientation * Vec3::new(0.0, 0.5, 0.0);
-		let v_anchor1 = bodies[1].linear_velocity + bodies[1].angular_velocity.cross(r1);
+		let v_anchor1 = vels[1].linear + vels[1].angular.cross(r1);
 		assert!(v_anchor1.length() < 1e-2, "anchor 0 velocity error too high: {:?}", v_anchor1);
 
-		// Position PCG reduces anchor separation strictly.
 		let body_sources = [
 			(BodyHandle::default(), 0),
 			(BodyHandle::default(), 1),
 			(BodyHandle::default(), 2),
 		];
-		let masses = [MassProps::default(); 3];
+		let masses = [MassPropsCold::default(); 3];
 		let err0_before = (bodies[0].pose.position - (bodies[1].pose.position + r1)).length();
 		solve_ball_socket_position_pcg(&joints, &indices, &mut bodies, &body_sources, &masses, &mut scratch);
 		let r1_after = bodies[1].pose.orientation * Vec3::new(0.0, 0.5, 0.0);
@@ -781,32 +781,35 @@ mod tests {
 
 	#[test]
 	fn pcg_distance_velocity_and_position_converge_and_skip_disabled() {
-		let mut bodies = vec![
+		let (mut bodies, mut vels): (Vec<_>, Vec<_>) = [
 			make_body(Vec3::ZERO, Vec3::ZERO, false),
 			make_body(Vec3::new(0.0, -2.5, 0.0), Vec3::new(0.0, -6.0, 0.0), true),
-		];
+		]
+		.into_iter()
+		.unzip();
 		let mut joints = vec![distance_joint(Vec3::ZERO, Vec3::ZERO, 2.0)];
 		let indices = [(0usize, 1usize)];
 		let mut scratch = PcgScratch::default();
 
-		solve_distance_velocity_pcg(&mut joints, &indices, &mut bodies, &mut scratch);
+		prepare_distance_velocity_pcg(&joints, &indices, &bodies, &mut scratch);
+		solve_distance_velocity_pcg(&mut joints, &bodies, &mut vels, &mut scratch);
 		assert!(
-			bodies[1].linear_velocity.y.abs() < 1e-2,
+			vels[1].linear.y.abs() < 1e-2,
 			"radial velocity along rod should be eliminated, got {:?}",
-			bodies[1].linear_velocity
+			vels[1].linear
 		);
 
 		let body_sources = [(BodyHandle::default(), 0), (BodyHandle::default(), 1)];
-		let masses = [MassProps::default(); 2];
+		let masses = [MassPropsCold::default(); 2];
 		let dist_before = (bodies[1].pose.position - bodies[0].pose.position).length();
 		solve_distance_position_pcg(&joints, &indices, &mut bodies, &body_sources, &masses, &mut scratch);
 		let dist_after = (bodies[1].pose.position - bodies[0].pose.position).length();
 		assert!((dist_after - 2.0).abs() < (dist_before - 2.0).abs());
 
-		// Disabled joint must not modify body velocity.
 		joints[0].1.common.is_enabled = false;
-		bodies[1].linear_velocity = Vec3::new(0.0, -3.0, 0.0);
-		solve_distance_velocity_pcg(&mut joints, &indices, &mut bodies, &mut scratch);
-		assert_eq!(bodies[1].linear_velocity, Vec3::new(0.0, -3.0, 0.0));
+		vels[1].linear = Vec3::new(0.0, -3.0, 0.0);
+		prepare_distance_velocity_pcg(&joints, &indices, &bodies, &mut scratch);
+		solve_distance_velocity_pcg(&mut joints, &bodies, &mut vels, &mut scratch);
+		assert_eq!(vels[1].linear, Vec3::new(0.0, -3.0, 0.0));
 	}
 }

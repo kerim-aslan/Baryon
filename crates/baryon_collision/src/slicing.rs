@@ -840,7 +840,7 @@ fn triangulate_polyhedron(poly: &Polyhedron) -> (Vec<Vec3>, Vec<u32>) {
 pub(crate) fn shape_to_polyhedron(shape: &Shape) -> Option<Polyhedron> {
 	match shape {
 		Shape::Box { half_extents } => Some(box_polyhedron(*half_extents)),
-		Shape::ConvexHull { vertices } => build_convex_hull_polyhedron(vertices),
+		Shape::ConvexHull(hull) => build_convex_hull_polyhedron(hull.vertices()),
 		Shape::Sphere { radius } => Some(sphere_polyhedron(*radius)),
 		Shape::Capsule { radius, height } => Some(capsule_polyhedron(*radius, *height)),
 		Shape::Cylinder { radius, half_height } => Some(cylinder_polyhedron(*radius, *half_height)),

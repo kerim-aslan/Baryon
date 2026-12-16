@@ -141,7 +141,7 @@ impl RenderFrameData {
 
 		let mut contacts = Vec::new();
 		for m in world.manifolds() {
-			for cp in &m.contacts[..m.contact_count] {
+			for cp in &m.contacts[..usize::from(m.contact_count)] {
 				contacts.push(RenderContact {
 					position: cp.world_position,
 					normal: m.normal,

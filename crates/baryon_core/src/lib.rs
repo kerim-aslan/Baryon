@@ -19,7 +19,10 @@ pub mod handles;
 /// Simulation configuration (`SimulationSettings`).
 pub mod settings;
 
-pub use components::{BodyState, BodyType, CollisionFilter, Linkage, MassProps, Material, Motion};
+pub use components::{
+	BodyState, BodyType, CollisionFilter, Linkage, MassProps, MassPropsCold, MassPropsHot, Material, Motion,
+	MotionCold, MotionHot,
+};
 pub use constants::PhysicsConstants;
 pub use error::PhysicsError;
 pub use flags::{BodyFlags, LockAxis, SimFlags};

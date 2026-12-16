@@ -316,8 +316,8 @@ impl PhysicsWorld {
 			let dir = try_normalize_vec3(pos - effective_center).unwrap_or(Vec3::Y);
 			let impulse_vec = dir * (desc.impulse * attenuation);
 			let r = hit_point - pos;
-			let mass = self.storage.masses[dense];
-			let motion = &mut self.storage.motions[dense];
+			let mass = self.storage.masses_hot[dense];
+			let motion = &mut self.storage.motions_hot[dense];
 			motion.linear_velocity += impulse_vec * mass.inverse_mass;
 			motion.angular_velocity += mass.inverse_inertia_tensor * r.cross(impulse_vec);
 			self.storage.states[dense].wake();
@@ -375,7 +375,7 @@ impl PhysicsWorld {
 			};
 
 			let wind_vel = desc.velocity + gust;
-			let v_rel = wind_vel - self.storage.motions[dense].linear_velocity;
+			let v_rel = wind_vel - self.storage.motions_hot[dense].linear_velocity;
 			let speed = v_rel.length();
 			if speed <= 1e-6 {
 				continue;
@@ -390,7 +390,7 @@ impl PhysicsWorld {
 				continue;
 			}
 
-			self.storage.motions[dense].external_force += force;
+			self.storage.motions_cold[dense].external_force += force;
 			self.storage.states[dense].wake();
 			affected.push(handle);
 		}
@@ -428,13 +428,13 @@ impl PhysicsWorld {
 				continue;
 			}
 
-			let motion = &mut self.storage.motions[dense];
+			let motion = &mut self.storage.motions_cold[dense];
 			let net_acc = if desc.override_world_gravity {
 				desc.acceleration - world_g * motion.gravity_scale
 			} else {
 				desc.acceleration
 			};
-			let force = net_acc * self.storage.masses[dense].mass;
+			let force = net_acc * self.storage.masses_cold[dense].mass;
 			if !force.is_finite() || force.length_squared() <= 1e-12 {
 				continue;
 			}
@@ -488,7 +488,7 @@ impl PhysicsWorld {
 
 			let dir = delta / dist;
 			let mass_scale = if desc.acceleration_mode {
-				self.storage.masses[dense].mass
+				self.storage.masses_cold[dense].mass
 			} else {
 				1.0
 			};
@@ -497,7 +497,7 @@ impl PhysicsWorld {
 				continue;
 			}
 
-			self.storage.motions[dense].external_force += force;
+			self.storage.motions_cold[dense].external_force += force;
 			self.storage.states[dense].wake();
 			affected.push(handle);
 		}

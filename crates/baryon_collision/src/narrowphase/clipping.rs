@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::{NarrowPhase, closest_point_on_segment, closest_points_segments, make_surface_contact};
-use crate::manifold::{ContactManifold, ContactPoint};
+use crate::manifold::ContactManifold;
 use crate::shape::{
 	ACTIVE_EDGE_01, ACTIVE_EDGE_12, ACTIVE_EDGE_20, MAX_SUPPORTING_FACE_VERTS, Shape, SupportingFace, Triangle,
 };
@@ -138,16 +138,23 @@ impl NarrowPhase {
 			-ref_n_raw
 		};
 
-		let mut clipped = [Vec3::ZERO; MAX_SUPPORTING_FACE_VERTS * 2];
-		let mut clipped_ids = [0u16; MAX_SUPPORTING_FACE_VERTS * 2];
-		let mut clipped_count = inc_face.count.min(clipped.len());
+		let mut ref_centroid = Vec3::ZERO;
+		for &rv in ref_face.as_slice() {
+			ref_centroid += rv;
+		}
+		ref_centroid /= ref_face.count as f32;
+
+		let mut buf_a = [Vec3::ZERO; MAX_SUPPORTING_FACE_VERTS * 2];
+		let mut ids_a = [0u16; MAX_SUPPORTING_FACE_VERTS * 2];
+		let mut clipped_count = inc_face.count.min(buf_a.len());
 		for i in 0..clipped_count {
-			clipped[i] = inc_face.vertices[i];
-			clipped_ids[i] = (i as u16) + 1;
+			buf_a[i] = inc_face.vertices[i];
+			ids_a[i] = (i as u16) + 1;
 		}
 
-		let mut next_buf = [Vec3::ZERO; MAX_SUPPORTING_FACE_VERTS * 2];
-		let mut next_ids = [0u16; MAX_SUPPORTING_FACE_VERTS * 2];
+		let mut buf_b = [Vec3::ZERO; MAX_SUPPORTING_FACE_VERTS * 2];
+		let mut ids_b = [0u16; MAX_SUPPORTING_FACE_VERTS * 2];
+		let mut use_a = true;
 
 		for e in 0..ref_face.count {
 			if clipped_count == 0 {
@@ -159,23 +166,24 @@ impl NarrowPhase {
 			let Some(side_inward) = try_normalize_vec3(ref_n.cross(edge)) else {
 				continue;
 			};
-			let mut centroid = Vec3::ZERO;
-			for &rv in ref_face.as_slice() {
-				centroid += rv;
-			}
-			centroid /= ref_face.count as f32;
-			let plane_n = if (centroid - v0).dot(side_inward) >= 0.0 {
+			let plane_n = if (ref_centroid - v0).dot(side_inward) >= 0.0 {
 				side_inward
 			} else {
 				-side_inward
 			};
 			let plane_d = v0.dot(plane_n);
 
+			let (src_v, src_ids, dst_v, dst_ids) = if use_a {
+				(&buf_a[..clipped_count], &ids_a[..clipped_count], &mut buf_b, &mut ids_b)
+			} else {
+				(&buf_b[..clipped_count], &ids_b[..clipped_count], &mut buf_a, &mut ids_a)
+			};
+
 			let mut out_n = 0usize;
 			for i in 0..clipped_count {
-				let cur = clipped[i];
-				let prev = clipped[(i + clipped_count - 1) % clipped_count];
-				let cur_id = clipped_ids[i];
+				let cur = src_v[i];
+				let prev = src_v[(i + clipped_count - 1) % clipped_count];
+				let cur_id = src_ids[i];
 				let d_cur = cur.dot(plane_n) - plane_d;
 				let d_prev = prev.dot(plane_n) - plane_d;
 				let cur_in = d_cur >= -1e-4;
@@ -188,29 +196,35 @@ impl NarrowPhase {
 					} else {
 						0.5
 					};
-					if out_n < next_buf.len() {
-						next_buf[out_n] = prev + (cur - prev) * t;
-						next_ids[out_n] = ((e as u16 + 1) << 8) | cur_id;
+					if out_n < dst_v.len() {
+						dst_v[out_n] = prev + (cur - prev) * t;
+						dst_ids[out_n] = ((e as u16 + 1) << 8) | cur_id;
 						out_n += 1;
 					}
 				}
-				if cur_in && out_n < next_buf.len() {
-					next_buf[out_n] = cur;
-					next_ids[out_n] = cur_id;
+				if cur_in && out_n < dst_v.len() {
+					dst_v[out_n] = cur;
+					dst_ids[out_n] = cur_id;
 					out_n += 1;
 				}
 			}
 			clipped_count = out_n;
-			clipped[..clipped_count].copy_from_slice(&next_buf[..clipped_count]);
-			clipped_ids[..clipped_count].copy_from_slice(&next_ids[..clipped_count]);
+			use_a = !use_a;
 		}
+
+		let (clipped, clipped_ids) = if use_a {
+			(&buf_a[..clipped_count], &ids_a[..clipped_count])
+		} else {
+			(&buf_b[..clipped_count], &ids_b[..clipped_count])
+		};
 
 		let mut ref_max_d = f32::NEG_INFINITY;
 		for &rv in ref_face.as_slice() {
 			ref_max_d = ref_max_d.max(rv.dot(ref_n));
 		}
 		let base_fid = ((face_a.face_id as u64) << 32) | ((face_b.face_id as u64) << 16);
-		let mut candidates: Vec<ContactPoint> = Vec::with_capacity(clipped_count);
+		let mut raw_cands = [RawClipCandidate::default(); MAX_SUPPORTING_FACE_VERTS * 2];
+		let mut cand_count = 0usize;
 
 		for i in 0..clipped_count {
 			let v = clipped[i];
@@ -218,18 +232,16 @@ impl NarrowPhase {
 			if pen >= -2e-3 {
 				let clamped_pen = pen.max(0.0);
 				let wp = v + ref_n * (clamped_pen * 0.5);
-				candidates.push(make_surface_contact(
-					wp,
-					normal,
-					clamped_pen,
-					pose_a,
-					pose_b,
-					base_fid | (clipped_ids[i] as u64),
-				));
+				raw_cands[cand_count] = RawClipCandidate {
+					world_pos: wp,
+					pen: clamped_pen,
+					fid: base_fid | (clipped_ids[i] as u64),
+				};
+				cand_count += 1;
 			}
 		}
 
-		if candidates.is_empty() {
+		if cand_count == 0 {
 			let pen = query.fallback_penetration.max(0.0);
 			let best_inc = inc_face
 				.as_slice()
@@ -242,11 +254,15 @@ impl NarrowPhase {
 				query.fallback_point
 			};
 			out_manifold.add_contact(make_surface_contact(contact_pt, normal, pen, pose_a, pose_b, base_fid));
-		} else if out_manifold.contact_count == 0 && candidates.len() > 4 {
-			out_manifold.reduce_contacts(&candidates);
+		} else if out_manifold.contact_count == 0 && cand_count > 4 {
+			let selected = select_4_spread_candidates(&raw_cands[..cand_count], normal);
+			for idx in selected {
+				let c = raw_cands[idx];
+				out_manifold.add_contact(make_surface_contact(c.world_pos, normal, c.pen, pose_a, pose_b, c.fid));
+			}
 		} else {
-			for cp in candidates {
-				out_manifold.add_contact(cp);
+			for &c in &raw_cands[..cand_count] {
+				out_manifold.add_contact(make_surface_contact(c.world_pos, normal, c.pen, pose_a, pose_b, c.fid));
 			}
 		}
 	}
@@ -295,6 +311,85 @@ impl NarrowPhase {
 
 		if hits_active { raw_normal_tri_to_body } else { face_n }
 	}
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct RawClipCandidate {
+	world_pos: Vec3,
+	pen: f32,
+	fid: u64,
+}
+
+fn select_4_spread_candidates(cands: &[RawClipCandidate], normal: Vec3) -> [usize; 4] {
+	let n = cands.len();
+	let mut i0 = 0usize;
+	let mut max_pen = cands[0].pen;
+	for (i, c) in cands.iter().enumerate().skip(1) {
+		if c.pen > max_pen {
+			max_pen = c.pen;
+			i0 = i;
+		}
+	}
+
+	let p0 = cands[i0].world_pos;
+	let mut i1 = (i0 + 1) % n;
+	let mut max_d2 = -1.0_f32;
+	for (i, c) in cands.iter().enumerate() {
+		if i == i0 {
+			continue;
+		}
+		let d2 = (c.world_pos - p0).length_squared();
+		if d2 > max_d2 {
+			max_d2 = d2;
+			i1 = i;
+		}
+	}
+
+	let p1 = cands[i1].world_pos;
+	let e01 = p1 - p0;
+	let mut i2 = 0usize;
+	let mut max_pos_area = -1.0_f32;
+	let mut i2_neg = 0usize;
+	let mut max_neg_area = -1.0_f32;
+	for (i, c) in cands.iter().enumerate() {
+		if i == i0 || i == i1 {
+			continue;
+		}
+		let area = (c.world_pos - p0).cross(e01).dot(normal);
+		if area > max_pos_area {
+			max_pos_area = area;
+			i2 = i;
+		}
+		if -area > max_neg_area {
+			max_neg_area = -area;
+			i2_neg = i;
+		}
+	}
+
+	let (pick_2, pick_3_cand) = if max_pos_area >= max_neg_area {
+		(i2, (max_neg_area > 1e-6).then_some(i2_neg))
+	} else {
+		(i2_neg, (max_pos_area > 1e-6).then_some(i2))
+	};
+	let p2 = cands[pick_2].world_pos;
+	let mut i3 = pick_3_cand.unwrap_or(0);
+	if pick_3_cand.is_none() || i3 == i0 || i3 == i1 || i3 == pick_2 {
+		let mut best_spread = -1.0_f32;
+		for (i, c) in cands.iter().enumerate() {
+			if i == i0 || i == i1 || i == pick_2 {
+				continue;
+			}
+			let s = (c.world_pos - p0)
+				.length_squared()
+				.min((c.world_pos - p1).length_squared())
+				.min((c.world_pos - p2).length_squared());
+			if s > best_spread {
+				best_spread = s;
+				i3 = i;
+			}
+		}
+	}
+	[i0, i1, pick_2, i3]
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -496,10 +591,20 @@ pub(super) fn clip_box_box_faces(input: &BoxFaceClipInput<'_>, out_manifold: &mu
 		(ref_pose.position - ref_v * ref_half_v, -ref_v),
 	];
 
+	let mut use_poly1 = true;
 	for &(origin, normal) in &side_planes {
-		poly_count = clip_polygon_with_plane(&poly1[..poly_count], origin, normal, &mut poly2);
-		poly1[..poly_count].copy_from_slice(&poly2[..poly_count]);
+		if use_poly1 {
+			poly_count = clip_polygon_with_plane(&poly1[..poly_count], origin, normal, &mut poly2);
+		} else {
+			poly_count = clip_polygon_with_plane(&poly2[..poly_count], origin, normal, &mut poly1);
+		}
+		use_poly1 = !use_poly1;
 	}
+	let clipped_poly = if use_poly1 {
+		&poly1[..poly_count]
+	} else {
+		&poly2[..poly_count]
+	};
 
 	let ref_dist = ref_ext[ref_face_axis_idx];
 	let ref_face_center = ref_pose.position + ref_face_normal * ref_dist;
@@ -513,7 +618,7 @@ pub(super) fn clip_box_box_faces(input: &BoxFaceClipInput<'_>, out_manifold: &mu
 	}; 8];
 	let mut cand_count = 0usize;
 	let base_fid = ((input.best_axis_index as u64) << 32) | ((inc_face_axis_idx as u64) << 16);
-	for (idx, vert) in poly1[..poly_count].iter().enumerate() {
+	for (idx, vert) in clipped_poly.iter().enumerate() {
 		let depth = (ref_face_center - vert.point).dot(ref_face_normal);
 		if depth >= -0.005 {
 			let clamped_depth = depth.max(0.0);
@@ -583,7 +688,7 @@ mod tests {
 			&mut manifold,
 		);
 		assert_eq!(manifold.contact_count, 4, "aligned stacked boxes should yield 4 contact points");
-		for cp in &manifold.contacts[..manifold.contact_count] {
+		for cp in &manifold.contacts[..manifold.contact_count as usize] {
 			assert!(cp.world_position.is_finite());
 			assert!(cp.penetration >= 0.0 && cp.penetration <= 0.1);
 		}

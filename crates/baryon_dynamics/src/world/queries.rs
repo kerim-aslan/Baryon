@@ -3,10 +3,12 @@
 
 use super::PhysicsWorld;
 use baryon_collision::{
-	ClosestPointHit, ContactManifold, DepenetrationHit, DepenetrationResult, NarrowPhase, RaycastHit, Shape, SweepHit,
+	ClosestPointHit, ContactManifold, DepenetrationHit, DepenetrationResult, DynamicBvh, NarrowPhase, PreparedRay,
+	RaycastHit, Shape, SweepHit,
 };
 use baryon_core::{BodyHandle, BodyType};
 use baryon_math::{Pose, Quat, Ray, Vec3, try_normalize_vec3};
+use std::sync::atomic::Ordering;
 
 /// Spatial query filter controlling layer mask, body exclusion, trigger visibility, and body types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,59 +178,47 @@ impl PhysicsWorld {
 			return None;
 		}
 		let ray = Ray::try_new(origin, direction, max_dist)?;
-		let mut best: Option<RaycastHit> = None;
-		let static_root_t = if filter.include_static {
-			self.static_bvh.root_aabb().and_then(|aabb| aabb.test_ray(&ray))
-		} else {
-			None
-		};
-		let dyn_guard = (filter.include_dynamic || filter.include_kinematic).then(|| self.dynamic_bvh_for_query());
-		let dyn_root_t = dyn_guard
-			.as_deref()
-			.and_then(|bvh| bvh.root_aabb())
-			.and_then(|aabb| aabb.test_ray(&ray));
+		let prepared = PreparedRay::new(ray);
+		let dyn_guard = ((filter.include_dynamic || filter.include_kinematic)
+			&& !self.dynamic_bvh_empty.load(Ordering::Acquire))
+		.then(|| self.dynamic_bvh_for_query());
+		raycast_prepared_inner(
+			&self.storage,
+			&self.static_bvh,
+			dyn_guard.as_deref(),
+			&prepared,
+			filter,
+			&mut predicate,
+		)
+	}
 
-		let mut query_bvh =
-			|bvh: &baryon_collision::DynamicBvh<BodyHandle>, best: &mut Option<RaycastHit>, max_d: f32| {
-			let sub_ray = Ray {
-				origin: ray.origin,
-				direction: ray.direction,
-				max_distance: max_d,
-			};
-			bvh.query_ray_pruned(&sub_ray, |handle, cur_t_max| {
-				eval_raycast_hit(&self.storage, &ray, filter, &mut predicate, handle, cur_t_max, best)
-			});
-		};
-
-		match (static_root_t, dyn_root_t) {
-			(Some(st_t), Some(dy_t)) => {
-				if st_t <= dy_t {
-					query_bvh(&self.static_bvh, &mut best, ray.max_distance);
-					let cur_max = best.map_or(ray.max_distance, |b| b.distance);
-					if dy_t <= cur_max
-						&& let Some(dynamic_bvh) = dyn_guard.as_deref()
-					{
-						query_bvh(dynamic_bvh, &mut best, cur_max);
-					}
-				} else {
-					if let Some(dynamic_bvh) = dyn_guard.as_deref() {
-						query_bvh(dynamic_bvh, &mut best, ray.max_distance);
-					}
-					let cur_max = best.map_or(ray.max_distance, |b| b.distance);
-					if st_t <= cur_max {
-						query_bvh(&self.static_bvh, &mut best, cur_max);
-					}
-				}
-			}
-			(Some(_), None) => query_bvh(&self.static_bvh, &mut best, ray.max_distance),
-			(None, Some(_)) => {
-				if let Some(dynamic_bvh) = dyn_guard.as_deref() {
-					query_bvh(dynamic_bvh, &mut best, ray.max_distance);
-				}
-			}
-			(None, None) => {}
+	/// Casts a batch of `(origin, direction, max_dist)` rays under a single dynamic-BVH read lock,
+	/// writing each closest hit matching `filter` into `out` in input order.
+	pub fn raycast_batch(&self, rays: &[(Vec3, Vec3, f32)], filter: QueryFilter, out: &mut Vec<Option<RaycastHit>>) {
+		out.clear();
+		out.reserve(rays.len());
+		if filter.layer_mask == 0 {
+			out.resize(rays.len(), None);
+			return;
 		}
-		best
+		let dyn_guard = ((filter.include_dynamic || filter.include_kinematic)
+			&& !self.dynamic_bvh_empty.load(Ordering::Acquire))
+		.then(|| self.dynamic_bvh_for_query());
+		let dynamic_bvh = dyn_guard.as_deref();
+		for &(origin, direction, max_dist) in rays {
+			let hit = Ray::try_new(origin, direction, max_dist).and_then(|ray| {
+				let prepared = PreparedRay::new(ray);
+				raycast_prepared_inner(
+					&self.storage,
+					&self.static_bvh,
+					dynamic_bvh,
+					&prepared,
+					filter,
+					&mut |_| true,
+				)
+			});
+			out.push(hit);
+		}
 	}
 
 	/// Casts a ray and returns all hits up to `max_dist` sorted deterministically by distance.
@@ -285,7 +275,7 @@ impl PhysicsWorld {
 		if filter.include_static && !self.static_bvh.is_empty() {
 			self.static_bvh.query_ray(&ray, &mut visit);
 		}
-		if filter.include_dynamic || filter.include_kinematic {
+		if (filter.include_dynamic || filter.include_kinematic) && !self.dynamic_bvh_empty.load(Ordering::Acquire) {
 			let dynamic_bvh = self.dynamic_bvh_for_query();
 			dynamic_bvh.query_ray(&ray, &mut visit);
 		}
@@ -335,7 +325,7 @@ impl PhysicsWorld {
 		if filter.include_static && !self.static_bvh.is_empty() {
 			self.static_bvh.query_aabb(&query_aabb, &mut visit);
 		}
-		if filter.include_dynamic || filter.include_kinematic {
+		if (filter.include_dynamic || filter.include_kinematic) && !self.dynamic_bvh_empty.load(Ordering::Acquire) {
 			let dynamic_bvh = self.dynamic_bvh_for_query();
 			dynamic_bvh.query_aabb(&query_aabb, &mut visit);
 		}
@@ -437,7 +427,7 @@ impl PhysicsWorld {
 				);
 			});
 		}
-		if filter.include_dynamic || filter.include_kinematic {
+		if (filter.include_dynamic || filter.include_kinematic) && !self.dynamic_bvh_empty.load(Ordering::Acquire) {
 			let dyn_swept = if best.is_some() {
 				let dyn_end_pose = Pose::new(start_pose.position + dir * closest_dist, start_pose.orientation);
 				let dyn_end_aabb = local_aabb.transform_by_pose(&dyn_end_pose);
@@ -540,7 +530,7 @@ impl PhysicsWorld {
 		if filter.include_static && !self.static_bvh.is_empty() {
 			self.static_bvh.query_aabb(&swept_aabb, &mut visit);
 		}
-		if filter.include_dynamic || filter.include_kinematic {
+		if (filter.include_dynamic || filter.include_kinematic) && !self.dynamic_bvh_empty.load(Ordering::Acquire) {
 			let dynamic_bvh = self.dynamic_bvh_for_query();
 			dynamic_bvh.query_aabb(&swept_aabb, &mut visit);
 		}
@@ -662,7 +652,9 @@ impl PhysicsWorld {
 		let mut resolved = false;
 		let mut candidates: Vec<BodyHandle> = Vec::new();
 		let mut iter_hits: Vec<DepenetrationHit> = Vec::new();
-		let dyn_bvh_guard = (filter.include_dynamic || filter.include_kinematic).then(|| self.dynamic_bvh_for_query());
+		let dyn_bvh_guard = ((filter.include_dynamic || filter.include_kinematic)
+			&& !self.dynamic_bvh_empty.load(Ordering::Acquire))
+		.then(|| self.dynamic_bvh_for_query());
 		let query_static = filter.include_static && !self.static_bvh.is_empty();
 
 		for _ in 0..iters {
@@ -803,7 +795,7 @@ impl PhysicsWorld {
 				)
 			});
 		}
-		if filter.include_dynamic || filter.include_kinematic {
+		if (filter.include_dynamic || filter.include_kinematic) && !self.dynamic_bvh_empty.load(Ordering::Acquire) {
 			let dyn_limit_sq = best.map_or(max_dist_sq, |b| {
 				let bd2 = b.distance * b.distance;
 				if bd2.is_finite() {
@@ -837,6 +829,63 @@ impl PhysicsWorld {
 			.filter(|m| m.body_a == handle || m.body_b == handle)
 			.collect()
 	}
+}
+
+#[inline]
+fn raycast_prepared_inner(
+	storage: &crate::storage::BodyStorage,
+	static_bvh: &DynamicBvh<BodyHandle>,
+	dynamic_bvh: Option<&DynamicBvh<BodyHandle>>,
+	prepared: &PreparedRay,
+	filter: QueryFilter,
+	predicate: &mut impl FnMut(BodyHandle) -> bool,
+) -> Option<RaycastHit> {
+	let mut best: Option<RaycastHit> = None;
+	let static_root_t = if filter.include_static {
+		static_bvh.root_aabb().and_then(|aabb| prepared.test_aabb(&aabb))
+	} else {
+		None
+	};
+	let dyn_root_t = dynamic_bvh
+		.and_then(|bvh| bvh.root_aabb())
+		.and_then(|aabb| prepared.test_aabb(&aabb));
+
+	let mut query_bvh = |bvh: &DynamicBvh<BodyHandle>, root_t: f32, best: &mut Option<RaycastHit>, max_d: f32| {
+		let sub_prepared = prepared.with_max_distance(max_d);
+		bvh.query_prepared_ray_pruned_with_root_t(&sub_prepared, root_t, |handle, cur_t_max| {
+			eval_raycast_hit(storage, &prepared.ray, filter, predicate, handle, cur_t_max, best)
+		});
+	};
+
+	match (static_root_t, dyn_root_t) {
+		(Some(st_t), Some(dy_t)) => {
+			if st_t <= dy_t {
+				query_bvh(static_bvh, st_t, &mut best, prepared.ray.max_distance);
+				let cur_max = best.map_or(prepared.ray.max_distance, |b| b.distance);
+				if dy_t <= cur_max
+					&& let Some(dynamic_bvh) = dynamic_bvh
+				{
+					query_bvh(dynamic_bvh, dy_t, &mut best, cur_max);
+				}
+			} else {
+				if let Some(dynamic_bvh) = dynamic_bvh {
+					query_bvh(dynamic_bvh, dy_t, &mut best, prepared.ray.max_distance);
+				}
+				let cur_max = best.map_or(prepared.ray.max_distance, |b| b.distance);
+				if st_t <= cur_max {
+					query_bvh(static_bvh, st_t, &mut best, cur_max);
+				}
+			}
+		}
+		(Some(st_t), None) => query_bvh(static_bvh, st_t, &mut best, prepared.ray.max_distance),
+		(None, Some(dy_t)) => {
+			if let Some(dynamic_bvh) = dynamic_bvh {
+				query_bvh(dynamic_bvh, dy_t, &mut best, prepared.ray.max_distance);
+			}
+		}
+		(None, None) => {}
+	}
+	best
 }
 
 #[inline]

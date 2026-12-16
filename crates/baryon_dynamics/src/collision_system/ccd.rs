@@ -1,12 +1,12 @@
 // Copyright (C) 2025-2026 Kerim Aslan
 // SPDX-License-Identifier: GPL-3.0-only
 
-use crate::body::{BodyView, ColliderState};
+use crate::body::{BodyView, ColliderState, compute_shape_bounding_radius};
 use crate::joint::Joint;
 use crate::storage::BodyStorage;
 use crate::world::{ContactFilter, ContactFilterContext};
 use baryon_collision::{DynamicBvh, NarrowPhase, Shape, Triangle};
-use baryon_core::{BodyHandle, BodyPairKey, BodyState, BodyType, JointHandle, LockAxis, Motion, PhysicsConstants};
+use baryon_core::{BodyHandle, BodyPairKey, BodyState, BodyType, JointHandle, LockAxis, MotionHot, PhysicsConstants};
 use baryon_math::{Aabb, Pose, Quat, Vec3, integrate_quat_delta, try_normalize_vec3};
 use core::f32::consts::FRAC_PI_2;
 #[cfg(feature = "parallel")]
@@ -17,7 +17,7 @@ use slotmap::{SecondaryMap, SlotMap};
 const CCD_PAR_THRESHOLD: usize = 16;
 
 #[inline]
-fn passes_ccd_motion_threshold(st: &BodyState, mot: &Motion, collider: &ColliderState, delta_time: f32) -> bool {
+fn passes_ccd_motion_threshold(st: &BodyState, mot: &MotionHot, collider: &ColliderState, delta_time: f32) -> bool {
 	if !st.uses_ccd()
 		|| st.is_sleeping()
 		|| st.body_type != BodyType::Dynamic
@@ -26,27 +26,24 @@ fn passes_ccd_motion_threshold(st: &BodyState, mot: &Motion, collider: &Collider
 	{
 		return false;
 	}
-	let eff_lin = effective_linear_velocity(mot, st.locked_axes);
-	let eff_ang = effective_angular_velocity(mot, st.locked_axes);
+	let eff_lin = effective_linear_velocity(mot.linear_velocity, st.locked_axes);
+	let eff_ang = effective_angular_velocity(mot.angular_velocity, st.locked_axes);
 	let lin_sq = eff_lin.length_squared();
 	let ang_sq = eff_ang.length_squared();
 	if lin_sq < 1e-8 && ang_sq < 1e-8 {
 		return false;
 	}
-	let local_aabb = collider.local_aabb;
-	let min_half = local_aabb.half_extents().min_element().max(1e-3);
-	let eff_rot_radius = if matches!(collider.shape, Shape::Sphere { .. }) {
-		0.0
-	} else {
-		let rot_radius = local_aabb.min.abs().max(local_aabb.max.abs()).length();
-		(rot_radius - min_half).max(0.0)
-	};
-	let motion_dist = (ang_sq.sqrt() * eff_rot_radius + lin_sq.sqrt()) * delta_time;
+	let min_half = collider.local_aabb.half_extents().min_element().max(1e-3);
 	let min_motion = if st.ccd_motion_threshold > 0.0 {
 		st.ccd_motion_threshold
 	} else {
 		min_half * 0.75
 	};
+	if ang_sq < 1e-8 || matches!(collider.shape, Shape::Sphere { .. }) {
+		return lin_sq * (delta_time * delta_time) >= min_motion * min_motion;
+	}
+	let eff_rot_radius = (collider.bounding_radius() - min_half).max(0.0);
+	let motion_dist = (ang_sq.sqrt() * eff_rot_radius + lin_sq.sqrt()) * delta_time;
 	motion_dist >= min_motion
 }
 
@@ -59,8 +56,8 @@ pub(crate) struct CcdUpdate {
 }
 
 #[inline]
-fn effective_linear_velocity(motion: &Motion, locked: LockAxis) -> Vec3 {
-	let mut v = motion.linear_velocity;
+fn effective_linear_velocity(lin: Vec3, locked: LockAxis) -> Vec3 {
+	let mut v = lin;
 	if locked.contains(LockAxis::LINEAR_X) {
 		v.x = 0.0;
 	}
@@ -74,8 +71,8 @@ fn effective_linear_velocity(motion: &Motion, locked: LockAxis) -> Vec3 {
 }
 
 #[inline]
-fn effective_angular_velocity(motion: &Motion, locked: LockAxis) -> Vec3 {
-	let mut w = motion.angular_velocity;
+fn effective_angular_velocity(ang: Vec3, locked: LockAxis) -> Vec3 {
+	let mut w = ang;
 	if locked.contains(LockAxis::ANGULAR_X) {
 		w.x = 0.0;
 	}
@@ -174,23 +171,6 @@ fn initial_touch_limit(
 		return None;
 	}
 	Some((room / closing).min(time_of_impact))
-}
-
-#[inline]
-fn shape_bounding_radius(shape: &Shape) -> f32 {
-	match shape {
-		Shape::Sphere { radius } => *radius,
-		Shape::Box { half_extents } => half_extents.length(),
-		Shape::Capsule { radius, height } => 0.5 * height + radius,
-		Shape::Cylinder { radius, half_height } => radius.hypot(*half_height),
-		Shape::Cone { radius, height } => (0.75 * height).max(radius.hypot(0.25 * height)),
-		Shape::Triangle(t) => t.v0.length().max(t.v1.length()).max(t.v2.length()),
-		Shape::ConvexHull { vertices } => vertices.iter().fold(0.0_f32, |acc, v| acc.max(v.length_squared())).sqrt(),
-		_ => {
-			let aabb = shape.compute_local_aabb();
-			aabb.min.abs().max(aabb.max.abs()).length()
-		}
-	}
 }
 
 struct TriSlabHit {
@@ -439,6 +419,396 @@ fn sphere_triangle_toi(sweep: &SphereSweep, tri: &Triangle, slab: &TriSlabHit, t
 	}
 }
 
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn sphere_sphere_toi(
+	c_a0: Vec3,
+	r_a: f32,
+	c_b0: Vec3,
+	r_b: f32,
+	rel_lin: Vec3,
+	t_start: f32,
+	t_limit: f32,
+	time_of_impact: f32,
+	delta_time: f32,
+) -> Option<f32> {
+	let d0 = c_a0 - c_b0;
+	let r_sum = r_a + r_b;
+	let r_touch = r_sum + 0.5 * PhysicsConstants::LINEAR_SLOP;
+	let d0_sq = d0.length_squared();
+	if t_start == 0.0 && d0_sq <= r_touch * r_touch {
+		let budget = (0.5 * r_a.min(r_b)).max(PhysicsConstants::LINEAR_SLOP);
+		let v_sq = rel_lin.length_squared();
+		if v_sq * (time_of_impact * time_of_impact) <= budget * budget {
+			return None;
+		}
+		let d_len = d0_sq.sqrt();
+		let normal_ab = if d_len > 1e-6 {
+			-d0 / d_len
+		} else {
+			try_normalize_vec3(rel_lin)?
+		};
+		let lin_closing = rel_lin.dot(normal_ab);
+		if lin_closing <= 1e-4 {
+			return None;
+		}
+		let pen0 = (r_sum - d_len).max(0.0);
+		let room = (budget - pen0).max(0.0);
+		if lin_closing * time_of_impact <= room {
+			return None;
+		}
+		return Some((room / lin_closing).min(time_of_impact));
+	}
+	let a_q = rel_lin.length_squared();
+	if a_q <= 1e-12 {
+		return None;
+	}
+	let b_q = d0.dot(rel_lin);
+	if b_q >= 0.0 {
+		return None;
+	}
+	let c_q = d0_sq - r_sum * r_sum;
+	if c_q <= 0.0 {
+		let t_enter = t_start;
+		if t_enter >= t_limit {
+			return None;
+		}
+		let touch_time = (t_enter + PhysicsConstants::LINEAR_SLOP / a_q.sqrt().max(1e-3)).min(delta_time);
+		return (touch_time < time_of_impact).then_some(touch_time);
+	}
+	let disc = b_q * b_q - a_q * c_q;
+	if disc < 0.0 {
+		return None;
+	}
+	let sqrt_disc = disc.sqrt();
+	let t = c_q / (-b_q + sqrt_disc);
+	if t < t_start || t >= t_limit {
+		return None;
+	}
+	let closing = sqrt_disc / r_sum.max(1e-6);
+	if closing <= 1e-4 {
+		return None;
+	}
+	let touch_time = (t + PhysicsConstants::LINEAR_SLOP / closing.max(1e-3)).min(delta_time);
+	(touch_time < time_of_impact).then_some(touch_time)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn sphere_box_toi(
+	c_s0: Vec3,
+	r: f32,
+	v_sphere: Vec3,
+	box_pose: &Pose,
+	half_extents: Vec3,
+	v_box: Vec3,
+	t_start: f32,
+	t_limit: f32,
+	time_of_impact: f32,
+	delta_time: f32,
+) -> Option<f32> {
+	let inv_q = box_pose.orientation.conjugate();
+	let p0 = inv_q * (c_s0 - box_pose.position);
+	let v = inv_q * (v_sphere - v_box);
+	let r_touch = r + 0.5 * PhysicsConstants::LINEAR_SLOP;
+
+	let q0 = p0.clamp(-half_extents, half_extents);
+	let delta0 = q0 - p0;
+	let d0_sq = delta0.length_squared();
+	if t_start == 0.0 && d0_sq <= r_touch * r_touch {
+		let box_min_half = half_extents.min_element().max(0.0);
+		let budget = (0.5 * r.min(box_min_half)).max(PhysicsConstants::LINEAR_SLOP);
+		let v_sq = v.length_squared();
+		if v_sq * (time_of_impact * time_of_impact) <= budget * budget {
+			return None;
+		}
+		let (pen0, normal_sb) = if d0_sq > 1e-12 {
+			let d = d0_sq.sqrt();
+			((r - d).max(0.0), delta0 / d)
+		} else {
+			let px = half_extents.x - p0.x.abs();
+			let py = half_extents.y - p0.y.abs();
+			let pz = half_extents.z - p0.z.abs();
+			let (min_d, n) = if px <= py && px <= pz {
+				(px, Vec3::new(if p0.x >= 0.0 { -1.0 } else { 1.0 }, 0.0, 0.0))
+			} else if py <= pz {
+				(py, Vec3::new(0.0, if p0.y >= 0.0 { -1.0 } else { 1.0 }, 0.0))
+			} else {
+				(pz, Vec3::new(0.0, 0.0, if p0.z >= 0.0 { -1.0 } else { 1.0 }))
+			};
+			(r + min_d, n)
+		};
+		let lin_closing = v.dot(normal_sb);
+		if lin_closing <= 1e-4 {
+			return None;
+		}
+		let room = (budget - pen0).max(0.0);
+		if lin_closing * time_of_impact <= room {
+			return None;
+		}
+		return Some((room / lin_closing).min(time_of_impact));
+	}
+
+	let exp = half_extents + Vec3::splat(r);
+	let mut t_enter = t_start;
+	let mut t_exit = t_limit;
+	let mut hit_axis = 0usize;
+	for axis in 0..3 {
+		let p = p0[axis];
+		let d = v[axis];
+		let e = exp[axis];
+		if d.abs() < 1e-12 {
+			if p.abs() > e {
+				return None;
+			}
+		} else {
+			let inv_d = d.recip();
+			let mut t0 = (-e - p) * inv_d;
+			let mut t1 = (e - p) * inv_d;
+			if t0 > t1 {
+				core::mem::swap(&mut t0, &mut t1);
+			}
+			if t0 > t_enter {
+				t_enter = t0;
+				hit_axis = axis;
+			}
+			if t1 < t_exit {
+				t_exit = t1;
+			}
+			if t_enter > t_exit {
+				return None;
+			}
+		}
+	}
+
+	if t_enter > t_start {
+		let p_hit = p0 + v * t_enter;
+		let (a1, a2) = match hit_axis {
+			0 => (1, 2),
+			1 => (0, 2),
+			_ => (0, 1),
+		};
+		if p_hit[a1].abs() <= half_extents[a1] && p_hit[a2].abs() <= half_extents[a2] {
+			let closing = v[hit_axis].abs();
+			if closing <= 1e-4 {
+				return None;
+			}
+			let touch_time = (t_enter + PhysicsConstants::LINEAR_SLOP / closing.max(1e-3)).min(delta_time);
+			return (touch_time < time_of_impact).then_some(touch_time);
+		}
+	}
+
+	let r_sq = r * r;
+	let mut best_t = t_limit;
+	let mut best_closing = 0.0_f32;
+	let mut found = false;
+
+	// 12 box edges: 4 parallel to each axis `axis`, at fixed `(a1 = ±h[a1], a2 = ±h[a2])`.
+	for axis in 0..3 {
+		let (a1, a2) = match axis {
+			0 => (1, 2),
+			1 => (0, 2),
+			_ => (0, 1),
+		};
+		let v1 = v[a1];
+		let v2 = v[a2];
+		let a_q = v1 * v1 + v2 * v2;
+		if a_q <= 1e-12 {
+			continue;
+		}
+		let ha = half_extents[axis];
+		for s1 in [-half_extents[a1], half_extents[a1]] {
+			let d1 = p0[a1] - s1;
+			for s2 in [-half_extents[a2], half_extents[a2]] {
+				let d2 = p0[a2] - s2;
+				let b_q = d1 * v1 + d2 * v2;
+				if b_q >= 0.0 {
+					continue;
+				}
+				let c_q = d1 * d1 + d2 * d2 - r_sq;
+				if c_q <= 0.0 {
+					continue;
+				}
+				let disc = b_q * b_q - a_q * c_q;
+				if disc < 0.0 {
+					continue;
+				}
+				let sqrt_disc = disc.sqrt();
+				let t = c_q / (-b_q + sqrt_disc);
+				if t < t_enter || t >= best_t {
+					continue;
+				}
+				let pa = p0[axis] + v[axis] * t;
+				if pa.abs() <= ha {
+					let closing = sqrt_disc / r.max(1e-6);
+					if closing > 1e-4 {
+						best_t = t;
+						best_closing = closing;
+						found = true;
+					}
+				}
+			}
+		}
+	}
+
+	// 8 box corners.
+	let v_len_sq = v.length_squared();
+	if v_len_sq > 1e-12 {
+		for sx in [-half_extents.x, half_extents.x] {
+			for sy in [-half_extents.y, half_extents.y] {
+				for sz in [-half_extents.z, half_extents.z] {
+					let corner = Vec3::new(sx, sy, sz);
+					let m = p0 - corner;
+					let b_q = m.dot(v);
+					if b_q >= 0.0 {
+						continue;
+					}
+					let c_q = m.length_squared() - r_sq;
+					if c_q <= 0.0 {
+						continue;
+					}
+					let disc = b_q * b_q - v_len_sq * c_q;
+					if disc < 0.0 {
+						continue;
+					}
+					let sqrt_disc = disc.sqrt();
+					let t = c_q / (-b_q + sqrt_disc);
+					if t < t_enter || t >= best_t {
+						continue;
+					}
+					let closing = sqrt_disc / r.max(1e-6);
+					if closing > 1e-4 {
+						best_t = t;
+						best_closing = closing;
+						found = true;
+					}
+				}
+			}
+		}
+	}
+
+	if found {
+		let touch_time = (best_t + PhysicsConstants::LINEAR_SLOP / best_closing.max(1e-3)).min(delta_time);
+		(touch_time < time_of_impact).then_some(touch_time)
+	} else {
+		None
+	}
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn sphere_capsule_toi(
+	c_s0: Vec3,
+	r_s: f32,
+	v_sphere: Vec3,
+	cap_pose: &Pose,
+	r_cap: f32,
+	cap_height: f32,
+	v_cap: Vec3,
+	t_start: f32,
+	t_limit: f32,
+	time_of_impact: f32,
+	delta_time: f32,
+) -> Option<f32> {
+	let inv_q = cap_pose.orientation.conjugate();
+	let p0 = inv_q * (c_s0 - cap_pose.position);
+	let v = inv_q * (v_sphere - v_cap);
+	let half_h = 0.5 * cap_height;
+	let r_sum = r_s + r_cap;
+	let r_touch = r_sum + 0.5 * PhysicsConstants::LINEAR_SLOP;
+
+	let q0 = Vec3::new(0.0, p0.y.clamp(-half_h, half_h), 0.0);
+	let delta0 = q0 - p0;
+	let d0_sq = delta0.length_squared();
+	if t_start == 0.0 && d0_sq <= r_touch * r_touch {
+		let budget = (0.5 * r_s.min(r_cap)).max(PhysicsConstants::LINEAR_SLOP);
+		let v_sq = v.length_squared();
+		if v_sq * (time_of_impact * time_of_impact) <= budget * budget {
+			return None;
+		}
+		let d_len = d0_sq.sqrt();
+		let normal_sc = if d_len > 1e-6 {
+			delta0 / d_len
+		} else {
+			try_normalize_vec3(v)?
+		};
+		let lin_closing = v.dot(normal_sc);
+		if lin_closing <= 1e-4 {
+			return None;
+		}
+		let pen0 = (r_sum - d_len).max(0.0);
+		let room = (budget - pen0).max(0.0);
+		if lin_closing * time_of_impact <= room {
+			return None;
+		}
+		return Some((room / lin_closing).min(time_of_impact));
+	}
+
+	let r_sq = r_sum * r_sum;
+	let mut best_t = t_limit;
+	let mut best_closing = 0.0_f32;
+	let mut found = false;
+
+	// Finite Y-axis cylinder of radius r_sum.
+	let a_xz = v.x * v.x + v.z * v.z;
+	if a_xz > 1e-12 {
+		let b_xz = p0.x * v.x + p0.z * v.z;
+		let c_xz = p0.x * p0.x + p0.z * p0.z - r_sq;
+		if b_xz < 0.0 && c_xz > 0.0 {
+			let disc = b_xz * b_xz - a_xz * c_xz;
+			if disc >= 0.0 {
+				let sqrt_disc = disc.sqrt();
+				let t = c_xz / (-b_xz + sqrt_disc);
+				if t >= t_start && t < best_t && (p0.y + v.y * t).abs() <= half_h {
+					let closing = sqrt_disc / r_sum.max(1e-6);
+					if closing > 1e-4 {
+						best_t = t;
+						best_closing = closing;
+						found = true;
+					}
+				}
+			}
+		}
+	}
+
+	// Endcap spheres at (0, ±half_h, 0).
+	let v_len_sq = v.length_squared();
+	if v_len_sq > 1e-12 {
+		for ey in [-half_h, half_h] {
+			let m = Vec3::new(p0.x, p0.y - ey, p0.z);
+			let b_q = m.dot(v);
+			if b_q >= 0.0 {
+				continue;
+			}
+			let c_q = m.length_squared() - r_sq;
+			if c_q <= 0.0 {
+				continue;
+			}
+			let disc = b_q * b_q - v_len_sq * c_q;
+			if disc < 0.0 {
+				continue;
+			}
+			let sqrt_disc = disc.sqrt();
+			let t = c_q / (-b_q + sqrt_disc);
+			if t >= t_start && t < best_t {
+				let closing = sqrt_disc / r_sum.max(1e-6);
+				if closing > 1e-4 {
+					best_t = t;
+					best_closing = closing;
+					found = true;
+				}
+			}
+		}
+	}
+
+	if found {
+		let touch_time = (best_t + PhysicsConstants::LINEAR_SLOP / best_closing.max(1e-3)).min(delta_time);
+		(touch_time < time_of_impact).then_some(touch_time)
+	} else {
+		None
+	}
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_ccd_update(
 	h: BodyHandle,
@@ -462,35 +832,24 @@ fn compute_ccd_update(
 		return None;
 	}
 
-	let eff_lin_a = effective_linear_velocity(body.motion, body.state.locked_axes);
-	let eff_ang_a = effective_angular_velocity(body.motion, body.state.locked_axes);
+	let eff_lin_a = effective_linear_velocity(body.motion.linear_velocity, body.state.locked_axes);
+	let eff_ang_a = effective_angular_velocity(body.motion.angular_velocity, body.state.locked_axes);
 	let lin_sq = eff_lin_a.length_squared();
 	let ang_sq = eff_ang_a.length_squared();
 	if lin_sq < 1e-8 && ang_sq < 1e-8 {
 		return None;
 	}
 
-	let lin_speed_a = lin_sq.sqrt();
-	let ang_speed_a = ang_sq.sqrt();
-	let local_aabb = body.collider.local_aabb;
-	let min_half = local_aabb.half_extents().min_element().max(1e-3);
+	let lin_speed_a = if lin_sq > 0.0 { lin_sq.sqrt() } else { 0.0 };
+	let ang_speed_a = if ang_sq > 0.0 { ang_sq.sqrt() } else { 0.0 };
+	let bound_r_a = body.collider.bounding_radius();
 	let rot_radius_a = if matches!(body.collider.shape, Shape::Sphere { .. }) {
 		0.0
 	} else {
-		local_aabb.min.abs().max(local_aabb.max.abs()).length()
+		bound_r_a
 	};
-	let eff_rot_radius_a = (rot_radius_a - min_half).max(0.0);
-	let motion_dist = (ang_speed_a * eff_rot_radius_a + lin_speed_a) * delta_time;
-	let min_motion = if body.state.ccd_motion_threshold > 0.0 {
-		body.state.ccd_motion_threshold
-	} else {
-		min_half * 0.75
-	};
-	if motion_dist < min_motion {
-		return None;
-	}
 
-	let current_aabb = local_aabb.transform_by_pose(body.pose);
+	let current_aabb = body.collider.world_aabb(body.pose);
 	let end_pose_a = Pose::new(
 		body.pose.position + eff_lin_a * delta_time,
 		integrate_quat_delta(body.pose.orientation, eff_ang_a * delta_time),
@@ -521,14 +880,15 @@ fn compute_ccd_update(
 	} else {
 		&single_a
 	};
+	let is_single_a = !matches!(body.collider.shape, Shape::Compound(_));
 	let mut comp_b_buf = Vec::new();
 
 	let mut time_of_impact = delta_time;
 	let mut has_collision = false;
 
-	let mut test_obstacle = |obstacle: BodyHandle| {
+	let mut test_obstacle = |obstacle: BodyHandle, cur_toi: f32| -> Option<f32> {
 		if obstacle == h {
-			return;
+			return None;
 		}
 		if let Some(jlist) = body_to_joints.get(h) {
 			for &jh in jlist {
@@ -539,15 +899,13 @@ fn compute_ccd_update(
 					&& ((j.common.body_a == h && j.common.body_b == obstacle)
 						|| (j.common.body_a == obstacle && j.common.body_b == h))
 				{
-					return;
+					return None;
 				}
 			}
 		}
-		let Some(obs) = storage.view(obstacle) else {
-			return;
-		};
+		let obs = storage.view(obstacle)?;
 		if obs.collider.is_trigger || !body.collider.filter.collides_with(obs.collider.filter) {
-			return;
+			return None;
 		}
 		if let Some(filter) = contact_filter {
 			let pair = BodyPairKey::new(h, obstacle);
@@ -557,8 +915,8 @@ fn compute_ccd_update(
 				body_b: pair.1,
 				pose_a: ca.pose,
 				pose_b: cb.pose,
-				motion_a: ca.motion,
-				motion_b: cb.motion,
+				motion_a: &ca.motion,
+				motion_b: &cb.motion,
 				material_a: ca.material,
 				material_b: cb.material,
 				collider_a: ca.collider,
@@ -567,7 +925,7 @@ fn compute_ccd_update(
 				state_b: cb.state,
 			};
 			if !filter.should_collide(&ctx) {
-				return;
+				return None;
 			}
 		}
 
@@ -575,26 +933,29 @@ fn compute_ccd_update(
 			(Vec3::ZERO, Vec3::ZERO)
 		} else {
 			(
-				effective_linear_velocity(obs.motion, obs.state.locked_axes),
-				effective_angular_velocity(obs.motion, obs.state.locked_axes),
+				effective_linear_velocity(obs.motion.linear_velocity, obs.state.locked_axes),
+				effective_angular_velocity(obs.motion.angular_velocity, obs.state.locked_axes),
 			)
 		};
 		let ang_speed_b = eff_ang_b.length();
 		let rel_lin = eff_lin_a - eff_lin_b;
 		let rel_lin_speed = rel_lin.length();
+		let is_single_b = !matches!(obs.collider.shape, Shape::Compound(_));
 
 		let check_convex_toi = |sa: &Shape,
 		                        lp_a: &Pose,
 		                        id_a: bool,
 		                        r_max_a: f32,
+		                        shape_r_a: f32,
 		                        sb: &Shape,
 		                        lp_b: &Pose,
 		                        r_max_b: f32,
+		                        shape_r_b: f32,
 		                        t_start: f32,
 		                        t_end: f32,
-		                        time_of_impact: f32|
+		                        cur_toi: f32|
 		 -> Option<f32> {
-			let t_limit = time_of_impact.min(t_end);
+			let t_limit = cur_toi.min(t_end);
 			if t_start >= t_limit {
 				return None;
 			}
@@ -602,11 +963,138 @@ fn compute_ccd_update(
 			if max_closing < 0.001 {
 				return None;
 			}
+
 			let id_b = is_identity_pose(lp_b);
+			let (c_a0, bs_r_a) = if id_a {
+				(body.pose.position, shape_r_a)
+			} else if ang_speed_a == 0.0 {
+				(body.pose.transform_point(lp_a.position), shape_r_a)
+			} else {
+				(body.pose.position, r_max_a)
+			};
+			let (c_b0, bs_r_b) = if id_b {
+				(obs.pose.position, shape_r_b)
+			} else if ang_speed_b == 0.0 {
+				(obs.pose.transform_point(lp_b.position), shape_r_b)
+			} else {
+				(obs.pose.position, r_max_b)
+			};
+
+			// Swept bounding-sphere pre-rejection (~12 flops) + sphere-entry start time advance.
+			let d0 = c_a0 - c_b0;
+			let r_sum_bound = bs_r_a + bs_r_b + 0.5 * PhysicsConstants::LINEAR_SLOP + 1e-4;
+			let r_sum_sq = r_sum_bound * r_sum_bound;
+			let dv_sq = rel_lin.length_squared();
+			let t_closest = if dv_sq > 1e-12 {
+				(-d0.dot(rel_lin) / dv_sq).clamp(t_start, t_limit)
+			} else {
+				t_start
+			};
+			if (d0 + rel_lin * t_closest).length_squared() > r_sum_sq {
+				return None;
+			}
+			let mut eff_t_start = t_start;
+			let d_at_start_sq = (d0 + rel_lin * t_start).length_squared();
+			if d_at_start_sq > r_sum_sq && dv_sq > 1e-12 {
+				let b_q = d0.dot(rel_lin);
+				let c_q = d0.length_squared() - r_sum_sq;
+				let disc = (b_q * b_q - dv_sq * c_q).max(0.0);
+				let t_enter = (-b_q - disc.sqrt()) / dv_sq;
+				if t_enter >= t_limit {
+					return None;
+				}
+				if t_enter > eff_t_start {
+					eff_t_start = t_enter;
+				}
+			}
+
+			let linear_a = id_a || ang_speed_a == 0.0;
+			let linear_b = id_b || ang_speed_b == 0.0;
+			match (sa, sb) {
+				(Shape::Sphere { radius: ra }, Shape::Sphere { radius: rb }) if linear_a && linear_b => {
+					return sphere_sphere_toi(c_a0, *ra, c_b0, *rb, rel_lin, eff_t_start, t_limit, cur_toi, delta_time);
+				}
+				(Shape::Sphere { radius: r }, Shape::Box { half_extents }) if linear_a && ang_speed_b == 0.0 => {
+					let box_pose = if id_b { *obs.pose } else { obs.pose.compose(lp_b) };
+					return sphere_box_toi(
+						c_a0,
+						*r,
+						eff_lin_a,
+						&box_pose,
+						*half_extents,
+						eff_lin_b,
+						eff_t_start,
+						t_limit,
+						cur_toi,
+						delta_time,
+					);
+				}
+				(Shape::Box { half_extents }, Shape::Sphere { radius: r }) if ang_speed_a == 0.0 && linear_b => {
+					let box_pose = if id_a { *body.pose } else { body.pose.compose(lp_a) };
+					return sphere_box_toi(
+						c_b0,
+						*r,
+						eff_lin_b,
+						&box_pose,
+						*half_extents,
+						eff_lin_a,
+						eff_t_start,
+						t_limit,
+						cur_toi,
+						delta_time,
+					);
+				}
+				(
+					Shape::Sphere { radius: r_s },
+					Shape::Capsule {
+						radius: r_cap,
+						height: cap_h,
+					},
+				) if linear_a && ang_speed_b == 0.0 => {
+					let cap_pose = if id_b { *obs.pose } else { obs.pose.compose(lp_b) };
+					return sphere_capsule_toi(
+						c_a0,
+						*r_s,
+						eff_lin_a,
+						&cap_pose,
+						*r_cap,
+						*cap_h,
+						eff_lin_b,
+						eff_t_start,
+						t_limit,
+						cur_toi,
+						delta_time,
+					);
+				}
+				(
+					Shape::Capsule {
+						radius: r_cap,
+						height: cap_h,
+					},
+					Shape::Sphere { radius: r_s },
+				) if ang_speed_a == 0.0 && linear_b => {
+					let cap_pose = if id_a { *body.pose } else { body.pose.compose(lp_a) };
+					return sphere_capsule_toi(
+						c_b0,
+						*r_s,
+						eff_lin_b,
+						&cap_pose,
+						*r_cap,
+						*cap_h,
+						eff_lin_a,
+						eff_t_start,
+						t_limit,
+						cur_toi,
+						delta_time,
+					);
+				}
+				_ => {}
+			}
+
 			let static_b = eff_lin_b.length_squared() == 0.0 && eff_ang_b.length_squared() == 0.0;
 			let static_pose_b = if id_b { *obs.pose } else { obs.pose.compose(lp_b) };
 			let no_ang_a = ang_speed_a == 0.0;
-			let mut current_time = t_start;
+			let mut current_time = eff_t_start;
 			let mut last_total_closing = max_closing;
 			const MAX_CCD_ITERS: usize = 64;
 			for iter in 0..MAX_CCD_ITERS {
@@ -632,7 +1120,7 @@ fn compute_ccd_update(
 				let (dist, p_a, p_b) = NarrowPhase::gjk_distance(sa, &cur_pose_a, sb, &cur_pose_b);
 				let target_slop = 0.5 * PhysicsConstants::LINEAR_SLOP;
 				if dist <= target_slop {
-					if iter == 0 && t_start == 0.0 {
+					if iter == 0 && current_time == 0.0 {
 						// Already touching at the start of the step. The discrete solver
 						// handles normal contact, but once a hit leaves large residual
 						// closing motion (e.g. an off-center corner impact that spins the
@@ -644,13 +1132,13 @@ fn compute_ccd_update(
 							rel_lin,
 							(dist, p_a, p_b),
 							max_closing,
-							time_of_impact,
+							cur_toi,
 						);
 					}
 					let touch_speed = last_total_closing.max(1e-3);
 					let touch_time =
 						(current_time + (dist + PhysicsConstants::LINEAR_SLOP) / touch_speed).min(delta_time);
-					return (touch_time < time_of_impact).then_some(touch_time);
+					return (touch_time < cur_toi).then_some(touch_time);
 				}
 
 				let normal = try_normalize_vec3(p_a - p_b)
@@ -681,12 +1169,24 @@ fn compute_ccd_update(
 			&single_b
 		};
 
+		let mut local_toi = cur_toi;
+		let mut local_hit = false;
+
 		for &(sa, ref lp_a) in sub_a {
 			if matches!(sa, Shape::StaticMesh(_) | Shape::Heightfield(_)) {
 				continue;
 			}
-			let r_max_a = rotational_max_radius(sa, lp_a);
 			let id_a = is_identity_pose(lp_a);
+			let shape_r_a = if is_single_a {
+				bound_r_a
+			} else {
+				compute_shape_bounding_radius(sa)
+			};
+			let r_max_a = if is_single_a && id_a {
+				rot_radius_a
+			} else {
+				rotational_max_radius(sa, lp_a)
+			};
 			for &(sb, ref lp_b) in sub_b {
 				match sb {
 					Shape::StaticMesh(_) | Shape::Heightfield(_) => {
@@ -697,12 +1197,6 @@ fn compute_ccd_update(
 						let obs_sub_pose = obs.pose.compose(lp_b);
 						let inv_obs_opt = obs_sub_pose.try_inverse();
 						let inv_obs = inv_obs_opt.unwrap_or(Pose::IDENTITY);
-						let mut qaabb = sweep_aabb.transform_by_pose(&inv_obs).expanded(Vec3::splat(1e-3));
-						if eff_lin_b.length_squared() > 1e-8 || ang_speed_b > 1e-4 {
-							let b_rad = rotational_max_radius(sb, lp_b);
-							let margin = (ang_speed_b * b_rad + eff_lin_b.length()) * delta_time;
-							qaabb = qaabb.expanded(Vec3::splat(margin));
-						}
 
 						let (center_world_0, r_bound, analytic_sphere_radius) = match sa {
 							Shape::Sphere { radius } if *radius > 1e-6 && (id_a || ang_speed_a <= 1e-6) => {
@@ -715,9 +1209,9 @@ fn compute_ccd_update(
 							}
 							_ => {
 								let r = if id_a {
-									shape_bounding_radius(sa)
+									shape_r_a
 								} else {
-									lp_a.position.length() + shape_bounding_radius(sa)
+									lp_a.position.length() + shape_r_a
 								};
 								(body.pose.position, r, None)
 							}
@@ -729,15 +1223,13 @@ fn compute_ccd_update(
 						let v_len_sq = v_local.length_squared();
 						let r_pad = r_bound + 0.5 * PhysicsConstants::LINEAR_SLOP + 1e-5;
 
-						let mut test_tri = |tri: &Triangle| {
+						let eval_tri = |tri: &Triangle, best_toi: f32| -> Option<f32> {
 							if use_slab {
-								if time_of_impact <= 0.0 {
-									return;
+								if best_toi <= 0.0 {
+									return None;
 								}
-								let dp = v_local * time_of_impact;
-								let Some(slab) = swept_sphere_tri_slab(p0_local, dp, r_pad, tri) else {
-									return;
-								};
+								let dp = v_local * best_toi;
+								let slab = swept_sphere_tri_slab(p0_local, dp, r_pad, tri)?;
 								if let Some(radius) = analytic_sphere_radius {
 									let sweep = SphereSweep {
 										p0: p0_local,
@@ -747,85 +1239,192 @@ fn compute_ccd_update(
 										radius,
 										delta_time,
 									};
-									if let Some(t) = sphere_triangle_toi(&sweep, tri, &slab, time_of_impact)
-										&& t < time_of_impact
-									{
-										time_of_impact = t;
-										has_collision = true;
-									}
+									sphere_triangle_toi(&sweep, tri, &slab, best_toi)
 								} else {
-									let t_start = slab.u_enter * time_of_impact;
-									let t_end = (slab.u_exit * time_of_impact + 1e-6).min(time_of_impact);
+									let t_start = slab.u_enter * best_toi;
+									let t_end = (slab.u_exit * best_toi + 1e-6).min(best_toi);
 									let tri_shape = Shape::Triangle(*tri);
-									if let Some(t) = check_convex_toi(
+									check_convex_toi(
 										sa,
 										lp_a,
 										id_a,
 										r_max_a,
+										shape_r_a,
 										&tri_shape,
 										lp_b,
 										0.0,
+										compute_shape_bounding_radius(&tri_shape),
 										t_start,
 										t_end,
-										time_of_impact,
-									) && t < time_of_impact
-									{
-										time_of_impact = t;
-										has_collision = true;
-									}
+										best_toi,
+									)
 								}
 							} else {
 								let tri_shape = Shape::Triangle(*tri);
+								let tri_r = compute_shape_bounding_radius(&tri_shape);
 								let r_max_b = if ang_speed_b < 1e-4 {
 									0.0
 								} else {
 									rotational_max_radius(&tri_shape, lp_b)
 								};
-								if let Some(t) = check_convex_toi(
+								check_convex_toi(
 									sa,
 									lp_a,
 									id_a,
 									r_max_a,
+									shape_r_a,
 									&tri_shape,
 									lp_b,
 									r_max_b,
+									tri_r,
 									0.0,
 									delta_time,
-									time_of_impact,
-								) && t < time_of_impact
-								{
-									time_of_impact = t;
-									has_collision = true;
-								}
+									best_toi,
+								)
 							}
 						};
 
+						let build_qaabb = || {
+							let mut qaabb = sweep_aabb.transform_by_pose(&inv_obs).expanded(Vec3::splat(1e-3));
+							if eff_lin_b.length_squared() > 1e-8 || ang_speed_b > 1e-4 {
+								let b_rad = rotational_max_radius(sb, lp_b);
+								let margin = (ang_speed_b * b_rad + eff_lin_b.length()) * delta_time;
+								qaabb = qaabb.expanded(Vec3::splat(margin));
+							}
+							qaabb
+						};
+
 						match sb {
-							Shape::StaticMesh(mesh) => mesh.query_triangles(&qaabb, &mut test_tri),
-							Shape::Heightfield(hf) => hf.query_triangles(&qaabb, &mut test_tri),
+							Shape::StaticMesh(mesh) => {
+								if use_slab && v_len_sq > 1e-12 {
+									mesh.query_ray_swept(
+										p0_local,
+										v_local,
+										Vec3::splat(r_pad),
+										local_toi,
+										|tri, best_t| {
+											if let Some(t) = eval_tri(tri, local_toi)
+												&& t < local_toi
+											{
+												local_toi = t;
+												local_hit = true;
+												*best_t = t;
+											}
+										},
+									);
+								} else {
+									let qaabb = build_qaabb();
+									mesh.query_triangles(&qaabb, |tri| {
+										if let Some(t) = eval_tri(tri, local_toi)
+											&& t < local_toi
+										{
+											local_toi = t;
+											local_hit = true;
+										}
+									});
+								}
+							}
+							Shape::Heightfield(hf) => {
+								let qaabb = build_qaabb();
+								hf.query_triangles(&qaabb, |tri| {
+									if let Some(t) = eval_tri(tri, local_toi)
+										&& t < local_toi
+									{
+										local_toi = t;
+										local_hit = true;
+									}
+								});
+							}
 							_ => {}
 						}
 					}
 					_ => {
-						let r_max_b = rotational_max_radius(sb, lp_b);
-						if let Some(t) =
-							check_convex_toi(sa, lp_a, id_a, r_max_a, sb, lp_b, r_max_b, 0.0, delta_time, time_of_impact)
-							&& t < time_of_impact
+						let shape_r_b = if is_single_b {
+							obs.collider.bounding_radius()
+						} else {
+							compute_shape_bounding_radius(sb)
+						};
+						let id_b = is_identity_pose(lp_b);
+						let r_max_b = if is_single_b && id_b {
+							if matches!(sb, Shape::Sphere { .. }) { 0.0 } else { shape_r_b }
+						} else {
+							rotational_max_radius(sb, lp_b)
+						};
+						if let Some(t) = check_convex_toi(
+							sa,
+							lp_a,
+							id_a,
+							r_max_a,
+							shape_r_a,
+							sb,
+							lp_b,
+							r_max_b,
+							shape_r_b,
+							0.0,
+							delta_time,
+							local_toi,
+						) && t < local_toi
 						{
-							time_of_impact = t;
-							has_collision = true;
+							local_toi = t;
+							local_hit = true;
 						}
 					}
 				}
 			}
 		}
+
+		local_hit.then_some(local_toi)
 	};
 
-	if !static_bvh.is_empty() {
-		static_bvh.query_aabb_4wide(&sweep_aabb, &mut test_obstacle);
-	}
-	if !dynamic_bvh.is_empty() {
-		dynamic_bvh.query_aabb_4wide(&sweep_aabb, &mut test_obstacle);
+	if lin_speed_a > 1e-6 {
+		let (sweep_origin, sweep_expand) = if ang_speed_a * delta_time * bound_r_a < 1e-5 {
+			(current_aabb.center(), current_aabb.half_extents() + Vec3::splat(1e-4))
+		} else {
+			(body.pose.position, Vec3::splat(bound_r_a + 1e-4))
+		};
+		if !static_bvh.is_empty() {
+			static_bvh.query_ray_swept(sweep_origin, eff_lin_a, sweep_expand, time_of_impact, |obs, best_t| {
+				if let Some(t) = test_obstacle(obs, time_of_impact)
+					&& t < time_of_impact
+				{
+					time_of_impact = t;
+					has_collision = true;
+					*best_t = t;
+				}
+			});
+		}
+		if !dynamic_bvh.is_empty() {
+			dynamic_bvh.query_ray_swept(sweep_origin, eff_lin_a, sweep_expand, time_of_impact, |obs, best_t| {
+				if let Some(t) = test_obstacle(obs, time_of_impact)
+					&& t < time_of_impact
+				{
+					time_of_impact = t;
+					has_collision = true;
+					*best_t = t;
+				}
+			});
+		}
+	} else {
+		if !static_bvh.is_empty() {
+			static_bvh.query_aabb_4wide(&sweep_aabb, |obs| {
+				if let Some(t) = test_obstacle(obs, time_of_impact)
+					&& t < time_of_impact
+				{
+					time_of_impact = t;
+					has_collision = true;
+				}
+			});
+		}
+		if !dynamic_bvh.is_empty() {
+			dynamic_bvh.query_aabb_4wide(&sweep_aabb, |obs| {
+				if let Some(t) = test_obstacle(obs, time_of_impact)
+					&& t < time_of_impact
+				{
+					time_of_impact = t;
+					has_collision = true;
+				}
+			});
+		}
 	}
 
 	if has_collision && time_of_impact < delta_time {
@@ -867,7 +1466,7 @@ pub(crate) fn collect_ccd_candidates(
 		let Some(d) = storage.dense_index(h) else {
 			continue;
 		};
-		if !passes_ccd_motion_threshold(&storage.states[d], &storage.motions[d], &storage.colliders[d], delta_time) {
+		if !passes_ccd_motion_threshold(&storage.states[d], &storage.motions_hot[d], &storage.colliders[d], delta_time) {
 			continue;
 		}
 		candidates.push((h, d));
@@ -889,6 +1488,7 @@ pub(crate) fn apply_ccd_pass_candidates(
 	thread_count: usize,
 	candidates: &[(BodyHandle, usize)],
 	updates: &mut Vec<CcdUpdate>,
+	update_chunks: &mut Vec<Vec<CcdUpdate>>,
 ) -> bool {
 	updates.clear();
 	if candidates.is_empty() {
@@ -899,30 +1499,32 @@ pub(crate) fn apply_ccd_pass_candidates(
 	#[cfg(feature = "parallel")]
 	if thread_count > 1 && candidates.len() >= CCD_PAR_THRESHOLD {
 		let chunk = candidates.len().div_ceil(thread_count * 2).clamp(4, 32);
-		let chunk_results: Vec<Vec<CcdUpdate>> = candidates
+		let num_chunks = candidates.len().div_ceil(chunk);
+		if update_chunks.len() < num_chunks {
+			update_chunks.resize_with(num_chunks, Vec::new);
+		}
+		candidates
 			.par_chunks(chunk)
-			.map(|slice| {
-				slice
-					.iter()
-					.filter_map(|&(h, d)| {
-						compute_ccd_update(
-							h,
-							d,
-							storage,
-							static_bvh,
-							dynamic_bvh,
-							joints,
-							body_to_joints,
-							acceleration_field,
-							delta_time,
-							contact_filter,
-						)
-					})
-					.collect()
-			})
-			.collect();
-		for vec in chunk_results {
-			updates.extend(vec);
+			.zip(update_chunks[..num_chunks].par_iter_mut())
+			.for_each(|(slice, local)| {
+				local.clear();
+				local.extend(slice.iter().filter_map(|&(h, d)| {
+					compute_ccd_update(
+						h,
+						d,
+						storage,
+						static_bvh,
+						dynamic_bvh,
+						joints,
+						body_to_joints,
+						acceleration_field,
+						delta_time,
+						contact_filter,
+					)
+				}));
+			});
+		for local in &mut update_chunks[..num_chunks] {
+			updates.append(local);
 		}
 	} else {
 		updates.extend(candidates.iter().filter_map(|&(h, d)| {
@@ -964,11 +1566,10 @@ pub(crate) fn apply_ccd_pass_candidates(
 		let d = up.dense;
 		storage.poses[d].position = up.new_pos;
 		storage.poses[d].orientation = up.new_orientation;
-		storage.motions[d].linear_velocity = up.new_vel;
+		storage.motions_hot[d].linear_velocity = up.new_vel;
 		storage.states[d].set_ccd_integrated(true);
 		storage.colliders[d].aabb_dirty = true;
-		let st = storage.states[d];
-		storage.masses[d].update_world_inertia(up.new_orientation, st.body_type, st.locked_axes);
+		storage.update_world_inertia(d);
 	}
 	true
 }

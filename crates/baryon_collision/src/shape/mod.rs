@@ -7,6 +7,7 @@ mod heightfield;
 mod mesh;
 mod primitive;
 
+pub use convex_hull::ConvexHullData;
 pub use heightfield::HeightfieldData;
 pub use mesh::StaticMeshData;
 
@@ -247,11 +248,8 @@ pub enum Shape {
 		/// Total height along local Y (meters).
 		height: f32,
 	},
-	/// Convex polyhedron defined by shared vertex slice.
-	ConvexHull {
-		/// Shared convex hull vertices in local space.
-		vertices: Arc<[Vec3]>,
-	},
+	/// Convex polyhedron with precomputed B-rep, SIMD SoA vertices, and CSR adjacency.
+	ConvexHull(Arc<ConvexHullData>),
 	/// Single triangle primitive.
 	Triangle(Triangle),
 	/// Shared static triangle mesh with SAH BVH acceleration.
@@ -263,12 +261,10 @@ pub enum Shape {
 }
 
 impl Shape {
-	/// Constructs a shared `ConvexHull` shape in O(1) from a `Vec<Vec3>`, slice, or `Arc<[Vec3]>`.
+	/// Constructs a shared `ConvexHull` shape with precomputed B-rep and SIMD data from a `Vec<Vec3>`, slice, or `Arc<[Vec3]>`.
 	#[must_use]
 	pub fn convex_hull(vertices: impl Into<Arc<[Vec3]>>) -> Self {
-		Self::ConvexHull {
-			vertices: vertices.into(),
-		}
+		Self::ConvexHull(Arc::new(ConvexHullData::new(vertices)))
 	}
 
 	/// Constructs a shared `Compound` shape in O(1) from a `Vec<CompoundChild>`, slice, or `Arc<[CompoundChild]>`.

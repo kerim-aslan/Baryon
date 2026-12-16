@@ -172,6 +172,7 @@ fn contact_impulse_event_triggers_impact_clustered_fracture() {
 		})
 		.unwrap();
 
+	world.set_contact_impulse_events_enabled(true);
 	let mut impact_hit = None;
 	for _ in 0..30 {
 		world.step(1.0 / 60.0);
@@ -325,6 +326,7 @@ fn fracture_body_joint_reattach_break_capacity_and_sleep_wake() {
 fn fracture_and_impulse_events_are_deterministic_t1_vs_t4() {
 	let run = |threads: usize| -> (Vec<[u32; 3]>, u32) {
 		let mut world = PhysicsWorld::new();
+		world.set_contact_impulse_events_enabled(true);
 		let mut s = *world.settings();
 		s.thread_count = threads;
 		world.set_settings(s);
@@ -414,6 +416,7 @@ fn run_bullet_vs_glass(bullet_speed: f32, fracture_threshold: f32) -> Option<usi
 		})
 		.unwrap();
 
+	world.set_contact_impulse_events_enabled(true);
 	let mut hit_event = None;
 	for _ in 0..120 {
 		world.step(1.0 / 60.0);

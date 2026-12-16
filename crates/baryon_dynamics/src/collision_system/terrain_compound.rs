@@ -19,15 +19,15 @@ fn compute_tight_local_query_aabb(local_conv: &Aabb, pose_conv: &Pose, pose_targ
 }
 
 #[inline]
-fn compute_local_bounding_sphere(body_conv: BodyView<'_>, pose_target: &Pose) -> (Vec3, f32) {
+fn compute_local_bounding_sphere(shape: &Shape, local_aabb: &Aabb, pose_conv: &Pose, pose_target: &Pose) -> (Vec3, f32) {
 	let inv_rot = pose_target.orientation.conjugate();
-	match body_conv.collider.shape {
-		Shape::Sphere { radius } => (inv_rot * (body_conv.pose.position - pose_target.position), radius),
+	match shape {
+		Shape::Sphere { radius } => (inv_rot * (pose_conv.position - pose_target.position), *radius),
 		_ => {
-			let center_world = body_conv.pose.transform_point(body_conv.collider.local_aabb.center());
+			let center_world = pose_conv.transform_point(local_aabb.center());
 			(
 				inv_rot * (center_world - pose_target.position),
-				body_conv.collider.local_aabb.half_extents().length(),
+				local_aabb.half_extents().length(),
 			)
 		}
 	}
@@ -193,7 +193,7 @@ fn prepare_triangle_manifold(
 fn accumulate_sphere_triangle_contact(
 	h_conv: BodyHandle,
 	h_tri_owner: BodyHandle,
-	body_conv: BodyView<'_>,
+	pose_conv: &Pose,
 	pose_tri_owner: &Pose,
 	is_trigger: bool,
 	sphere_center_local: Vec3,
@@ -238,7 +238,7 @@ fn accumulate_sphere_triangle_contact(
 	let mut contact_pen = raw_penetration;
 	if current_normal.dot(raw_normal) < 0.999 {
 		let v0_w = pose_tri_owner.transform_point(tri.v0);
-		let pole = body_conv.pose.position - current_normal * radius;
+		let pole = pose_conv.position - current_normal * radius;
 		let plane_pen = (v0_w - pole).dot(current_normal);
 		if plane_pen > 0.0 {
 			contact_world_pt = pole + current_normal * (plane_pen * 0.5);
@@ -256,7 +256,7 @@ fn accumulate_sphere_triangle_contact(
 		contact_world_pt,
 		current_normal,
 		contact_pen,
-		body_conv.pose,
+		pose_conv,
 		pose_tri_owner,
 		1,
 	));
@@ -266,7 +266,8 @@ fn accumulate_sphere_triangle_contact(
 fn accumulate_triangle_contact(
 	h_conv: BodyHandle,
 	h_tri_owner: BodyHandle,
-	body_conv: BodyView<'_>,
+	shape_conv: &Shape,
+	pose_conv: &Pose,
 	pose_tri_owner: &Pose,
 	is_trigger: bool,
 	center_local: Vec3,
@@ -288,16 +289,10 @@ fn accumulate_triangle_contact(
 	}
 
 	let tri_shape = Shape::Triangle(*tri);
-	let Some(simplex) = NarrowPhase::gjk(&body_conv.collider.shape, body_conv.pose, &tri_shape, pose_tri_owner) else {
+	let Some(simplex) = NarrowPhase::gjk(shape_conv, pose_conv, &tri_shape, pose_tri_owner) else {
 		return;
 	};
-	let info = NarrowPhase::epa(
-		&simplex,
-		&body_conv.collider.shape,
-		body_conv.pose,
-		&tri_shape,
-		pose_tri_owner,
-	);
+	let info = NarrowPhase::epa(&simplex, shape_conv, pose_conv, &tri_shape, pose_tri_owner);
 	if !info.has_collision {
 		return;
 	}
@@ -311,7 +306,7 @@ fn accumulate_triangle_contact(
 	let mut contact_pen = info.penetration;
 	if current_normal.dot(raw_normal) < 0.999 {
 		let v0_w = pose_tri_owner.transform_point(tri.v0);
-		let pole = body_conv.collider.shape.support_point(body_conv.pose, -current_normal);
+		let pole = shape_conv.support_point(pose_conv, -current_normal);
 		let plane_pen = (v0_w - pole).dot(current_normal);
 		if plane_pen > 0.0 {
 			contact_world_pt = pole + current_normal * (plane_pen * 0.5);
@@ -328,8 +323,8 @@ fn accumulate_triangle_contact(
 
 	NarrowPhase::build_clipped_manifold(
 		ClippedManifoldQuery {
-			shape_a: &body_conv.collider.shape,
-			pose_a: body_conv.pose,
+			shape_a: shape_conv,
+			pose_a: pose_conv,
 			shape_b: &tri_shape,
 			pose_b: pose_tri_owner,
 			normal_b_to_a: current_normal,
@@ -344,7 +339,8 @@ fn accumulate_triangle_contact(
 fn accumulate_capsule_triangle_contact(
 	h_conv: BodyHandle,
 	h_tri_owner: BodyHandle,
-	body_conv: BodyView<'_>,
+	shape_conv: &Shape,
+	pose_conv: &Pose,
 	pose_tri_owner: &Pose,
 	is_trigger: bool,
 	p0_local: Vec3,
@@ -384,7 +380,8 @@ fn accumulate_capsule_triangle_contact(
 		accumulate_triangle_contact(
 			h_conv,
 			h_tri_owner,
-			body_conv,
+			shape_conv,
+			pose_conv,
 			pose_tri_owner,
 			is_trigger,
 			center_local,
@@ -423,8 +420,8 @@ fn accumulate_capsule_triangle_contact(
 	if current_normal.dot(raw_normal) < 0.999 {
 		let v0_w = pose_tri_owner.transform_point(tri.v0);
 		let half_h = seg_len * 0.5;
-		let axis_world = body_conv.pose.orientation * Vec3::Y;
-		let pole = body_conv.pose.position
+		let axis_world = pose_conv.orientation * Vec3::Y;
+		let pole = pose_conv.position
 			+ axis_world * (if axis_world.dot(-current_normal) >= 0.0 { half_h } else { -half_h })
 			- current_normal * radius;
 		let plane_pen = (v0_w - pole).dot(current_normal);
@@ -444,7 +441,7 @@ fn accumulate_capsule_triangle_contact(
 		contact_world_pt,
 		current_normal,
 		contact_pen,
-		body_conv.pose,
+		pose_conv,
 		pose_tri_owner,
 		1,
 	));
@@ -470,7 +467,7 @@ fn accumulate_capsule_triangle_contact(
 					wpt_ep,
 					n_ep,
 					pen_ep,
-					body_conv.pose,
+					pose_conv,
 					pose_tri_owner,
 					(ep_idx as u64) + 2,
 				));
@@ -479,11 +476,48 @@ fn accumulate_capsule_triangle_contact(
 	}
 }
 
+#[inline]
+fn deferred_edge_test(
+	raw_pen: f32,
+	len_sq: f32,
+	center_sum: f32,
+	best_pen: &mut f32,
+	best_is_face: &mut bool,
+	best_axis_local: &mut Vec3,
+	axis_raw: Vec3,
+) -> bool {
+	const TOUCH_EPS: f32 = 1e-5;
+	if raw_pen < 0.0 && raw_pen * raw_pen > (TOUCH_EPS * TOUCH_EPS) * len_sq {
+		return false;
+	}
+	if raw_pen >= 0.0 {
+		let target = if *best_is_face {
+			(*best_pen - 1e-4) / 1.005
+		} else {
+			*best_pen - 1e-5
+		};
+		if target <= 0.0 || raw_pen * raw_pen >= (target * target) * len_sq {
+			return true;
+		}
+	}
+	let inv_len = len_sq.sqrt().recip();
+	let pen = raw_pen * inv_len;
+	let thresh = if *best_is_face { pen * 1.005 + 1e-4 } else { pen + 1e-5 };
+	if thresh < *best_pen {
+		*best_pen = pen;
+		*best_is_face = false;
+		let u = axis_raw * inv_len;
+		*best_axis_local = if center_sum > 0.0 { -u } else { u };
+	}
+	true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn accumulate_box_triangle_contact(
 	h_conv: BodyHandle,
 	h_tri_owner: BodyHandle,
-	body_conv: BodyView<'_>,
+	shape_conv: &Shape,
+	pose_conv: &Pose,
 	pose_tri_owner: &Pose,
 	is_trigger: bool,
 	center_local: Vec3,
@@ -563,7 +597,7 @@ fn accumulate_box_triangle_contact(
 		}
 	}
 
-	// 3. Nine edge cross-product axes: tri_edge x box_axis.
+	// 3. Nine edge cross-product axes: tri_edge x box_axis (sqrt deferred until surviving bound check).
 	let edges = [b - a, c - b, a - c];
 	for e in edges {
 		// e x X = (0, e.z, -e.y)
@@ -576,17 +610,16 @@ fn accumulate_box_triangle_contact(
 			let tmax = pa.max(pb).max(pc);
 			let r = half_extents.y * e.z.abs() + half_extents.z * e.y.abs();
 			let raw_pen = (r - tmin).min(tmax + r);
-			let inv_len = len_sq_x.sqrt().recip();
-			let pen = raw_pen * inv_len;
-			if pen < -TOUCH_EPS {
+			if !deferred_edge_test(
+				raw_pen,
+				len_sq_x,
+				tmin + tmax,
+				&mut best_pen,
+				&mut best_is_face,
+				&mut best_axis_local,
+				Vec3::new(0.0, e.z, -e.y),
+			) {
 				return;
-			}
-			let thresh = if best_is_face { pen * 1.005 + 1e-4 } else { pen + 1e-5 };
-			if thresh < best_pen {
-				best_pen = pen;
-				best_is_face = false;
-				let u = Vec3::new(0.0, e.z * inv_len, -e.y * inv_len);
-				best_axis_local = if (tmin + tmax) > 0.0 { -u } else { u };
 			}
 		}
 
@@ -600,17 +633,16 @@ fn accumulate_box_triangle_contact(
 			let tmax = pa.max(pb).max(pc);
 			let r = half_extents.x * e.z.abs() + half_extents.z * e.x.abs();
 			let raw_pen = (r - tmin).min(tmax + r);
-			let inv_len = len_sq_y.sqrt().recip();
-			let pen = raw_pen * inv_len;
-			if pen < -TOUCH_EPS {
+			if !deferred_edge_test(
+				raw_pen,
+				len_sq_y,
+				tmin + tmax,
+				&mut best_pen,
+				&mut best_is_face,
+				&mut best_axis_local,
+				Vec3::new(-e.z, 0.0, e.x),
+			) {
 				return;
-			}
-			let thresh = if best_is_face { pen * 1.005 + 1e-4 } else { pen + 1e-5 };
-			if thresh < best_pen {
-				best_pen = pen;
-				best_is_face = false;
-				let u = Vec3::new(-e.z * inv_len, 0.0, e.x * inv_len);
-				best_axis_local = if (tmin + tmax) > 0.0 { -u } else { u };
 			}
 		}
 
@@ -624,29 +656,28 @@ fn accumulate_box_triangle_contact(
 			let tmax = pa.max(pb).max(pc);
 			let r = half_extents.x * e.y.abs() + half_extents.y * e.x.abs();
 			let raw_pen = (r - tmin).min(tmax + r);
-			let inv_len = len_sq_z.sqrt().recip();
-			let pen = raw_pen * inv_len;
-			if pen < -TOUCH_EPS {
+			if !deferred_edge_test(
+				raw_pen,
+				len_sq_z,
+				tmin + tmax,
+				&mut best_pen,
+				&mut best_is_face,
+				&mut best_axis_local,
+				Vec3::new(e.y, -e.x, 0.0),
+			) {
 				return;
-			}
-			let thresh = if best_is_face { pen * 1.005 + 1e-4 } else { pen + 1e-5 };
-			if thresh < best_pen {
-				best_pen = pen;
-				best_is_face = false;
-				let u = Vec3::new(e.y * inv_len, -e.x * inv_len, 0.0);
-				best_axis_local = if (tmin + tmax) > 0.0 { -u } else { u };
 			}
 		}
 	}
 	best_pen = best_pen.max(0.0);
 
-	let raw_normal = body_conv.pose.orientation * best_axis_local;
+	let raw_normal = pose_conv.orientation * best_axis_local;
 	let support_local = Vec3::new(
 		if best_axis_local.x > 0.0 { -half_extents.x } else { half_extents.x },
 		if best_axis_local.y > 0.0 { -half_extents.y } else { half_extents.y },
 		if best_axis_local.z > 0.0 { -half_extents.z } else { half_extents.z },
 	);
-	let raw_pole = body_conv.pose.transform_point(support_local);
+	let raw_pole = pose_conv.transform_point(support_local);
 	let mut contact_world_pt = raw_pole + raw_normal * (best_pen * 0.5);
 	let mut contact_pen = best_pen;
 
@@ -654,7 +685,7 @@ fn accumulate_box_triangle_contact(
 		NarrowPhase::filter_triangle_contact_normal(tri, pose_tri_owner, active_edges, contact_world_pt, raw_normal);
 	if current_normal.dot(raw_normal) < 0.999 {
 		let v0_w = pose_tri_owner.transform_point(tri.v0);
-		let pole = body_conv.collider.shape.support_point(body_conv.pose, -current_normal);
+		let pole = shape_conv.support_point(pose_conv, -current_normal);
 		let plane_pen = (v0_w - pole).dot(current_normal);
 		if plane_pen > 0.0 {
 			contact_world_pt = pole + current_normal * (plane_pen * 0.5);
@@ -672,8 +703,8 @@ fn accumulate_box_triangle_contact(
 	let tri_shape = Shape::Triangle(*tri);
 	NarrowPhase::build_clipped_manifold(
 		ClippedManifoldQuery {
-			shape_a: &body_conv.collider.shape,
-			pose_a: body_conv.pose,
+			shape_a: shape_conv,
+			pose_a: pose_conv,
 			shape_b: &tri_shape,
 			pose_b: pose_tri_owner,
 			normal_b_to_a: current_normal,
@@ -682,6 +713,112 @@ fn accumulate_box_triangle_contact(
 		},
 		manifold,
 	);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_convex_vs_terrain_query(
+	h_conv: BodyHandle,
+	h_tri_owner: BodyHandle,
+	shape_conv: &Shape,
+	local_aabb_conv: &Aabb,
+	pose_conv: &Pose,
+	pose_tri_owner: &Pose,
+	is_trigger: bool,
+	query_aabb: &Aabb,
+	query_fn: impl FnOnce(&Aabb, &mut dyn FnMut(&Triangle, u8)),
+	slot: &mut PairContactSlot,
+) {
+	let (center_local, bound_radius) = compute_local_bounding_sphere(shape_conv, local_aabb_conv, pose_conv, pose_tri_owner);
+	match *shape_conv {
+		Shape::Sphere { radius } => {
+			let mut cb = |tri: &Triangle, active_edges: u8| {
+				accumulate_sphere_triangle_contact(
+					h_conv,
+					h_tri_owner,
+					pose_conv,
+					pose_tri_owner,
+					is_trigger,
+					center_local,
+					radius,
+					tri,
+					active_edges,
+					slot,
+				);
+			};
+			query_fn(query_aabb, &mut cb);
+		}
+		Shape::Capsule { radius, height } => {
+			let inv_t_rot = pose_tri_owner.orientation.conjugate();
+			let axis_world = pose_conv.orientation * Vec3::Y;
+			let half_axis = axis_world * (height * 0.5);
+			let p0_local = inv_t_rot * ((pose_conv.position - half_axis) - pose_tri_owner.position);
+			let p1_local = inv_t_rot * ((pose_conv.position + half_axis) - pose_tri_owner.position);
+			let radius_sq = bound_radius * bound_radius;
+			let mut cb = |tri: &Triangle, active_edges: u8| {
+				accumulate_capsule_triangle_contact(
+					h_conv,
+					h_tri_owner,
+					shape_conv,
+					pose_conv,
+					pose_tri_owner,
+					is_trigger,
+					p0_local,
+					p1_local,
+					center_local,
+					radius_sq,
+					radius,
+					tri,
+					active_edges,
+					slot,
+				);
+			};
+			query_fn(query_aabb, &mut cb);
+		}
+		Shape::Box { half_extents } => {
+			let inv_box_rot = pose_conv.orientation.conjugate();
+			let t_to_box_rot = inv_box_rot * pose_tri_owner.orientation;
+			let t_to_box_pos = inv_box_rot * (pose_tri_owner.position - pose_conv.position);
+			let radius_sq = bound_radius * bound_radius;
+			let mut cb = |tri: &Triangle, active_edges: u8| {
+				accumulate_box_triangle_contact(
+					h_conv,
+					h_tri_owner,
+					shape_conv,
+					pose_conv,
+					pose_tri_owner,
+					is_trigger,
+					center_local,
+					radius_sq,
+					half_extents,
+					t_to_box_rot,
+					t_to_box_pos,
+					tri,
+					active_edges,
+					slot,
+				);
+			};
+			query_fn(query_aabb, &mut cb);
+		}
+		_ => {
+			let radius_sq = bound_radius * bound_radius;
+			let mut cb = |tri: &Triangle, active_edges: u8| {
+				accumulate_triangle_contact(
+					h_conv,
+					h_tri_owner,
+					shape_conv,
+					pose_conv,
+					pose_tri_owner,
+					is_trigger,
+					center_local,
+					radius_sq,
+					tri,
+					active_edges,
+					slot,
+				);
+			};
+			query_fn(query_aabb, &mut cb);
+		}
+	}
 }
 
 pub(super) fn process_mesh_collision<M: ManifoldLookup>(
@@ -703,91 +840,18 @@ pub(super) fn process_mesh_collision<M: ManifoldLookup>(
 	let query_aabb =
 		compute_tight_local_query_aabb(&body_conv.collider.local_aabb, body_conv.pose, body_mesh.pose, 0.01);
 	let is_trigger = body_conv.collider.is_trigger || body_mesh.collider.is_trigger;
-	let (center_local, bound_radius) = compute_local_bounding_sphere(body_conv, body_mesh.pose);
-
-	match body_conv.collider.shape {
-		Shape::Sphere { radius } => {
-			mesh.query_triangles_with_edges(&query_aabb, |tri, active_edges| {
-				accumulate_sphere_triangle_contact(
-					h_conv,
-					h_mesh,
-					body_conv,
-					body_mesh.pose,
-					is_trigger,
-					center_local,
-					radius,
-					tri,
-					active_edges,
-					slot,
-				);
-			});
-		}
-		Shape::Capsule { radius, height } => {
-			let inv_mesh_rot = body_mesh.pose.orientation.conjugate();
-			let axis_world = body_conv.pose.orientation * Vec3::Y;
-			let half_axis = axis_world * (height * 0.5);
-			let p0_local = inv_mesh_rot * ((body_conv.pose.position - half_axis) - body_mesh.pose.position);
-			let p1_local = inv_mesh_rot * ((body_conv.pose.position + half_axis) - body_mesh.pose.position);
-			let radius_sq = bound_radius * bound_radius;
-			mesh.query_triangles_with_edges(&query_aabb, |tri, active_edges| {
-				accumulate_capsule_triangle_contact(
-					h_conv,
-					h_mesh,
-					body_conv,
-					body_mesh.pose,
-					is_trigger,
-					p0_local,
-					p1_local,
-					center_local,
-					radius_sq,
-					radius,
-					tri,
-					active_edges,
-					slot,
-				);
-			});
-		}
-		Shape::Box { half_extents } => {
-			let inv_box_rot = body_conv.pose.orientation.conjugate();
-			let mesh_to_box_rot = inv_box_rot * body_mesh.pose.orientation;
-			let mesh_to_box_pos = inv_box_rot * (body_mesh.pose.position - body_conv.pose.position);
-			let radius_sq = bound_radius * bound_radius;
-			mesh.query_triangles_with_edges(&query_aabb, |tri, active_edges| {
-				accumulate_box_triangle_contact(
-					h_conv,
-					h_mesh,
-					body_conv,
-					body_mesh.pose,
-					is_trigger,
-					center_local,
-					radius_sq,
-					half_extents,
-					mesh_to_box_rot,
-					mesh_to_box_pos,
-					tri,
-					active_edges,
-					slot,
-				);
-			});
-		}
-		_ => {
-			let radius_sq = bound_radius * bound_radius;
-			mesh.query_triangles_with_edges(&query_aabb, |tri, active_edges| {
-				accumulate_triangle_contact(
-					h_conv,
-					h_mesh,
-					body_conv,
-					body_mesh.pose,
-					is_trigger,
-					center_local,
-					radius_sq,
-					tri,
-					active_edges,
-					slot,
-				);
-			});
-		}
-	}
+	dispatch_convex_vs_terrain_query(
+		h_conv,
+		h_mesh,
+		&body_conv.collider.shape,
+		&body_conv.collider.local_aabb,
+		body_conv.pose,
+		body_mesh.pose,
+		is_trigger,
+		&query_aabb,
+		|q, cb| mesh.query_triangles_with_edges(q, cb),
+		slot,
+	);
 
 	if let (Some(manifold), Some(old)) = (&mut slot.manifold, old_manifolds.get_manifold(&pair)) {
 		manifold.inherit_impulses(old, PhysicsConstants::CONTACT_POINT_MATCH_RADIUS_SQ);
@@ -812,107 +876,120 @@ pub(super) fn process_heightfield_collision<M: ManifoldLookup>(
 	};
 	let query_aabb = compute_tight_local_query_aabb(&body_conv.collider.local_aabb, body_conv.pose, body_hf.pose, 0.01);
 	let is_trigger = body_conv.collider.is_trigger || body_hf.collider.is_trigger;
-	let (center_local, bound_radius) = compute_local_bounding_sphere(body_conv, body_hf.pose);
-
-	match body_conv.collider.shape {
-		Shape::Sphere { radius } => {
-			hf.query_triangles_with_edges(&query_aabb, |tri, active_edges| {
-				accumulate_sphere_triangle_contact(
-					h_conv,
-					h_hf,
-					body_conv,
-					body_hf.pose,
-					is_trigger,
-					center_local,
-					radius,
-					tri,
-					active_edges,
-					slot,
-				);
-			});
-		}
-		Shape::Capsule { radius, height } => {
-			let inv_hf_rot = body_hf.pose.orientation.conjugate();
-			let axis_world = body_conv.pose.orientation * Vec3::Y;
-			let half_axis = axis_world * (height * 0.5);
-			let p0_local = inv_hf_rot * ((body_conv.pose.position - half_axis) - body_hf.pose.position);
-			let p1_local = inv_hf_rot * ((body_conv.pose.position + half_axis) - body_hf.pose.position);
-			let radius_sq = bound_radius * bound_radius;
-			hf.query_triangles_with_edges(&query_aabb, |tri, active_edges| {
-				accumulate_capsule_triangle_contact(
-					h_conv,
-					h_hf,
-					body_conv,
-					body_hf.pose,
-					is_trigger,
-					p0_local,
-					p1_local,
-					center_local,
-					radius_sq,
-					radius,
-					tri,
-					active_edges,
-					slot,
-				);
-			});
-		}
-		Shape::Box { half_extents } => {
-			let inv_box_rot = body_conv.pose.orientation.conjugate();
-			let hf_to_box_rot = inv_box_rot * body_hf.pose.orientation;
-			let hf_to_box_pos = inv_box_rot * (body_hf.pose.position - body_conv.pose.position);
-			let radius_sq = bound_radius * bound_radius;
-			hf.query_triangles_with_edges(&query_aabb, |tri, active_edges| {
-				accumulate_box_triangle_contact(
-					h_conv,
-					h_hf,
-					body_conv,
-					body_hf.pose,
-					is_trigger,
-					center_local,
-					radius_sq,
-					half_extents,
-					hf_to_box_rot,
-					hf_to_box_pos,
-					tri,
-					active_edges,
-					slot,
-				);
-			});
-		}
-		_ => {
-			let radius_sq = bound_radius * bound_radius;
-			hf.query_triangles_with_edges(&query_aabb, |tri, active_edges| {
-				accumulate_triangle_contact(
-					h_conv,
-					h_hf,
-					body_conv,
-					body_hf.pose,
-					is_trigger,
-					center_local,
-					radius_sq,
-					tri,
-					active_edges,
-					slot,
-				);
-			});
-		}
-	}
+	dispatch_convex_vs_terrain_query(
+		h_conv,
+		h_hf,
+		&body_conv.collider.shape,
+		&body_conv.collider.local_aabb,
+		body_conv.pose,
+		body_hf.pose,
+		is_trigger,
+		&query_aabb,
+		|q, cb| hf.query_triangles_with_edges(q, cb),
+		slot,
+	);
 
 	if let (Some(manifold), Some(old)) = (&mut slot.manifold, old_manifolds.get_manifold(&pair)) {
 		manifold.inherit_impulses(old, PhysicsConstants::CONTACT_POINT_MATCH_RADIUS_SQ);
 	}
 }
 
-fn flatten_compound<'a>(shape: &'a Shape, pose: Pose, out: &mut Vec<(&'a Shape, Pose)>) {
+const COMPOUND_SUB_STACK_CAP: usize = 32;
+const COMPOUND_CONTACT_STACK_CAP: usize = 32;
+
+struct CompoundSubList<'a> {
+	stack: [(&'a Shape, Pose, Aabb, Aabb); COMPOUND_SUB_STACK_CAP],
+	len: usize,
+	overflow: Option<Vec<(&'a Shape, Pose, Aabb, Aabb)>>,
+}
+
+impl<'a> CompoundSubList<'a> {
+	fn new(dummy_shape: &'a Shape) -> Self {
+		Self {
+			stack: [(dummy_shape, Pose::IDENTITY, Aabb::ZERO, Aabb::ZERO); COMPOUND_SUB_STACK_CAP],
+			len: 0,
+			overflow: None,
+		}
+	}
+
+	fn push(&mut self, item: (&'a Shape, Pose, Aabb, Aabb)) {
+		if let Some(ref mut v) = self.overflow {
+			v.push(item);
+		} else if self.len < COMPOUND_SUB_STACK_CAP {
+			self.stack[self.len] = item;
+			self.len += 1;
+		} else {
+			let mut v = Vec::with_capacity(COMPOUND_SUB_STACK_CAP * 2);
+			v.extend_from_slice(&self.stack);
+			v.push(item);
+			self.overflow = Some(v);
+		}
+	}
+
+	fn as_slice(&self) -> &[(&'a Shape, Pose, Aabb, Aabb)] {
+		if let Some(ref v) = self.overflow {
+			v.as_slice()
+		} else {
+			&self.stack[..self.len]
+		}
+	}
+}
+
+struct CompoundContactList {
+	stack: [ContactPoint; COMPOUND_CONTACT_STACK_CAP],
+	len: usize,
+	overflow: Option<Vec<ContactPoint>>,
+}
+
+impl CompoundContactList {
+	fn new() -> Self {
+		Self {
+			stack: [ContactPoint::default(); COMPOUND_CONTACT_STACK_CAP],
+			len: 0,
+			overflow: None,
+		}
+	}
+
+	fn push(&mut self, cp: ContactPoint) {
+		if let Some(ref mut v) = self.overflow {
+			v.push(cp);
+		} else if self.len < COMPOUND_CONTACT_STACK_CAP {
+			self.stack[self.len] = cp;
+			self.len += 1;
+		} else {
+			let mut v = Vec::with_capacity(COMPOUND_CONTACT_STACK_CAP * 2);
+			v.extend_from_slice(&self.stack);
+			v.push(cp);
+			self.overflow = Some(v);
+		}
+	}
+
+	fn is_empty(&self) -> bool {
+		self.len == 0 && self.overflow.as_ref().is_none_or(Vec::is_empty)
+	}
+
+	fn as_slice(&self) -> &[ContactPoint] {
+		if let Some(ref v) = self.overflow {
+			v.as_slice()
+		} else {
+			&self.stack[..self.len]
+		}
+	}
+}
+
+fn flatten_compound<'a>(shape: &'a Shape, pose: Pose, out: &mut CompoundSubList<'a>) {
 	if let Shape::Compound(children) = shape {
 		for c in children.iter() {
 			flatten_compound(&c.shape, pose.compose(&c.local_pose), out);
 		}
 	} else {
-		out.push((shape, pose));
+		let local_aabb = shape.compute_local_aabb();
+		let world_aabb = local_aabb.transform_by_pose(&pose);
+		out.push((shape, pose, local_aabb, world_aabb));
 	}
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) fn process_compound_collision<M: ManifoldLookup>(
 	pair: BodyPairKey,
 	body_a: BodyView<'_>,
@@ -920,26 +997,27 @@ pub(super) fn process_compound_collision<M: ManifoldLookup>(
 	old_manifolds: &M,
 	slot: &mut PairContactSlot,
 ) {
-	let mut sub_a: Vec<(&Shape, Pose)> = Vec::with_capacity(8);
-	flatten_compound(&body_a.collider.shape, *body_a.pose, &mut sub_a);
+	let mut list_a = CompoundSubList::new(&body_a.collider.shape);
+	flatten_compound(&body_a.collider.shape, *body_a.pose, &mut list_a);
 
-	let mut sub_b: Vec<(&Shape, Pose)> = Vec::with_capacity(8);
-	flatten_compound(&body_b.collider.shape, *body_b.pose, &mut sub_b);
+	let mut list_b = CompoundSubList::new(&body_b.collider.shape);
+	flatten_compound(&body_b.collider.shape, *body_b.pose, &mut list_b);
 
+	let sub_a = list_a.as_slice();
+	let sub_b = list_b.as_slice();
 	if sub_a.is_empty() || sub_b.is_empty() {
 		return;
 	}
 
-	let mut accumulated: Vec<ContactPoint> = Vec::with_capacity(16);
+	let mut accumulated = CompoundContactList::new();
 	let mut best_normal = Vec3::ZERO;
 	let mut max_pen = -1.0_f32;
 	let mut has_any = false;
+	let is_trigger = body_a.collider.is_trigger || body_b.collider.is_trigger;
 
-	for (idx_a, &(sa, ref pa)) in sub_a.iter().enumerate() {
-		let aabb_a = sa.compute_local_aabb().transform_by_pose(pa);
-		for (idx_b, &(sb, ref pb)) in sub_b.iter().enumerate() {
-			let aabb_b = sb.compute_local_aabb().transform_by_pose(pb);
-			if !aabb_a.intersects(&aabb_b) {
+	for (idx_a, &(sa, ref pa, ref local_aabb_a, ref aabb_a)) in sub_a.iter().enumerate() {
+		for (idx_b, &(sb, ref pb, ref local_aabb_b, ref aabb_b)) in sub_b.iter().enumerate() {
+			if !aabb_a.intersects(aabb_b) {
 				continue;
 			}
 			let sub_fid_base = (((idx_a as u64) + 1) << 40) | (((idx_b as u64) + 1) << 24);
@@ -952,7 +1030,7 @@ pub(super) fn process_compound_collision<M: ManifoldLookup>(
 							max_pen = m.penetration;
 							best_normal = m.normal;
 						}
-						for cp in &m.contacts[..m.contact_count] {
+						for cp in &m.contacts[..m.contact_count as usize] {
 							accumulated.push(make_surface_contact(
 								cp.world_position,
 								m.normal,
@@ -1016,65 +1094,171 @@ pub(super) fn process_compound_collision<M: ManifoldLookup>(
 						));
 					}
 				}
+				(Shape::Capsule { radius: rc, height }, Shape::Sphere { radius: rs }) => {
+					if let Some(info) = NarrowPhase::test_capsule_sphere(*rc, *height, pa, *rs, pb) {
+						has_any = true;
+						if info.penetration > max_pen {
+							max_pen = info.penetration;
+							best_normal = info.normal;
+						}
+						accumulated.push(make_surface_contact(
+							info.contact_point,
+							info.normal,
+							info.penetration,
+							body_a.pose,
+							body_b.pose,
+							sub_fid_base | 1,
+						));
+					}
+				}
+				(Shape::Sphere { radius: rs }, Shape::Capsule { radius: rc, height }) => {
+					if let Some(info) = NarrowPhase::test_capsule_sphere(*rc, *height, pb, *rs, pa) {
+						has_any = true;
+						let n = -info.normal;
+						if info.penetration > max_pen {
+							max_pen = info.penetration;
+							best_normal = n;
+						}
+						accumulated.push(make_surface_contact(
+							info.contact_point,
+							n,
+							info.penetration,
+							body_a.pose,
+							body_b.pose,
+							sub_fid_base | 1,
+						));
+					}
+				}
+				(Shape::Capsule { radius: ra, height: ha }, Shape::Capsule { radius: rb, height: hb }) => {
+					if let Some(info) = NarrowPhase::test_capsule_capsule(*ra, *ha, pa, *rb, *hb, pb) {
+						has_any = true;
+						let mut sub_m = ContactManifold::new(pair.0, pair.1);
+						sub_m.normal = info.normal;
+						NarrowPhase::build_clipped_manifold(
+							ClippedManifoldQuery {
+								shape_a: sa,
+								pose_a: pa,
+								shape_b: sb,
+								pose_b: pb,
+								normal_b_to_a: info.normal,
+								fallback_point: info.contact_point,
+								fallback_penetration: info.penetration,
+							},
+							&mut sub_m,
+						);
+						if info.penetration > max_pen {
+							max_pen = info.penetration;
+							best_normal = info.normal;
+						}
+						for cp in &sub_m.contacts[..sub_m.contact_count as usize] {
+							accumulated.push(make_surface_contact(
+								cp.world_position,
+								info.normal,
+								cp.penetration,
+								body_a.pose,
+								body_b.pose,
+								sub_fid_base | (cp.feature_id & 0xFF_FFFF),
+							));
+						}
+					}
+				}
+				(Shape::Capsule { radius, height }, Shape::Box { half_extents }) => {
+					if let Some(info) = NarrowPhase::test_capsule_box(*radius, *height, pa, *half_extents, pb) {
+						has_any = true;
+						let mut sub_m = ContactManifold::new(pair.0, pair.1);
+						sub_m.normal = info.normal;
+						NarrowPhase::build_clipped_manifold(
+							ClippedManifoldQuery {
+								shape_a: sa,
+								pose_a: pa,
+								shape_b: sb,
+								pose_b: pb,
+								normal_b_to_a: info.normal,
+								fallback_point: info.contact_point,
+								fallback_penetration: info.penetration,
+							},
+							&mut sub_m,
+						);
+						if info.penetration > max_pen {
+							max_pen = info.penetration;
+							best_normal = info.normal;
+						}
+						for cp in &sub_m.contacts[..sub_m.contact_count as usize] {
+							accumulated.push(make_surface_contact(
+								cp.world_position,
+								info.normal,
+								cp.penetration,
+								body_a.pose,
+								body_b.pose,
+								sub_fid_base | (cp.feature_id & 0xFF_FFFF),
+							));
+						}
+					}
+				}
+				(Shape::Box { half_extents }, Shape::Capsule { radius, height }) => {
+					if let Some(mut info) = NarrowPhase::test_capsule_box(*radius, *height, pb, *half_extents, pa) {
+						info.normal = -info.normal;
+						has_any = true;
+						let mut sub_m = ContactManifold::new(pair.0, pair.1);
+						sub_m.normal = info.normal;
+						NarrowPhase::build_clipped_manifold(
+							ClippedManifoldQuery {
+								shape_a: sa,
+								pose_a: pa,
+								shape_b: sb,
+								pose_b: pb,
+								normal_b_to_a: info.normal,
+								fallback_point: info.contact_point,
+								fallback_penetration: info.penetration,
+							},
+							&mut sub_m,
+						);
+						if info.penetration > max_pen {
+							max_pen = info.penetration;
+							best_normal = info.normal;
+						}
+						for cp in &sub_m.contacts[..sub_m.contact_count as usize] {
+							accumulated.push(make_surface_contact(
+								cp.world_position,
+								info.normal,
+								cp.penetration,
+								body_a.pose,
+								body_b.pose,
+								sub_fid_base | (cp.feature_id & 0xFF_FFFF),
+							));
+						}
+					}
+				}
 				(Shape::StaticMesh(_) | Shape::Heightfield(_), Shape::StaticMesh(_) | Shape::Heightfield(_)) => {}
 				(Shape::StaticMesh(mesh), other) | (other, Shape::StaticMesh(mesh)) => {
 					let terrain_is_b = matches!(sb, Shape::StaticMesh(_));
-					let (conv_pose, terrain_pose) = if terrain_is_b { (pa, pb) } else { (pb, pa) };
-					let conv_local = other.compute_local_aabb();
-					let query_aabb = compute_tight_local_query_aabb(&conv_local, conv_pose, terrain_pose, 0.05);
-					mesh.query_triangles_with_edges(&query_aabb, |tri, active_edges| {
-						let tri_shape = Shape::Triangle(*tri);
-						let Some(simplex) = NarrowPhase::gjk(other, conv_pose, &tri_shape, terrain_pose) else {
-							return;
-						};
-						let info = NarrowPhase::epa(&simplex, other, conv_pose, &tri_shape, terrain_pose);
-						if !info.has_collision {
-							return;
-						}
-						let raw_normal = -info.normal;
-						let current_normal = NarrowPhase::filter_triangle_contact_normal(
-							tri,
-							terrain_pose,
-							active_edges,
-							info.contact_point,
-							raw_normal,
-						);
-						let n_b_to_a = if terrain_is_b { current_normal } else { -current_normal };
-						let mut contact_world_pt = info.contact_point;
-						let mut contact_pen = info.penetration;
-						let v0_w = terrain_pose.transform_point(tri.v0);
-						let v1_w = terrain_pose.transform_point(tri.v1);
-						let v2_w = terrain_pose.transform_point(tri.v2);
-						if (v1_w - v0_w).cross(v2_w - v0_w).length_squared() > 1e-12
-							&& current_normal.dot(raw_normal) < 0.999
-						{
-							let pole = other.support_point(conv_pose, -current_normal);
-							let plane_pen = (v0_w - pole).dot(current_normal);
-							if plane_pen > 0.0 {
-								contact_world_pt = pole + current_normal * (plane_pen * 0.5);
-								contact_pen = plane_pen;
-							}
-						}
+					let (conv_pose, conv_local, terrain_pose) = if terrain_is_b {
+						(pa, local_aabb_a, pb)
+					} else {
+						(pb, local_aabb_b, pa)
+					};
+					let query_aabb = compute_tight_local_query_aabb(conv_local, conv_pose, terrain_pose, 0.01);
+					let mut sub_slot = PairContactSlot::new(pair);
+					dispatch_convex_vs_terrain_query(
+						pair.0,
+						pair.1,
+						other,
+						conv_local,
+						conv_pose,
+						terrain_pose,
+						is_trigger,
+						&query_aabb,
+						|q, cb| mesh.query_triangles_with_edges(q, cb),
+						&mut sub_slot,
+					);
+					if let Some(sub_m) = sub_slot.manifold {
 						has_any = true;
-						if contact_pen > max_pen {
-							max_pen = contact_pen;
+						let n_b_to_a = if terrain_is_b { sub_m.normal } else { -sub_m.normal };
+						if sub_m.penetration > max_pen {
+							max_pen = sub_m.penetration;
 							best_normal = n_b_to_a;
 						}
-						let mut sub_m = ContactManifold::new(pair.0, pair.1);
-						sub_m.normal = current_normal;
-						NarrowPhase::build_clipped_manifold(
-							ClippedManifoldQuery {
-								shape_a: other,
-								pose_a: conv_pose,
-								shape_b: &tri_shape,
-								pose_b: terrain_pose,
-								normal_b_to_a: current_normal,
-								fallback_point: contact_world_pt,
-								fallback_penetration: contact_pen,
-							},
-							&mut sub_m,
-						);
-						for cp in &sub_m.contacts[..sub_m.contact_count] {
+						for cp in &sub_m.contacts[..sub_m.contact_count as usize] {
 							accumulated.push(make_surface_contact(
 								cp.world_position,
 								n_b_to_a,
@@ -1084,62 +1268,37 @@ pub(super) fn process_compound_collision<M: ManifoldLookup>(
 								sub_fid_base | (cp.feature_id & 0xFF_FFFF),
 							));
 						}
-					});
+					}
 				}
 				(Shape::Heightfield(hf), other) | (other, Shape::Heightfield(hf)) => {
 					let terrain_is_b = matches!(sb, Shape::Heightfield(_));
-					let (conv_pose, terrain_pose) = if terrain_is_b { (pa, pb) } else { (pb, pa) };
-					let conv_local = other.compute_local_aabb();
-					let query_aabb = compute_tight_local_query_aabb(&conv_local, conv_pose, terrain_pose, 0.05);
-					hf.query_triangles_with_edges(&query_aabb, |tri, active_edges| {
-						let tri_shape = Shape::Triangle(*tri);
-						let Some(simplex) = NarrowPhase::gjk(other, conv_pose, &tri_shape, terrain_pose) else {
-							return;
-						};
-						let info = NarrowPhase::epa(&simplex, other, conv_pose, &tri_shape, terrain_pose);
-						if !info.has_collision {
-							return;
-						}
-						let raw_normal = -info.normal;
-						let current_normal = NarrowPhase::filter_triangle_contact_normal(
-							tri,
-							terrain_pose,
-							active_edges,
-							info.contact_point,
-							raw_normal,
-						);
-						let n_b_to_a = if terrain_is_b { current_normal } else { -current_normal };
-						let mut contact_world_pt = info.contact_point;
-						let mut contact_pen = info.penetration;
-						let v0_w = terrain_pose.transform_point(tri.v0);
-						if current_normal.dot(raw_normal) < 0.999 {
-							let pole = other.support_point(conv_pose, -current_normal);
-							let plane_pen = (v0_w - pole).dot(current_normal);
-							if plane_pen > 0.0 {
-								contact_world_pt = pole + current_normal * (plane_pen * 0.5);
-								contact_pen = plane_pen;
-							}
-						}
+					let (conv_pose, conv_local, terrain_pose) = if terrain_is_b {
+						(pa, local_aabb_a, pb)
+					} else {
+						(pb, local_aabb_b, pa)
+					};
+					let query_aabb = compute_tight_local_query_aabb(conv_local, conv_pose, terrain_pose, 0.01);
+					let mut sub_slot = PairContactSlot::new(pair);
+					dispatch_convex_vs_terrain_query(
+						pair.0,
+						pair.1,
+						other,
+						conv_local,
+						conv_pose,
+						terrain_pose,
+						is_trigger,
+						&query_aabb,
+						|q, cb| hf.query_triangles_with_edges(q, cb),
+						&mut sub_slot,
+					);
+					if let Some(sub_m) = sub_slot.manifold {
 						has_any = true;
-						if contact_pen > max_pen {
-							max_pen = contact_pen;
+						let n_b_to_a = if terrain_is_b { sub_m.normal } else { -sub_m.normal };
+						if sub_m.penetration > max_pen {
+							max_pen = sub_m.penetration;
 							best_normal = n_b_to_a;
 						}
-						let mut sub_m = ContactManifold::new(pair.0, pair.1);
-						sub_m.normal = current_normal;
-						NarrowPhase::build_clipped_manifold(
-							ClippedManifoldQuery {
-								shape_a: other,
-								pose_a: conv_pose,
-								shape_b: &tri_shape,
-								pose_b: terrain_pose,
-								normal_b_to_a: current_normal,
-								fallback_point: contact_world_pt,
-								fallback_penetration: contact_pen,
-							},
-							&mut sub_m,
-						);
-						for cp in &sub_m.contacts[..sub_m.contact_count] {
+						for cp in &sub_m.contacts[..sub_m.contact_count as usize] {
 							accumulated.push(make_surface_contact(
 								cp.world_position,
 								n_b_to_a,
@@ -1149,7 +1308,7 @@ pub(super) fn process_compound_collision<M: ManifoldLookup>(
 								sub_fid_base | (cp.feature_id & 0xFF_FFFF),
 							));
 						}
-					});
+					}
 				}
 				_ => {
 					if let Some(simplex) = NarrowPhase::gjk(sa, pa, sb, pb) {
@@ -1175,7 +1334,7 @@ pub(super) fn process_compound_collision<M: ManifoldLookup>(
 								},
 								&mut sub_m,
 							);
-							for cp in &sub_m.contacts[..sub_m.contact_count] {
+							for cp in &sub_m.contacts[..sub_m.contact_count as usize] {
 								accumulated.push(make_surface_contact(
 									cp.world_position,
 									n,
@@ -1197,11 +1356,11 @@ pub(super) fn process_compound_collision<M: ManifoldLookup>(
 			slot.mark_wake(pair.0, pair.1);
 		}
 		let mut manifold = ContactManifold::new(pair.0, pair.1);
-		manifold.is_trigger_pair = body_a.collider.is_trigger || body_b.collider.is_trigger;
+		manifold.is_trigger_pair = is_trigger;
 		manifold.normal = best_normal;
 		manifold.penetration = max_pen;
 		manifold.compute_tangents();
-		manifold.reduce_contacts(&accumulated);
+		manifold.reduce_contacts(accumulated.as_slice());
 		if let Some(old) = old_manifolds.get_manifold(&pair) {
 			manifold.inherit_impulses(old, PhysicsConstants::CONTACT_POINT_MATCH_RADIUS_SQ);
 		}
@@ -1220,8 +1379,8 @@ mod tests {
 		BodyView {
 			handle,
 			pose: &record.pose,
-			motion: &record.motion,
-			mass_props: &record.mass_props,
+			motion: record.motion,
+			mass_props: record.mass_props,
 			material: &record.material,
 			collider: &record.collider,
 			state: &record.state,
@@ -1268,7 +1427,8 @@ mod tests {
 		accumulate_box_triangle_contact(
 			h_a,
 			h_b,
-			make_view(h_a, &box_rec),
+			&box_rec.collider.shape,
+			&box_rec.pose,
 			&tri_pose,
 			false,
 			box_pose.position,
@@ -1283,7 +1443,8 @@ mod tests {
 		accumulate_triangle_contact(
 			h_a,
 			h_b,
-			make_view(h_a, &box_rec),
+			&box_rec.collider.shape,
+			&box_rec.pose,
 			&tri_pose,
 			false,
 			box_pose.position,
@@ -1319,7 +1480,8 @@ mod tests {
 		accumulate_capsule_triangle_contact(
 			h_a,
 			h_b,
-			make_view(h_a, &cap_rec),
+			&cap_rec.collider.shape,
+			&cap_rec.pose,
 			&tri_pose,
 			false,
 			cap_pose.position - axis,
@@ -1334,7 +1496,8 @@ mod tests {
 		accumulate_triangle_contact(
 			h_a,
 			h_b,
-			make_view(h_a, &cap_rec),
+			&cap_rec.collider.shape,
+			&cap_rec.pose,
 			&tri_pose,
 			false,
 			cap_pose.position,

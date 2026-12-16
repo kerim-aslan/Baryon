@@ -3,6 +3,7 @@
 
 use crate::{DVec3, Quat, Vec3, Vec3A};
 use core::ops::{Add, Mul, Sub};
+use core::simd::{f32x4, simd_swizzle};
 
 /// Column-major 3x3 `f32` matrix.
 #[repr(C)]
@@ -504,13 +505,18 @@ impl Mat3A {
 	#[inline]
 	#[must_use]
 	pub fn transpose(&self) -> Self {
-		let x = self.x_axis.to_array();
-		let y = self.y_axis.to_array();
-		let z = self.z_axis.to_array();
+		let c0 = self.x_axis.0;
+		let c1 = self.y_axis.0;
+		let c2 = self.z_axis.0;
+		let c3 = f32x4::splat(0.0);
+		let t0 = simd_swizzle!(c0, c1, [0, 1, 4, 5]);
+		let t1 = simd_swizzle!(c2, c3, [0, 1, 4, 5]);
+		let t2 = simd_swizzle!(c0, c1, [2, 3, 6, 7]);
+		let t3 = simd_swizzle!(c2, c3, [2, 3, 6, 7]);
 		Self::from_cols(
-			Vec3A::new(x[0], y[0], z[0]),
-			Vec3A::new(x[1], y[1], z[1]),
-			Vec3A::new(x[2], y[2], z[2]),
+			Vec3A(simd_swizzle!(t0, t1, [0, 2, 4, 6])),
+			Vec3A(simd_swizzle!(t0, t1, [1, 3, 5, 7])),
+			Vec3A(simd_swizzle!(t2, t3, [0, 2, 4, 6])),
 		)
 	}
 
@@ -525,8 +531,10 @@ impl Mat3A {
 	#[inline]
 	#[must_use]
 	pub fn mul_vec3a(&self, rhs: Vec3A) -> Vec3A {
-		let r = rhs.to_array();
-		self.x_axis * r[0] + self.y_axis * r[1] + self.z_axis * r[2]
+		let rx = Vec3A(simd_swizzle!(rhs.0, [0, 0, 0, 0]));
+		let ry = Vec3A(simd_swizzle!(rhs.0, [1, 1, 1, 1]));
+		let rz = Vec3A(simd_swizzle!(rhs.0, [2, 2, 2, 2]));
+		self.x_axis * rx + self.y_axis * ry + self.z_axis * rz
 	}
 
 	/// Multiplies `self` by compact column vector `rhs`.
@@ -727,6 +735,21 @@ impl Mul<Vec3> for SymMat3 {
 	#[inline]
 	fn mul(self, rhs: Vec3) -> Vec3 {
 		self.mul_vec3(rhs)
+	}
+}
+
+impl core::ops::Add for SymMat3 {
+	type Output = Self;
+	#[inline]
+	fn add(self, rhs: Self) -> Self {
+		Self {
+			xx: self.xx + rhs.xx,
+			yy: self.yy + rhs.yy,
+			zz: self.zz + rhs.zz,
+			xy: self.xy + rhs.xy,
+			xz: self.xz + rhs.xz,
+			yz: self.yz + rhs.yz,
+		}
 	}
 }
 

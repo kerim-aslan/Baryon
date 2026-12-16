@@ -72,7 +72,10 @@ pub(crate) fn step_collision_detection(
 	contact_filter: Option<&dyn ContactFilter>,
 	contact_modify: Option<&dyn ContactModify>,
 	slots_buf: &mut Vec<PairContactSlot>,
+	slot_chunks_buf: &mut Vec<Vec<PairContactSlot>>,
 	exits_buf: &mut Vec<(BodyPairKey, BodyHandle, BodyHandle, bool)>,
+	non_static_handles: &[BodyHandle],
+	non_static_dense: &[usize],
 	out_events: &mut Vec<CollisionEvent>,
 ) {
 	slots_buf.clear();
@@ -99,8 +102,8 @@ pub(crate) fn step_collision_detection(
 					body_b: pair.1,
 					pose_a: body_a.pose,
 					pose_b: body_b.pose,
-					motion_a: body_a.motion,
-					motion_b: body_b.motion,
+					motion_a: &body_a.motion,
+					motion_b: &body_b.motion,
 					material_a: body_a.material,
 					material_b: body_b.material,
 					collider_a: body_a.collider,
@@ -134,8 +137,8 @@ pub(crate) fn step_collision_detection(
 					manifold,
 					pose_a: ba.pose,
 					pose_b: bb.pose,
-					motion_a: ba.motion,
-					motion_b: bb.motion,
+					motion_a: &ba.motion,
+					motion_b: &bb.motion,
 					material_a: ba.material,
 					material_b: bb.material,
 					state_a: ba.state,
@@ -152,10 +155,18 @@ pub(crate) fn step_collision_detection(
 		#[cfg(feature = "parallel")]
 		if thread_count > 1 && pairs.len() >= 128 {
 			let chunk = pairs.len().div_ceil(thread_count * 4).clamp(16, 128);
-			let chunks: Vec<Vec<PairContactSlot>> = pairs
+			let num_chunks = pairs.len().div_ceil(chunk);
+			if slot_chunks_buf.len() < num_chunks {
+				slot_chunks_buf.resize_with(num_chunks, Vec::new);
+			}
+			for local in &mut slot_chunks_buf[..num_chunks] {
+				local.clear();
+			}
+			pairs
 				.par_chunks(chunk)
-				.map(|slice| {
-					let mut local = Vec::with_capacity(slice.len());
+				.zip(slot_chunks_buf[..num_chunks].par_iter_mut())
+				.for_each(|(slice, local)| {
+					local.reserve(slice.len());
 					for &pair in slice {
 						let slot = run_pair(pair);
 						if slot.manifold.is_some()
@@ -166,11 +177,9 @@ pub(crate) fn step_collision_detection(
 							local.push(slot);
 						}
 					}
-					local
-				})
-				.collect();
-			for local in chunks {
-				slots_buf.extend(local);
+				});
+			for local in &mut slot_chunks_buf[..num_chunks] {
+				slots_buf.append(local);
 			}
 		} else {
 			slots_buf.extend(pairs.iter().filter_map(|&pair| {
@@ -238,9 +247,8 @@ pub(crate) fn step_collision_detection(
 	}
 
 	if manifolds.has_sleeping() {
-		for (d, &h) in storage.handles.iter().enumerate() {
-			let st = &storage.states[d];
-			if st.body_type != BodyType::Static && !st.is_sleeping() {
+		for (&h, &d) in non_static_handles.iter().zip(non_static_dense.iter()) {
+			if !storage.states[d].is_sleeping() {
 				manifolds.promote_sleeping_for_body(h);
 			}
 		}

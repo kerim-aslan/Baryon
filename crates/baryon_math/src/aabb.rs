@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::{Pose, Ray, Vec3};
+use core::simd::cmp::SimdPartialOrd;
+use core::simd::f32x4;
+use core::simd::num::SimdFloat;
 
 /// Axis-aligned bounding box in 3D space.
 #[repr(C)]
@@ -64,50 +67,24 @@ impl Aabb {
 	#[inline]
 	#[must_use]
 	pub fn intersects(&self, other: &Self) -> bool {
-		#[cfg(feature = "wide_simd")]
-		{
-			use wide::{CmpGe, CmpLe};
-			let s_min = wide::f32x4::new([self.min.x, self.min.y, self.min.z, 0.0]);
-			let s_max = wide::f32x4::new([self.max.x, self.max.y, self.max.z, 0.0]);
-			let o_min = wide::f32x4::new([other.min.x, other.min.y, other.min.z, 0.0]);
-			let o_max = wide::f32x4::new([other.max.x, other.max.y, other.max.z, 0.0]);
-			let ok = s_max.cmp_ge(o_min) & s_min.cmp_le(o_max);
-			(ok.move_mask() & 0b0111) == 0b0111
-		}
-		#[cfg(not(feature = "wide_simd"))]
-		{
-			(self.max.x >= other.min.x)
-				& (self.min.x <= other.max.x)
-				& (self.max.y >= other.min.y)
-				& (self.min.y <= other.max.y)
-				& (self.max.z >= other.min.z)
-				& (self.min.z <= other.max.z)
-		}
+		let s_min = f32x4::from_array([self.min.x, self.min.y, self.min.z, 0.0]);
+		let s_max = f32x4::from_array([self.max.x, self.max.y, self.max.z, 0.0]);
+		let o_min = f32x4::from_array([other.min.x, other.min.y, other.min.z, 0.0]);
+		let o_max = f32x4::from_array([other.max.x, other.max.y, other.max.z, 0.0]);
+		let ok = s_max.simd_ge(o_min) & s_min.simd_le(o_max);
+		ok.all()
 	}
 
 	/// Returns `true` if `self` completely encloses `other`.
 	#[inline]
 	#[must_use]
 	pub fn contains(&self, other: &Self) -> bool {
-		#[cfg(feature = "wide_simd")]
-		{
-			use wide::{CmpGe, CmpLe};
-			let s_min = wide::f32x4::new([self.min.x, self.min.y, self.min.z, 0.0]);
-			let s_max = wide::f32x4::new([self.max.x, self.max.y, self.max.z, 0.0]);
-			let o_min = wide::f32x4::new([other.min.x, other.min.y, other.min.z, 0.0]);
-			let o_max = wide::f32x4::new([other.max.x, other.max.y, other.max.z, 0.0]);
-			let ok = s_min.cmp_le(o_min) & s_max.cmp_ge(o_max);
-			(ok.move_mask() & 0b0111) == 0b0111
-		}
-		#[cfg(not(feature = "wide_simd"))]
-		{
-			(self.min.x <= other.min.x)
-				& (self.max.x >= other.max.x)
-				& (self.min.y <= other.min.y)
-				& (self.max.y >= other.max.y)
-				& (self.min.z <= other.min.z)
-				& (self.max.z >= other.max.z)
-		}
+		let s_min = f32x4::from_array([self.min.x, self.min.y, self.min.z, 0.0]);
+		let s_max = f32x4::from_array([self.max.x, self.max.y, self.max.z, 0.0]);
+		let o_min = f32x4::from_array([other.min.x, other.min.y, other.min.z, 0.0]);
+		let o_max = f32x4::from_array([other.max.x, other.max.y, other.max.z, 0.0]);
+		let ok = s_min.simd_le(o_min) & s_max.simd_ge(o_max);
+		ok.all()
 	}
 
 	/// Returns `true` if point `p` lies inside or on the boundary of `self`.
@@ -146,25 +123,15 @@ impl Aabb {
 	#[inline]
 	#[must_use]
 	pub fn merged(&self, other: &Self) -> Self {
-		#[cfg(feature = "wide_simd")]
-		{
-			let s_min = wide::f32x4::new([self.min.x, self.min.y, self.min.z, 0.0]);
-			let s_max = wide::f32x4::new([self.max.x, self.max.y, self.max.z, 0.0]);
-			let o_min = wide::f32x4::new([other.min.x, other.min.y, other.min.z, 0.0]);
-			let o_max = wide::f32x4::new([other.max.x, other.max.y, other.max.z, 0.0]);
-			let min_arr = s_min.min(o_min).to_array();
-			let max_arr = s_max.max(o_max).to_array();
-			Self {
-				min: Vec3::new(min_arr[0], min_arr[1], min_arr[2]),
-				max: Vec3::new(max_arr[0], max_arr[1], max_arr[2]),
-			}
-		}
-		#[cfg(not(feature = "wide_simd"))]
-		{
-			Self {
-				min: self.min.min(other.min),
-				max: self.max.max(other.max),
-			}
+		let s_min = f32x4::from_array([self.min.x, self.min.y, self.min.z, 0.0]);
+		let s_max = f32x4::from_array([self.max.x, self.max.y, self.max.z, 0.0]);
+		let o_min = f32x4::from_array([other.min.x, other.min.y, other.min.z, 0.0]);
+		let o_max = f32x4::from_array([other.max.x, other.max.y, other.max.z, 0.0]);
+		let mn = s_min.simd_min(o_min);
+		let mx = s_max.simd_max(o_max);
+		Self {
+			min: Vec3::new(mn[0], mn[1], mn[2]),
+			max: Vec3::new(mx[0], mx[1], mx[2]),
 		}
 	}
 

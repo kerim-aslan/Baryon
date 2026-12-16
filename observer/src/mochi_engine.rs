@@ -536,7 +536,8 @@ impl MochiGpuContext {
 					self.spawn_mesh_entity(pose, Vec3::ONE, mesh, material, cast_shadows);
 				}
 			}
-			Shape::ConvexHull { vertices } => {
+			Shape::ConvexHull(hull) => {
+				let vertices = hull.vertices();
 				let col = rgba_u8_to_f32(rgba);
 				let debug = self.rendering.debug_draw_mut();
 				if vertices.len() <= 24 {
@@ -548,7 +549,7 @@ impl MochiGpuContext {
 						}
 					}
 				} else {
-					for &v in vertices.iter() {
+					for &v in vertices {
 						let p = to_mochi_vec3(pose.transform_point(v));
 						debug.wire_sphere(p, 0.03, col);
 					}

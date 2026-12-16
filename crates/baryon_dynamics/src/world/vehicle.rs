@@ -614,7 +614,7 @@ impl RaycastVehicle {
 				*chassis_view.pose,
 				chassis_view.motion.linear_velocity,
 				chassis_view.motion.angular_velocity,
-				*chassis_view.mass_props,
+				chassis_view.mass_props,
 			)
 		};
 

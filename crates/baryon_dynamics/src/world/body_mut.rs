@@ -9,7 +9,11 @@ use baryon_collision::DynamicBvh;
 use baryon_core::{BodyHandle, BodyType, CollisionFilter, JointHandle, Linkage, LockAxis, PhysicsError};
 use baryon_math::{Mat3, Pose, Quat, Vec3};
 use slotmap::{SecondaryMap, SlotMap};
-use std::collections::{BTreeMap, BTreeSet};
+
+struct DenseCsr {
+	offsets: Vec<u32>,
+	neighbors: Vec<(BodyHandle, usize)>,
+}
 
 pub(super) fn wake_dynamic_island_from_seeds(
 	storage: &mut BodyStorage,
@@ -22,48 +26,79 @@ pub(super) fn wake_dynamic_island_from_seeds(
 		return;
 	}
 
-	let mut visited = BTreeSet::new();
-	let mut queue = Vec::new();
+	let n_bodies = storage.handles.len();
+	let mut visited = vec![false; n_bodies];
+	let mut queue: Vec<(BodyHandle, usize)> = Vec::with_capacity(seeds.len());
 	for h in seeds {
-		if storage
-			.dense_index(h)
-			.is_some_and(|d| storage.states[d].body_type == BodyType::Dynamic)
-			&& visited.insert(h)
+		if let Some(d) = storage.dense_index(h)
+			&& storage.states[d].body_type == BodyType::Dynamic
+			&& !visited[d]
 		{
-			queue.push(h);
+			visited[d] = true;
+			queue.push((h, d));
 		}
 	}
 	if queue.is_empty() {
 		return;
 	}
 
-	let mut manifold_adj: Option<BTreeMap<BodyHandle, Vec<BodyHandle>>> = None;
+	let mut manifold_csr: Option<DenseCsr> = None;
 	let mut head = 0usize;
 	while head < queue.len() {
-		let curr = queue[head];
+		let (curr, curr_dense) = queue[head];
 		head += 1;
 
-		let adj = manifold_adj.get_or_insert_with(|| {
-			let mut map: BTreeMap<BodyHandle, Vec<BodyHandle>> = BTreeMap::new();
+		let csr = manifold_csr.get_or_insert_with(|| {
+			let mut offsets = vec![0u32; n_bodies + 1];
+			let mut total = 0usize;
 			for m in &manifolds.meta {
 				if m.is_trigger_pair {
 					continue;
 				}
-				map.entry(m.body_a).or_default().push(m.body_b);
-				map.entry(m.body_b).or_default().push(m.body_a);
+				if let (Some(da), Some(db)) = (storage.dense_index(m.body_a), storage.dense_index(m.body_b))
+					&& da != db
+					&& storage.states[da].body_type == BodyType::Dynamic
+					&& storage.states[db].body_type == BodyType::Dynamic
+				{
+					offsets[da + 1] += 1;
+					offsets[db + 1] += 1;
+					total += 2;
+				}
 			}
-			map
+			for i in 0..n_bodies {
+				offsets[i + 1] += offsets[i];
+			}
+			let mut cursor = offsets[..n_bodies].to_vec();
+			let mut neighbors = vec![(BodyHandle::default(), 0usize); total];
+			if total > 0 {
+				for m in &manifolds.meta {
+					if m.is_trigger_pair {
+						continue;
+					}
+					if let (Some(da), Some(db)) = (storage.dense_index(m.body_a), storage.dense_index(m.body_b))
+						&& da != db
+						&& storage.states[da].body_type == BodyType::Dynamic
+						&& storage.states[db].body_type == BodyType::Dynamic
+					{
+						let pa = cursor[da] as usize;
+						cursor[da] += 1;
+						neighbors[pa] = (m.body_b, db);
+
+						let pb = cursor[db] as usize;
+						cursor[db] += 1;
+						neighbors[pb] = (m.body_a, da);
+					}
+				}
+			}
+			DenseCsr { offsets, neighbors }
 		});
 
-		if let Some(neighbors) = adj.get(&curr) {
-			for &nh in neighbors {
-				if storage
-					.dense_index(nh)
-					.is_some_and(|d| storage.states[d].body_type == BodyType::Dynamic)
-					&& visited.insert(nh)
-				{
-					queue.push(nh);
-				}
+		let start = csr.offsets[curr_dense] as usize;
+		let end = csr.offsets[curr_dense + 1] as usize;
+		for &(nh, nd) in &csr.neighbors[start..end] {
+			if !visited[nd] {
+				visited[nd] = true;
+				queue.push((nh, nd));
 			}
 		}
 
@@ -78,22 +113,20 @@ pub(super) fn wake_dynamic_island_from_seeds(
 					} else {
 						j.common.body_a
 					};
-					if storage
-						.dense_index(nh)
-						.is_some_and(|d| storage.states[d].body_type == BodyType::Dynamic)
-						&& visited.insert(nh)
+					if let Some(nd) = storage.dense_index(nh)
+						&& storage.states[nd].body_type == BodyType::Dynamic
+						&& !visited[nd]
 					{
-						queue.push(nh);
+						visited[nd] = true;
+						queue.push((nh, nd));
 					}
 				}
 			}
 		}
 	}
 
-	for h in queue {
-		if let Some(d) = storage.dense_index(h) {
-			storage.states[d].wake();
-		}
+	for &(_, d) in &queue {
+		storage.states[d].wake();
 	}
 }
 
@@ -110,6 +143,8 @@ pub struct BodyMut<'a> {
 	pub(super) joints: &'a SlotMap<JointHandle, Joint>,
 	pub(super) body_to_joints: &'a SecondaryMap<BodyHandle, Vec<JointHandle>>,
 	pub(super) dynamic_handles_dirty: &'a mut bool,
+	pub(super) static_meta_valid: &'a mut bool,
+	pub(super) dynamic_bvh_empty: &'a std::sync::atomic::AtomicBool,
 }
 
 impl<'a> BodyMut<'a> {
@@ -152,14 +187,14 @@ impl<'a> BodyMut<'a> {
 	#[inline]
 	#[must_use]
 	pub fn linear_velocity(&self) -> Vec3 {
-		self.storage.motions[self.dense].linear_velocity
+		self.storage.motions_hot[self.dense].linear_velocity
 	}
 
 	/// Returns the current angular velocity (rad/s).
 	#[inline]
 	#[must_use]
 	pub fn angular_velocity(&self) -> Vec3 {
-		self.storage.motions[self.dense].angular_velocity
+		self.storage.motions_hot[self.dense].angular_velocity
 	}
 
 	/// Wakes this body if dynamic and resets its sleep timer.
@@ -169,9 +204,7 @@ impl<'a> BodyMut<'a> {
 	}
 
 	fn update_world_inertia(&mut self) {
-		let orient = self.storage.poses[self.dense].orientation;
-		let st = self.storage.states[self.dense];
-		self.storage.masses[self.dense].update_world_inertia(orient, st.body_type, st.locked_axes);
+		self.storage.update_world_inertia(self.dense);
 	}
 
 	fn wake_neighbors(&mut self) {
@@ -249,6 +282,12 @@ impl<'a> BodyMut<'a> {
 		};
 		self.storage.colliders[self.dense].aabb_dirty = false;
 		self.storage.colliders[self.dense].tree_node = Some(new_node);
+		if is_static {
+			*self.static_meta_valid = false;
+		} else {
+			self.dynamic_bvh_empty
+				.store(self.dynamic_bvh.is_empty(), std::sync::atomic::Ordering::Release);
+		}
 	}
 
 	/// Moves the body to `pos` and refreshes its BVH leaf.
@@ -311,7 +350,7 @@ impl<'a> BodyMut<'a> {
 		if !vel.is_finite() {
 			return Err(PhysicsError::InvalidValue("non-finite velocity"));
 		}
-		self.storage.motions[self.dense].linear_velocity = vel;
+		self.storage.motions_hot[self.dense].linear_velocity = vel;
 		self.wake();
 		Ok(())
 	}
@@ -325,7 +364,7 @@ impl<'a> BodyMut<'a> {
 		if !vel.is_finite() {
 			return Err(PhysicsError::InvalidValue("non-finite angular velocity"));
 		}
-		self.storage.motions[self.dense].angular_velocity = vel;
+		self.storage.motions_hot[self.dense].angular_velocity = vel;
 		self.wake();
 		Ok(())
 	}
@@ -339,7 +378,7 @@ impl<'a> BodyMut<'a> {
 		if !force.is_finite() {
 			return Err(PhysicsError::InvalidValue("non-finite force"));
 		}
-		self.storage.motions[self.dense].external_force += force;
+		self.storage.motions_cold[self.dense].external_force += force;
 		self.wake();
 		Ok(())
 	}
@@ -353,7 +392,7 @@ impl<'a> BodyMut<'a> {
 		if !torque.is_finite() {
 			return Err(PhysicsError::InvalidValue("non-finite torque"));
 		}
-		self.storage.motions[self.dense].external_torque += torque;
+		self.storage.motions_cold[self.dense].external_torque += torque;
 		self.wake();
 		Ok(())
 	}
@@ -367,8 +406,8 @@ impl<'a> BodyMut<'a> {
 		if !impulse.is_finite() {
 			return Err(PhysicsError::InvalidValue("non-finite impulse"));
 		}
-		let inv_mass = self.storage.masses[self.dense].inverse_mass;
-		self.storage.motions[self.dense].linear_velocity += impulse * inv_mass;
+		let inv_mass = self.storage.masses_hot[self.dense].inverse_mass;
+		self.storage.motions_hot[self.dense].linear_velocity += impulse * inv_mass;
 		self.wake();
 		Ok(())
 	}
@@ -382,8 +421,8 @@ impl<'a> BodyMut<'a> {
 		if !impulse.is_finite() {
 			return Err(PhysicsError::InvalidValue("non-finite angular impulse"));
 		}
-		let inv_i = self.storage.masses[self.dense].inverse_inertia_tensor;
-		self.storage.motions[self.dense].angular_velocity += inv_i * impulse;
+		let inv_i = self.storage.masses_hot[self.dense].inverse_inertia_tensor;
+		self.storage.motions_hot[self.dense].angular_velocity += inv_i * impulse;
 		self.wake();
 		Ok(())
 	}
@@ -398,8 +437,8 @@ impl<'a> BodyMut<'a> {
 			return Err(PhysicsError::InvalidValue("non-finite force or point"));
 		}
 		let r = world_point - self.storage.poses[self.dense].position;
-		self.storage.motions[self.dense].external_force += force;
-		self.storage.motions[self.dense].external_torque += r.cross(force);
+		self.storage.motions_cold[self.dense].external_force += force;
+		self.storage.motions_cold[self.dense].external_torque += r.cross(force);
 		self.wake();
 		Ok(())
 	}
@@ -414,9 +453,9 @@ impl<'a> BodyMut<'a> {
 			return Err(PhysicsError::InvalidValue("non-finite impulse or point"));
 		}
 		let r = world_point - self.storage.poses[self.dense].position;
-		let mass = self.storage.masses[self.dense];
-		self.storage.motions[self.dense].linear_velocity += impulse * mass.inverse_mass;
-		self.storage.motions[self.dense].angular_velocity += mass.inverse_inertia_tensor * r.cross(impulse);
+		let mass = self.storage.masses_hot[self.dense];
+		self.storage.motions_hot[self.dense].linear_velocity += impulse * mass.inverse_mass;
+		self.storage.motions_hot[self.dense].angular_velocity += mass.inverse_inertia_tensor * r.cross(impulse);
 		self.wake();
 		Ok(())
 	}
@@ -441,7 +480,7 @@ impl<'a> BodyMut<'a> {
 			dq = -dq;
 		}
 		let (axis, angle) = dq.to_axis_angle();
-		let mot = &mut self.storage.motions[self.dense];
+		let mot = &mut self.storage.motions_hot[self.dense];
 		mot.linear_velocity = (target_pose.position - pose.position) * inv_dt;
 		mot.angular_velocity = if angle.is_finite() && angle.abs() > 1e-6 {
 			axis * (angle * inv_dt)
@@ -460,13 +499,13 @@ impl<'a> BodyMut<'a> {
 		if body_type != BodyType::Dynamic {
 			state.set_sleeping(false);
 			state.sleep_timer = 0.0;
-			self.storage.motions[self.dense].linear_velocity = Vec3::ZERO;
-			self.storage.motions[self.dense].angular_velocity = Vec3::ZERO;
-			self.storage.masses[self.dense].inverse_mass = 0.0;
-			self.storage.masses[self.dense].inverse_inertia_tensor = Mat3::ZERO;
+			self.storage.motions_hot[self.dense].linear_velocity = Vec3::ZERO;
+			self.storage.motions_hot[self.dense].angular_velocity = Vec3::ZERO;
+			self.storage.masses_hot[self.dense].inverse_mass = 0.0;
+			self.storage.masses_hot[self.dense].inverse_inertia_tensor = baryon_math::SymMat3::ZERO;
 		} else {
-			let m = self.storage.masses[self.dense].mass;
-			self.storage.masses[self.dense].inverse_mass = if m > 0.0 { m.recip() } else { 1.0 };
+			let m = self.storage.masses_cold[self.dense].mass;
+			self.storage.masses_hot[self.dense].inverse_mass = if m > 0.0 { m.recip() } else { 1.0 };
 			self.wake();
 			self.update_world_inertia();
 		}
@@ -490,6 +529,9 @@ impl<'a> BodyMut<'a> {
 			};
 			self.storage.colliders[self.dense].tree_node = Some(new_node);
 			self.storage.colliders[self.dense].aabb_dirty = false;
+			*self.static_meta_valid = false;
+			self.dynamic_bvh_empty
+				.store(self.dynamic_bvh.is_empty(), std::sync::atomic::Ordering::Release);
 		}
 		*self.dynamic_handles_dirty = true;
 		self.wake_neighbors();
@@ -505,15 +547,15 @@ impl<'a> BodyMut<'a> {
 		if !mass.is_finite() || mass <= 0.0 {
 			return Err(PhysicsError::InvalidValue("mass must be positive and finite"));
 		}
-		let old_mass = self.storage.masses[self.dense].mass;
+		let old_mass = self.storage.masses_cold[self.dense].mass;
 		if old_mass > 0.0 {
 			let scale = mass / old_mass;
-			let scaled_i = self.storage.masses[self.dense].local_inertia_tensor * scale;
-			self.storage.masses[self.dense].set_local_inertia(scaled_i)?;
+			let scaled_i = self.storage.masses_cold[self.dense].local_inertia_tensor * scale;
+			self.storage.set_local_inertia(self.dense, scaled_i)?;
 		}
-		self.storage.masses[self.dense].mass = mass;
+		self.storage.masses_cold[self.dense].mass = mass;
 		if self.storage.states[self.dense].body_type == BodyType::Dynamic {
-			self.storage.masses[self.dense].inverse_mass = mass.recip();
+			self.storage.masses_hot[self.dense].inverse_mass = mass.recip();
 		}
 		self.wake();
 		self.update_world_inertia();
@@ -526,7 +568,7 @@ impl<'a> BodyMut<'a> {
 	///
 	/// Returns [`PhysicsError::SingularInertiaTensor`] if `inertia` is singular or non-finite.
 	pub fn set_local_inertia(&mut self, inertia: Mat3) -> Result<(), PhysicsError> {
-		self.storage.masses[self.dense].set_local_inertia(inertia)?;
+		self.storage.set_local_inertia(self.dense, inertia)?;
 		self.update_world_inertia();
 		Ok(())
 	}
@@ -568,8 +610,8 @@ impl<'a> BodyMut<'a> {
 		if !linear.is_finite() || !angular.is_finite() || linear < 0.0 || angular < 0.0 {
 			return Err(PhysicsError::InvalidValue("invalid damping values"));
 		}
-		self.storage.motions[self.dense].linear_damping = linear;
-		self.storage.motions[self.dense].angular_damping = angular;
+		self.storage.motions_cold[self.dense].linear_damping = linear;
+		self.storage.motions_cold[self.dense].angular_damping = angular;
 		Ok(())
 	}
 
@@ -582,7 +624,7 @@ impl<'a> BodyMut<'a> {
 		if !scale.is_finite() {
 			return Err(PhysicsError::InvalidValue("non-finite gravity scale"));
 		}
-		self.storage.motions[self.dense].gravity_scale = scale;
+		self.storage.motions_cold[self.dense].gravity_scale = scale;
 		self.wake();
 		Ok(())
 	}
@@ -605,7 +647,7 @@ impl<'a> BodyMut<'a> {
 	/// Sets world-space locked translation/rotation degrees of freedom and updates inertia.
 	pub fn set_locked_axes(&mut self, locked: LockAxis) {
 		self.storage.states[self.dense].locked_axes = locked;
-		let motion = &mut self.storage.motions[self.dense];
+		let motion = &mut self.storage.motions_hot[self.dense];
 		if locked.contains(LockAxis::LINEAR_X) {
 			motion.linear_velocity.x = 0.0;
 		}
@@ -630,6 +672,9 @@ impl<'a> BodyMut<'a> {
 	/// Replaces the collision layer/mask filter.
 	pub fn set_filter(&mut self, filter: CollisionFilter) {
 		self.storage.colliders[self.dense].filter = filter;
+		if self.storage.states[self.dense].body_type == BodyType::Static {
+			*self.static_meta_valid = false;
+		}
 		self.wake_neighbors();
 	}
 

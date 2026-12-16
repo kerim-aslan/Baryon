@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::{BodyFlags, BodyHandle, LockAxis, PhysicsError};
-use baryon_math::{Mat3, Quat, Vec3, try_inverse_mat3};
+use baryon_math::{Mat3, Quat, SymMat3, Vec3, try_inverse_mat3};
 
 /// Rigid body simulation mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -46,6 +46,47 @@ impl CollisionFilter {
 	}
 }
 
+/// Hot velocity slice (24B) accessed during velocity/position integration and solver sync.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct MotionHot {
+	/// World-space linear velocity (m/s).
+	pub linear_velocity: Vec3,
+	/// World-space angular velocity (rad/s).
+	pub angular_velocity: Vec3,
+}
+
+/// Cold damping, gravity scale, and accumulated forces (36B) accessed only during velocity integration.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct MotionCold {
+	/// Linear velocity damping factor (`1 / (1 + damping * dt)`).
+	pub linear_damping: f32,
+	/// Angular velocity damping factor (`1 / (1 + damping * dt)`).
+	pub angular_damping: f32,
+	/// Per-body scalar multiplier applied to the world acceleration field.
+	pub gravity_scale: f32,
+	/// Accumulated external force cleared after velocity integration (N).
+	pub external_force: Vec3,
+	/// Accumulated external torque cleared after velocity integration (N·m).
+	pub external_torque: Vec3,
+}
+
+impl Default for MotionCold {
+	#[inline]
+	fn default() -> Self {
+		Self {
+			linear_damping: 0.05,
+			angular_damping: 0.05,
+			gravity_scale: 1.0,
+			external_force: Vec3::ZERO,
+			external_torque: Vec3::ZERO,
+		}
+	}
+}
+
 /// Linear and angular velocities, damping, gravity scale, and accumulated forces.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -66,6 +107,42 @@ pub struct Motion {
 	pub external_torque: Vec3,
 }
 
+impl Motion {
+	/// Splits this [`Motion`] into hot (24B) and cold (36B) slices.
+	#[inline]
+	#[must_use]
+	pub const fn to_hot_cold(self) -> (MotionHot, MotionCold) {
+		(
+			MotionHot {
+				linear_velocity: self.linear_velocity,
+				angular_velocity: self.angular_velocity,
+			},
+			MotionCold {
+				linear_damping: self.linear_damping,
+				angular_damping: self.angular_damping,
+				gravity_scale: self.gravity_scale,
+				external_force: self.external_force,
+				external_torque: self.external_torque,
+			},
+		)
+	}
+
+	/// Reconstructs a full [`Motion`] from hot and cold slices.
+	#[inline]
+	#[must_use]
+	pub const fn from_hot_cold(hot: MotionHot, cold: MotionCold) -> Self {
+		Self {
+			linear_velocity: hot.linear_velocity,
+			angular_velocity: hot.angular_velocity,
+			linear_damping: cold.linear_damping,
+			angular_damping: cold.angular_damping,
+			gravity_scale: cold.gravity_scale,
+			external_force: cold.external_force,
+			external_torque: cold.external_torque,
+		}
+	}
+}
+
 impl Default for Motion {
 	#[inline]
 	fn default() -> Self {
@@ -81,53 +158,57 @@ impl Default for Motion {
 	}
 }
 
-/// Mass and local/world inertia tensors.
+/// Hot mass properties (28B): inverse mass and symmetric world-space inverse inertia tensor.
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct MassProps {
-	/// Body mass in kilograms.
-	pub mass: f32,
+pub struct MassPropsHot {
 	/// Inverse mass (`0.0` for static/kinematic bodies).
 	pub inverse_mass: f32,
-	/// Local-space 3x3 inertia tensor.
-	pub local_inertia_tensor: Mat3,
-	/// Inverse local-space 3x3 inertia tensor.
-	pub inverse_local_inertia_tensor: Mat3,
-	/// World-space inverse 3x3 inertia tensor projected onto unlocked angular axes.
-	pub inverse_inertia_tensor: Mat3,
+	/// Compact symmetric world-space inverse inertia tensor projected onto unlocked angular axes.
+	pub inverse_inertia_tensor: SymMat3,
 }
 
-impl Default for MassProps {
+impl Default for MassPropsHot {
 	#[inline]
 	fn default() -> Self {
 		Self {
-			mass: 1.0,
 			inverse_mass: 1.0,
-			local_inertia_tensor: Mat3::IDENTITY,
-			inverse_local_inertia_tensor: Mat3::IDENTITY,
-			inverse_inertia_tensor: Mat3::IDENTITY,
+			inverse_inertia_tensor: SymMat3::IDENTITY,
 		}
 	}
 }
 
-impl MassProps {
-	/// Sets the local-space inertia tensor and precomputes its scale-invariant inverse.
-	///
-	/// # Errors
-	///
-	/// Returns [`PhysicsError::SingularInertiaTensor`] if `inertia` is singular or non-finite.
-	pub fn set_local_inertia(&mut self, inertia: Mat3) -> Result<(), PhysicsError> {
-		let inv_local = try_inverse_mat3(inertia).ok_or(PhysicsError::SingularInertiaTensor)?;
-		self.local_inertia_tensor = inertia;
-		self.inverse_local_inertia_tensor = inv_local;
-		Ok(())
-	}
+/// Cold mass properties (76B): scalar mass and local-space inertia tensors.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct MassPropsCold {
+	/// Body mass in kilograms.
+	pub mass: f32,
+	/// Local-space 3x3 inertia tensor.
+	pub local_inertia_tensor: Mat3,
+	/// Inverse local-space 3x3 inertia tensor.
+	pub inverse_local_inertia_tensor: Mat3,
+}
 
-	/// Updates the world-space inverse inertia tensor given body orientation, type, and axis locks.
-	pub fn update_world_inertia(&mut self, orientation: Quat, body_type: BodyType, locked_axes: LockAxis) {
+impl Default for MassPropsCold {
+	#[inline]
+	fn default() -> Self {
+		Self {
+			mass: 1.0,
+			local_inertia_tensor: Mat3::IDENTITY,
+			inverse_local_inertia_tensor: Mat3::IDENTITY,
+		}
+	}
+}
+
+impl MassPropsCold {
+	/// Computes the compact world-space inverse inertia tensor given body orientation, type, and axis locks.
+	#[must_use]
+	pub fn compute_world_inertia(&self, orientation: Quat, body_type: BodyType, locked_axes: LockAxis) -> SymMat3 {
 		if body_type != BodyType::Dynamic || locked_axes.contains(LockAxis::ANGULAR_ALL) {
-			self.inverse_inertia_tensor = Mat3::ZERO;
-			return;
+			return SymMat3::ZERO;
 		}
 		let rot = Mat3::from_quat(orientation.normalize());
 		if !locked_axes.intersects(LockAxis::ANGULAR_ALL) {
@@ -139,13 +220,9 @@ impl MassProps {
 				&& il.z_axis.x == 0.0
 				&& il.z_axis.y == 0.0
 			{
-				self.inverse_inertia_tensor =
-					baryon_math::SymMat3::rotate_diagonal(&rot, Vec3::new(il.x_axis.x, il.y_axis.y, il.z_axis.z))
-						.to_mat3();
-			} else {
-				self.inverse_inertia_tensor = rot * self.inverse_local_inertia_tensor * rot.transpose();
+				return SymMat3::rotate_diagonal(&rot, Vec3::new(il.x_axis.x, il.y_axis.y, il.z_axis.z));
 			}
-			return;
+			return SymMat3::from_mat3(&(rot * self.inverse_local_inertia_tensor * rot.transpose()));
 		}
 
 		// Constrained-subspace inversion: invert the unlocked 1x1 or 2x2 subspace of I_world
@@ -195,11 +272,97 @@ impl MassProps {
 			}
 			_ => {}
 		}
-		self.inverse_inertia_tensor = Mat3::from_cols(
-			Vec3::new(inv[0][0], inv[1][0], inv[2][0]),
-			Vec3::new(inv[0][1], inv[1][1], inv[2][1]),
-			Vec3::new(inv[0][2], inv[1][2], inv[2][2]),
-		);
+		SymMat3 {
+			xx: inv[0][0],
+			yy: inv[1][1],
+			zz: inv[2][2],
+			xy: inv[0][1],
+			xz: inv[0][2],
+			yz: inv[1][2],
+		}
+	}
+}
+
+/// Mass and local/world inertia tensors.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct MassProps {
+	/// Body mass in kilograms.
+	pub mass: f32,
+	/// Inverse mass (`0.0` for static/kinematic bodies).
+	pub inverse_mass: f32,
+	/// Local-space 3x3 inertia tensor.
+	pub local_inertia_tensor: Mat3,
+	/// Inverse local-space 3x3 inertia tensor.
+	pub inverse_local_inertia_tensor: Mat3,
+	/// World-space inverse 3x3 inertia tensor projected onto unlocked angular axes.
+	pub inverse_inertia_tensor: Mat3,
+}
+
+impl Default for MassProps {
+	#[inline]
+	fn default() -> Self {
+		Self {
+			mass: 1.0,
+			inverse_mass: 1.0,
+			local_inertia_tensor: Mat3::IDENTITY,
+			inverse_local_inertia_tensor: Mat3::IDENTITY,
+			inverse_inertia_tensor: Mat3::IDENTITY,
+		}
+	}
+}
+
+impl MassProps {
+	/// Splits this [`MassProps`] into hot (28B) and cold (76B) slices.
+	#[inline]
+	#[must_use]
+	pub const fn to_hot_cold(self) -> (MassPropsHot, MassPropsCold) {
+		(
+			MassPropsHot {
+				inverse_mass: self.inverse_mass,
+				inverse_inertia_tensor: SymMat3::from_mat3(&self.inverse_inertia_tensor),
+			},
+			MassPropsCold {
+				mass: self.mass,
+				local_inertia_tensor: self.local_inertia_tensor,
+				inverse_local_inertia_tensor: self.inverse_local_inertia_tensor,
+			},
+		)
+	}
+
+	/// Reconstructs a full [`MassProps`] from hot and cold slices.
+	#[inline]
+	#[must_use]
+	pub const fn from_hot_cold(hot: MassPropsHot, cold: MassPropsCold) -> Self {
+		Self {
+			mass: cold.mass,
+			inverse_mass: hot.inverse_mass,
+			local_inertia_tensor: cold.local_inertia_tensor,
+			inverse_local_inertia_tensor: cold.inverse_local_inertia_tensor,
+			inverse_inertia_tensor: hot.inverse_inertia_tensor.to_mat3(),
+		}
+	}
+
+	/// Sets the local-space inertia tensor and precomputes its scale-invariant inverse.
+	///
+	/// # Errors
+	///
+	/// Returns [`PhysicsError::SingularInertiaTensor`] if `inertia` is singular or non-finite.
+	pub fn set_local_inertia(&mut self, inertia: Mat3) -> Result<(), PhysicsError> {
+		let inv_local = try_inverse_mat3(inertia).ok_or(PhysicsError::SingularInertiaTensor)?;
+		self.local_inertia_tensor = inertia;
+		self.inverse_local_inertia_tensor = inv_local;
+		Ok(())
+	}
+
+	/// Updates the world-space inverse inertia tensor given body orientation, type, and axis locks.
+	pub fn update_world_inertia(&mut self, orientation: Quat, body_type: BodyType, locked_axes: LockAxis) {
+		let cold = MassPropsCold {
+			mass: self.mass,
+			local_inertia_tensor: self.local_inertia_tensor,
+			inverse_local_inertia_tensor: self.inverse_local_inertia_tensor,
+		};
+		self.inverse_inertia_tensor = cold.compute_world_inertia(orientation, body_type, locked_axes).to_mat3();
 	}
 }
 

@@ -1,7 +1,7 @@
 // Copyright (C) 2025-2026 Kerim Aslan
 // SPDX-License-Identifier: GPL-3.0-only
 
-use super::{Shape, SupportingFace, compound, convex_hull};
+use super::{Shape, SupportingFace, compound};
 use baryon_core::PhysicsError;
 use baryon_math::{Aabb, Mat3, Pose, Vec3, try_normalize_vec3};
 use core::f32::consts::{FRAC_1_SQRT_2, PI, TAU};
@@ -33,7 +33,7 @@ pub(super) fn validate_shape(shape: &Shape) -> Result<(), PhysicsError> {
 				return Err(PhysicsError::DegenerateGeometry);
 			}
 		}
-		Shape::ConvexHull { vertices } => convex_hull::validate(vertices)?,
+		Shape::ConvexHull(hull) => hull.validate()?,
 		Shape::Triangle(t) => {
 			if !t.v0.is_finite() || !t.v1.is_finite() || !t.v2.is_finite() {
 				return Err(PhysicsError::DegenerateGeometry);
@@ -78,7 +78,7 @@ impl Shape {
 				Vec3::new(-*radius, Self::cone_base_y(*height), -*radius),
 				Vec3::new(*radius, Self::cone_apex_y(*height), *radius),
 			),
-			Self::ConvexHull { vertices } => convex_hull::local_aabb(vertices),
+			Self::ConvexHull(hull) => hull.local_aabb(),
 			Self::Triangle(tri) => tri.bounds(),
 			Self::StaticMesh(mesh) => mesh.bounds(),
 			Self::Heightfield(hf) => hf.bounds(),
@@ -144,7 +144,7 @@ impl Shape {
 				let iy = (0.3 * mass * r * r).max(MIN_I);
 				Mat3::from_diagonal(Vec3::new(ixz, iy, ixz))
 			}
-			Self::ConvexHull { vertices } => convex_hull::compute_inertia(vertices, mass, MIN_I)
+			Self::ConvexHull(hull) => hull.compute_inertia(mass, MIN_I)
 				.unwrap_or_else(|| aabb_inertia(self.compute_local_aabb().size(), mass, MIN_I)),
 			Self::Heightfield(_) | Self::StaticMesh(_) => Mat3::IDENTITY,
 			Self::Compound(children) => compound::compute_inertia(children, mass),
@@ -226,7 +226,7 @@ impl Shape {
 				};
 				pose.transform_point(local_res)
 			}
-			Self::ConvexHull { vertices } => convex_hull::support_point(vertices, pose, world_dir),
+			Self::ConvexHull(hull) => hull.support_point(pose, world_dir),
 			Self::Triangle(tri) => {
 				let local_dir = pose.orientation.conjugate() * world_dir;
 				let d0 = tri.v0.dot(local_dir);
@@ -335,8 +335,8 @@ impl Shape {
 					face.push(v1);
 				}
 			}
-			Self::ConvexHull { vertices } => {
-				convex_hull::fill_supporting_face(vertices, pose, dir, local_dir, &mut face);
+			Self::ConvexHull(hull) => {
+				hull.fill_supporting_face(pose, dir, local_dir, &mut face);
 			}
 			Self::Compound(_) | Self::StaticMesh(_) | Self::Heightfield(_) => {
 				face.face_id = 1;

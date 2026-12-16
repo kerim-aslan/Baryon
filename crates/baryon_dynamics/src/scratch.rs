@@ -13,7 +13,9 @@ pub(crate) struct ScratchArena {
 	bump: Bump,
 	pub(crate) ccd_candidates: Vec<(BodyHandle, usize)>,
 	pub(crate) ccd_updates: Vec<CcdUpdate>,
+	pub(crate) ccd_update_chunks: Vec<Vec<CcdUpdate>>,
 	pub(crate) narrowphase_slots: Vec<PairContactSlot>,
+	pub(crate) narrowphase_slot_chunks: Vec<Vec<PairContactSlot>>,
 	pub(crate) narrowphase_exits: Vec<(BodyPairKey, BodyHandle, BodyHandle, bool)>,
 }
 
@@ -33,7 +35,13 @@ impl ScratchArena {
 		self.bump.reset();
 		self.ccd_candidates.clear();
 		self.ccd_updates.clear();
+		for chunk in &mut self.ccd_update_chunks {
+			chunk.clear();
+		}
 		self.narrowphase_slots.clear();
+		for chunk in &mut self.narrowphase_slot_chunks {
+			chunk.clear();
+		}
 		self.narrowphase_exits.clear();
 	}
 }

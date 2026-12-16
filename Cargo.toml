@@ -44,7 +44,6 @@ slotmap = "1.0"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 rayon = "1.10"
-wide = "0.7"
 criterion = "0.5"
 rustc-hash = "2"
 bumpalo = { version = "3", features = ["collections"] }
@@ -56,7 +55,10 @@ baryon_dynamics = { path = "crates/baryon_dynamics" }
 [features]
 default = ["parallel", "wide_simd"]
 parallel = ["baryon_dynamics/parallel"]
-wide_simd = ["baryon_math/wide_simd", "baryon_dynamics/wide_simd"]
+wide_simd = [
+    "baryon_math/wide_simd",
+    "baryon_dynamics/wide_simd",
+]
 serde = [
     "baryon_math/serde",
     "baryon_core/serde",
@@ -104,3 +106,11 @@ harness = false
 
 [lints]
 workspace = true
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+
+[profile.bench]
+inherits = "release"

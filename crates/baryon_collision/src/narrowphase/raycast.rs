@@ -3,7 +3,7 @@
 
 use super::NarrowPhase;
 use crate::query::RaycastHit;
-use crate::shape::{HeightfieldData, Shape, StaticMeshData, Triangle};
+use crate::shape::{ConvexHullData, HeightfieldData, Shape, StaticMeshData, Triangle};
 use baryon_math::{Pose, Ray, Vec3, try_normalize_vec3};
 
 impl NarrowPhase {
@@ -17,7 +17,7 @@ impl NarrowPhase {
 			Shape::Cylinder { radius, half_height } => raycast_cylinder(*radius, *half_height, pose, ray),
 			Shape::Cone { radius, height } => raycast_cone(*radius, *height, pose, ray),
 			Shape::Triangle(tri) => raycast_triangle(tri, pose, ray),
-			Shape::ConvexHull { .. } => raycast_convex_hull(shape, pose, ray),
+			Shape::ConvexHull(hull) => raycast_convex_hull(hull, pose, ray),
 			Shape::StaticMesh(mesh) => raycast_static_mesh(mesh, pose, ray),
 			Shape::Heightfield(hf) => raycast_heightfield(hf, pose, ray),
 			Shape::Compound(children) => {
@@ -396,61 +396,25 @@ fn raycast_triangle(tri: &Triangle, pose: &Pose, ray: &Ray) -> Option<RaycastHit
 	})
 }
 
-fn raycast_convex_hull(hull: &Shape, pose: &Pose, ray: &Ray) -> Option<RaycastHit> {
-	let probe = Shape::Sphere { radius: 0.0 };
-	let hull_aabb = hull.compute_local_aabb().transform_by_pose(pose);
-	let t_start = hull_aabb.test_ray(ray)?.max(0.0);
-	let mut t = t_start;
-	let mut last_norm = -ray.direction;
-
-	for _ in 0..64 {
-		let p = ray.point_at(t);
-		let (dist, _, pt_hull) = NarrowPhase::gjk_distance(&probe, &Pose::from_position(p), hull, pose);
-		if dist > 1e-5
-			&& let Some(n) = try_normalize_vec3(p - pt_hull)
-		{
-			last_norm = n;
-		}
-		if dist <= 5e-4 {
-			return Some(RaycastHit {
-				position: p,
-				normal: last_norm,
-				distance: t,
-				body: None,
-			});
-		}
-		let closing = ray.direction.dot(pt_hull - p) / dist;
-		if closing <= 1e-5 {
-			break;
-		}
-		t += (dist - 2.5e-4).max(1e-4) / closing;
-		if t > ray.max_distance {
-			break;
-		}
-	}
-	None
+fn raycast_convex_hull(hull: &ConvexHullData, pose: &Pose, ray: &Ray) -> Option<RaycastHit> {
+	let local_origin = pose.inverse_transform_point(ray.origin);
+	let local_dir = pose.orientation.conjugate() * ray.direction;
+	let (t, local_norm) = hull.raycast_local(local_origin, local_dir, ray.max_distance)?;
+	let normal = try_normalize_vec3(pose.orientation * local_norm).unwrap_or(-ray.direction);
+	Some(RaycastHit {
+		position: ray.point_at(t),
+		normal,
+		distance: t,
+		body: None,
+	})
 }
 
 fn raycast_static_mesh(mesh: &StaticMeshData, pose: &Pose, ray: &Ray) -> Option<RaycastHit> {
 	let local_origin = pose.inverse_transform_point(ray.origin);
 	let local_dir = pose.orientation.conjugate() * ray.direction;
 	let local_ray = Ray::try_new(local_origin, local_dir, ray.max_distance)?;
-
-	let mut closest_t = ray.max_distance;
-	let mut best_norm = Vec3::Y;
-	let mut hit_any = false;
-	mesh.query_ray_swept(local_origin, local_ray.direction, Vec3::ZERO, ray.max_distance, |tri, best_t| {
-		if let Some((t, n)) = raycast_triangle_local(tri, local_origin, local_ray.direction, *best_t)
-			&& (!hit_any || t < *best_t)
-		{
-			*best_t = t;
-			closest_t = t;
-			best_norm = n;
-			hit_any = true;
-		}
-	});
-
-	hit_any.then(|| RaycastHit {
+	let (closest_t, best_norm) = mesh.raycast_local(local_origin, local_ray.direction, ray.max_distance)?;
+	Some(RaycastHit {
 		position: ray.point_at(closest_t),
 		normal: try_normalize_vec3(pose.orientation * best_norm).unwrap_or(Vec3::Y),
 		distance: closest_t,
@@ -462,25 +426,8 @@ fn raycast_heightfield(hf: &HeightfieldData, pose: &Pose, ray: &Ray) -> Option<R
 	let local_origin = pose.inverse_transform_point(ray.origin);
 	let local_dir = pose.orientation.conjugate() * ray.direction;
 	let local_ray = Ray::try_new(local_origin, local_dir, ray.max_distance)?;
-	let local_aabb = local_ray.compute_aabb();
-	if !hf.bounds().intersects(&local_aabb) {
-		return None;
-	}
-
-	let mut closest_t = ray.max_distance;
-	let mut best_norm = Vec3::Y;
-	let mut hit_any = false;
-	hf.query_triangles(&local_aabb, |tri| {
-		if let Some((t, n)) = raycast_triangle_local(tri, local_origin, local_dir, closest_t)
-			&& (!hit_any || t < closest_t)
-		{
-			closest_t = t;
-			best_norm = n;
-			hit_any = true;
-		}
-	});
-
-	hit_any.then(|| RaycastHit {
+	let (closest_t, best_norm) = hf.raycast_local(local_origin, local_ray.direction, ray.max_distance)?;
+	Some(RaycastHit {
 		position: ray.point_at(closest_t),
 		normal: try_normalize_vec3(pose.orientation * best_norm).unwrap_or(Vec3::Y),
 		distance: closest_t,

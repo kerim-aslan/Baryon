@@ -303,7 +303,7 @@ impl ManifoldStore {
 
 	#[must_use]
 	pub(crate) fn total_contact_count(&self) -> usize {
-		self.manifolds.iter().map(|m| m.contact_count).sum()
+		self.manifolds.iter().map(|m| m.contact_count as usize).sum()
 	}
 
 	#[cfg(feature = "serde")]

@@ -1,9 +1,11 @@
 // Copyright (C) 2025-2026 Kerim Aslan
 // SPDX-License-Identifier: GPL-3.0-only
 
-use baryon_math::{Aabb, Ray, Vec3, Vec3x4};
+use baryon_math::{Aabb, Ray, Vec3, Vec3x4, Vec3x8};
+use core::hint::likely;
 
 const NONE: u32 = u32::MAX;
+const LEAF_TAG: u32 = 1u32 << 31;
 
 #[cfg(feature = "serde")]
 mod opt_u32_sentinel {
@@ -19,6 +21,76 @@ mod opt_u32_sentinel {
 	pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
 		let opt = Option::<u32>::deserialize(d)?;
 		Ok(opt.unwrap_or(NONE))
+	}
+}
+
+/// Precomputed ray data for fast repeated BVH slab and root-AABB tests.
+#[derive(Debug, Clone, Copy)]
+pub struct PreparedRay {
+	/// Underlying ray origin, direction, and maximum distance.
+	pub ray: Ray,
+	/// Reciprocal ray direction per axis (`0.0` for parallel axes indicated in `parallel_mask`).
+	pub inv_dir: Vec3,
+	/// Precomputed `-ray.origin * inv_dir` per axis for FMA slab tests.
+	pub neg_orig_inv_dir: Vec3,
+	/// Bitmask (`bit 0..=2`) marking axes where `|ray.direction[axis]| < 1e-12`.
+	pub parallel_mask: u8,
+}
+
+impl PreparedRay {
+	/// Precomputes reciprocal directions and `-origin * inv_dir` for `ray`.
+	#[inline]
+	#[must_use]
+	pub fn new(ray: Ray) -> Self {
+		let mut parallel_mask = 0u8;
+		let mut inv_dir = Vec3::ZERO;
+		let mut neg_orig_inv_dir = Vec3::ZERO;
+		for axis in 0..3 {
+			let d = ray.direction[axis];
+			if d.abs() < 1e-12 {
+				parallel_mask |= 1 << axis;
+			} else {
+				let inv = d.recip();
+				inv_dir[axis] = inv;
+				neg_orig_inv_dir[axis] = -ray.origin[axis] * inv;
+			}
+		}
+		Self {
+			ray,
+			inv_dir,
+			neg_orig_inv_dir,
+			parallel_mask,
+		}
+	}
+
+	/// Returns a copy with `ray.max_distance` replaced without recomputing direction reciprocals.
+	#[inline]
+	#[must_use]
+	pub const fn with_max_distance(mut self, max_distance: f32) -> Self {
+		self.ray.max_distance = max_distance;
+		self
+	}
+
+	/// Tests `aabb` against this prepared ray, returning entry distance `t_enter` in `[0.0, ray.max_distance]`.
+	#[inline]
+	#[must_use]
+	pub fn test_aabb(&self, aabb: &Aabb) -> Option<f32> {
+		if likely(self.parallel_mask == 0) {
+			let t1 = aabb.min * self.inv_dir + self.neg_orig_inv_dir;
+			let t2 = aabb.max * self.inv_dir + self.neg_orig_inv_dir;
+			let tmin = t1.min(t2);
+			let tmax = t1.max(t2);
+			let t_enter = tmin.x.max(tmin.y).max(tmin.z).max(0.0);
+			let t_exit = tmax.x.min(tmax.y).min(tmax.z).min(self.ray.max_distance);
+			(t_exit >= t_enter).then_some(t_enter)
+		} else {
+			aabb.test_ray_inv(
+				self.ray.origin,
+				self.inv_dir,
+				self.parallel_mask,
+				self.ray.max_distance,
+			)
+		}
 	}
 }
 
@@ -61,6 +133,10 @@ struct QuadAabb4 {
 	max: Vec3x4,
 	children: [u32; 4],
 	valid_mask: u8,
+	#[cfg_attr(feature = "serde", serde(default))]
+	leaf_mask: u8,
+	#[cfg_attr(feature = "serde", serde(default))]
+	tags_valid: bool,
 }
 
 impl QuadAabb4 {
@@ -69,7 +145,53 @@ impl QuadAabb4 {
 		max: Vec3x4::splat(Aabb::EMPTY.max),
 		children: [NONE; 4],
 		valid_mask: 0,
+		leaf_mask: 0,
+		tags_valid: false,
 	};
+}
+
+/// Flattened 8-wide internal node for static BVH8 acceleration.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+struct FlatBvh8Node {
+	min: Vec3x8,
+	max: Vec3x8,
+	/// Index into `FlatBvh8::nodes` (when `leaf_mask` bit is 0) or `FlatBvh8::leaves` (when bit is 1).
+	children: [u32; 8],
+	valid_mask: u8,
+	leaf_mask: u8,
+}
+
+impl FlatBvh8Node {
+	const EMPTY: Self = Self {
+		min: Vec3x8::splat(Aabb::EMPTY.min),
+		max: Vec3x8::splat(Aabb::EMPTY.max),
+		children: [NONE; 8],
+		valid_mask: 0,
+		leaf_mask: 0,
+	};
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+struct FlatBvh8<T: Copy + Eq> {
+	nodes: Vec<FlatBvh8Node>,
+	leaves: Vec<T>,
+	root_aabb: Aabb,
+}
+
+#[derive(Debug, Clone, Default)]
+struct QuadBatchScratch {
+	dirty_quads: Vec<u32>,
+	dirty_marks: Vec<u32>,
+	stamp: u32,
+}
+
+impl PartialEq for QuadBatchScratch {
+	#[inline]
+	fn eq(&self, _other: &Self) -> bool {
+		true
+	}
 }
 
 /// Arena-based AVL-balanced dynamic AABB tree using compact `u32` indices.
@@ -79,6 +201,8 @@ pub struct DynamicBvh<T: Copy + Eq> {
 	nodes: Vec<BvhNode<T>>,
 	#[cfg_attr(feature = "serde", serde(default))]
 	quads: Vec<QuadAabb4>,
+	#[cfg_attr(feature = "serde", serde(default))]
+	flat8: Option<FlatBvh8<T>>,
 	root: Option<u32>,
 	free_list: Option<u32>,
 	update_leaf_calls: u64,
@@ -88,6 +212,8 @@ pub struct DynamicBvh<T: Copy + Eq> {
 	defer_quad_refresh: bool,
 	#[cfg_attr(feature = "serde", serde(skip))]
 	quads_dirty: bool,
+	#[cfg_attr(feature = "serde", serde(skip))]
+	batch_scratch: QuadBatchScratch,
 }
 
 impl<T: Copy + Eq> Default for DynamicBvh<T> {
@@ -109,13 +235,26 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 		Self {
 			nodes: Vec::with_capacity(256),
 			quads: Vec::with_capacity(256),
+			flat8: None,
 			root: None,
 			free_list: None,
 			update_leaf_calls: 0,
 			refit_counter: 0,
 			defer_quad_refresh: false,
 			quads_dirty: false,
+			batch_scratch: QuadBatchScratch {
+				dirty_quads: Vec::new(),
+				dirty_marks: Vec::new(),
+				stamp: 1,
+			},
 		}
+	}
+
+	/// Returns `true` if a flattened 8-wide BVH snapshot has been built and is up to date.
+	#[inline]
+	#[must_use]
+	pub const fn has_flat_bvh8(&self) -> bool {
+		self.flat8.is_some()
 	}
 
 	/// Returns `true` if the BVH contains no leaves.
@@ -129,19 +268,25 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 	pub fn clear(&mut self) {
 		self.nodes.clear();
 		self.quads.clear();
+		self.flat8 = None;
 		self.root = None;
 		self.free_list = None;
 		self.refit_counter = 0;
 		self.defer_quad_refresh = false;
 		self.quads_dirty = false;
+		self.batch_scratch.dirty_quads.clear();
 	}
 
 	/// Defers 4-wide quad cache updates until [`Self::end_batch_update`] is called.
 	pub fn begin_batch_update(&mut self) {
 		self.defer_quad_refresh = true;
+		self.batch_scratch.dirty_quads.clear();
+		if self.batch_scratch.stamp == 0 {
+			self.batch_scratch.stamp = 1;
+		}
 	}
 
-	/// Ends a batch update and rebuilds the 4-wide quad cache in a single linear pass if any nodes changed.
+	/// Ends a batch update and refreshes only internal 4-wide quad nodes touched during the batch.
 	pub fn end_batch_update(&mut self) {
 		self.defer_quad_refresh = false;
 		if !self.quads_dirty {
@@ -151,13 +296,153 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 		if self.quads.len() < self.nodes.len() {
 			self.quads.resize(self.nodes.len(), QuadAabb4::EMPTY);
 		}
-		for i in 0..self.nodes.len() {
-			if self.nodes[i].height > 0 {
-				self.refresh_quad_node(i as u32);
-			} else {
-				self.quads[i] = QuadAabb4::EMPTY;
+		for idx_pos in 0..self.batch_scratch.dirty_quads.len() {
+			let idx = self.batch_scratch.dirty_quads[idx_pos];
+			let i = idx as usize;
+			if i < self.nodes.len() {
+				if self.nodes[i].height > 0 {
+					self.refresh_quad_node(idx);
+				} else {
+					self.quads[i] = QuadAabb4::EMPTY;
+				}
 			}
 		}
+		self.batch_scratch.dirty_quads.clear();
+		let next_stamp = self.batch_scratch.stamp.wrapping_add(1);
+		if next_stamp == 0 {
+			self.batch_scratch.dirty_marks.fill(0);
+			self.batch_scratch.stamp = 1;
+		} else {
+			self.batch_scratch.stamp = next_stamp;
+		}
+	}
+
+	/// Builds an immutable flat 8-wide BVH snapshot for static acceleration (automatically invalidated on tree edits).
+	pub fn build_flat_bvh8(&mut self) {
+		let Some(root) = self.root else {
+			self.flat8 = None;
+			return;
+		};
+		let root_node = &self.nodes[root as usize];
+		if root_node.is_leaf() {
+			let mut leaves = Vec::with_capacity(1);
+			if let Some(payload) = root_node.payload {
+				leaves.push(payload);
+			} else {
+				self.flat8 = None;
+				return;
+			}
+			let mut mins = [Aabb::EMPTY.min; 8];
+			let mut maxs = [Aabb::EMPTY.max; 8];
+			mins[0] = root_node.aabb.min;
+			maxs[0] = root_node.aabb.max;
+			let mut children = [NONE; 8];
+			children[0] = 0;
+			self.flat8 = Some(FlatBvh8 {
+				nodes: vec![FlatBvh8Node {
+					min: Vec3x8::from_vecs(mins),
+					max: Vec3x8::from_vecs(maxs),
+					children,
+					valid_mask: 1,
+					leaf_mask: 1,
+				}],
+				leaves,
+				root_aabb: root_node.aabb,
+			});
+			return;
+		}
+
+		let mut out_nodes = Vec::with_capacity((self.nodes.len() / 6).max(4));
+		let mut out_leaves = Vec::with_capacity((self.nodes.len() / 2).max(4));
+		out_nodes.push(FlatBvh8Node::EMPTY);
+		let mut work: Vec<(usize, u32)> = Vec::new();
+		work.push((0, root));
+
+		while let Some((flat_idx, src_idx)) = work.pop() {
+			let sn = &self.nodes[src_idx as usize];
+			let mut frontier = [NONE; 8];
+			let mut f_len = 0usize;
+			if sn.left != NONE {
+				frontier[f_len] = sn.left;
+				f_len += 1;
+			}
+			if sn.right != NONE {
+				frontier[f_len] = sn.right;
+				f_len += 1;
+			}
+
+			while f_len < 8 {
+				let mut best_slot = usize::MAX;
+				let mut best_area = -1.0_f32;
+				for slot in 0..f_len {
+					let bn = &self.nodes[frontier[slot] as usize];
+					if !bn.is_leaf() {
+						let area = bn.aabb.surface_area();
+						if area > best_area {
+							best_area = area;
+							best_slot = slot;
+						}
+					}
+				}
+				if best_slot == usize::MAX {
+					break;
+				}
+				let exp = &self.nodes[frontier[best_slot] as usize];
+				if exp.left != NONE && exp.right != NONE {
+					frontier[best_slot] = exp.left;
+					frontier[f_len] = exp.right;
+					f_len += 1;
+				} else if exp.left != NONE {
+					frontier[best_slot] = exp.left;
+				} else if exp.right != NONE {
+					frontier[best_slot] = exp.right;
+				} else {
+					break;
+				}
+			}
+
+			let mut mins = [Aabb::EMPTY.min; 8];
+			let mut maxs = [Aabb::EMPTY.max; 8];
+			let mut children = [NONE; 8];
+			let mut valid_mask = 0u8;
+			let mut leaf_mask = 0u8;
+
+			for lane in 0..f_len {
+				let c_idx = frontier[lane];
+				let cn = &self.nodes[c_idx as usize];
+				mins[lane] = cn.aabb.min;
+				maxs[lane] = cn.aabb.max;
+				if cn.is_leaf() {
+					if let Some(payload) = cn.payload {
+						let leaf_idx = out_leaves.len() as u32;
+						out_leaves.push(payload);
+						children[lane] = leaf_idx;
+						valid_mask |= 1u8 << lane;
+						leaf_mask |= 1u8 << lane;
+					}
+				} else {
+					let next_flat_idx = out_nodes.len();
+					out_nodes.push(FlatBvh8Node::EMPTY);
+					children[lane] = next_flat_idx as u32;
+					valid_mask |= 1u8 << lane;
+					work.push((next_flat_idx, c_idx));
+				}
+			}
+
+			out_nodes[flat_idx] = FlatBvh8Node {
+				min: Vec3x8::from_vecs(mins),
+				max: Vec3x8::from_vecs(maxs),
+				children,
+				valid_mask,
+				leaf_mask,
+			};
+		}
+
+		self.flat8 = Some(FlatBvh8 {
+			nodes: out_nodes,
+			leaves: out_leaves,
+			root_aabb: root_node.aabb,
+		});
 	}
 
 	/// Returns the total number of `update_leaf*` calls executed on this tree.
@@ -220,6 +505,19 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 	fn refresh_quad_node(&mut self, idx: u32) {
 		if self.defer_quad_refresh {
 			self.quads_dirty = true;
+			if idx != NONE {
+				let i = idx as usize;
+				if i >= self.batch_scratch.dirty_marks.len() {
+					self.batch_scratch.dirty_marks.resize(self.nodes.len(), 0);
+				}
+				if self.batch_scratch.stamp == 0 {
+					self.batch_scratch.stamp = 1;
+				}
+				if self.batch_scratch.dirty_marks[i] != self.batch_scratch.stamp {
+					self.batch_scratch.dirty_marks[i] = self.batch_scratch.stamp;
+					self.batch_scratch.dirty_quads.push(idx);
+				}
+			}
 			return;
 		}
 		if idx == NONE {
@@ -277,12 +575,16 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 		let mut mins = [Aabb::EMPTY.min; 4];
 		let mut maxs = [Aabb::EMPTY.max; 4];
 		let mut valid_mask = 0u8;
+		let mut leaf_mask = 0u8;
 		for k in 0..count {
 			let c = children[k];
-			let aabb = self.nodes[c as usize].aabb;
-			mins[k] = aabb.min;
-			maxs[k] = aabb.max;
+			let cn = &self.nodes[c as usize];
+			mins[k] = cn.aabb.min;
+			maxs[k] = cn.aabb.max;
 			valid_mask |= 1u8 << k;
+			if cn.is_leaf() {
+				leaf_mask |= 1u8 << k;
+			}
 		}
 
 		self.quads[i] = QuadAabb4 {
@@ -290,6 +592,8 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 			max: Vec3x4::from_vecs(maxs),
 			children,
 			valid_mask,
+			leaf_mask,
+			tags_valid: true,
 		};
 	}
 
@@ -376,6 +680,7 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 	///
 	/// Panics if `node_index` does not refer to a leaf carrying a payload.
 	pub fn refit_leaf_in_place(&mut self, node_index: u32, fat_aabb: Aabb) -> u32 {
+		self.flat8 = None;
 		let _ = self.nodes[node_index as usize]
 			.payload
 			.expect("leaf must carry payload");
@@ -587,6 +892,47 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 	/// Produces the same hit set as [`Self::query_aabb`] (potentially in a different visit order)
 	/// while testing up to four 2-level child AABBs simultaneously per internal node.
 	pub fn query_aabb_4wide(&self, query: &Aabb, mut callback: impl FnMut(T)) {
+		if let Some(ref flat8) = self.flat8 {
+			if flat8.nodes.is_empty() || !flat8.root_aabb.intersects(query) {
+				return;
+			}
+			let q_min = Vec3x8::splat(query.min);
+			let q_max = Vec3x8::splat(query.max);
+			let mut stack = [0u32; 256];
+			let mut sp = 1usize;
+			stack[0] = 0u32;
+			let mut overflow: Vec<u32> = Vec::new();
+			while sp > 0 || !overflow.is_empty() {
+				let idx = if let Some(top) = overflow.pop() {
+					top
+				} else {
+					sp -= 1;
+					stack[sp]
+				};
+				let node = &flat8.nodes[idx as usize];
+				let hit = Vec3x8::aabb_overlap_mask(node.min, node.max, q_min, q_max) & node.valid_mask;
+				let mut leaf_hits = hit & node.leaf_mask;
+				while leaf_hits != 0 {
+					let lane = leaf_hits.trailing_zeros() as usize;
+					leaf_hits &= leaf_hits - 1;
+					callback(flat8.leaves[node.children[lane] as usize]);
+				}
+				let mut internal_hits = hit & !node.leaf_mask;
+				while internal_hits != 0 {
+					let lane = internal_hits.trailing_zeros() as usize;
+					internal_hits &= internal_hits - 1;
+					let child = node.children[lane];
+					if sp < stack.len() && overflow.is_empty() {
+						stack[sp] = child;
+						sp += 1;
+					} else {
+						overflow.push(child);
+					}
+				}
+			}
+			return;
+		}
+
 		let Some(root) = self.root else {
 			return;
 		};
@@ -622,21 +968,45 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 			if let Some(quad) = quads.get(idx as usize)
 				&& quad.valid_mask != 0
 			{
-				let mut mask = Vec3x4::aabb_overlap_mask(quad.min, quad.max, q_min, q_max) & quad.valid_mask;
-				while mask != 0 {
-					let lane = mask.trailing_zeros() as usize;
-					mask &= mask - 1;
-					let child_idx = quad.children[lane];
-					let child = &nodes[child_idx as usize];
-					if child.is_leaf() {
-						if let Some(payload) = child.payload {
+				let hit = Vec3x4::aabb_overlap_mask(quad.min, quad.max, q_min, q_max) & quad.valid_mask;
+				if likely(quad.tags_valid) {
+					let mut leaf_hits = hit & quad.leaf_mask;
+					while leaf_hits != 0 {
+						let lane = leaf_hits.trailing_zeros() as usize;
+						leaf_hits &= leaf_hits - 1;
+						if let Some(payload) = nodes[quad.children[lane] as usize].payload {
 							callback(payload);
 						}
-					} else if sp < stack.len() && overflow.is_empty() {
-						stack[sp] = child_idx;
-						sp += 1;
-					} else {
-						overflow.push(child_idx);
+					}
+					let mut internal_hits = hit & !quad.leaf_mask;
+					while internal_hits != 0 {
+						let lane = internal_hits.trailing_zeros() as usize;
+						internal_hits &= internal_hits - 1;
+						let child_idx = quad.children[lane];
+						if sp < stack.len() && overflow.is_empty() {
+							stack[sp] = child_idx;
+							sp += 1;
+						} else {
+							overflow.push(child_idx);
+						}
+					}
+				} else {
+					let mut mask = hit;
+					while mask != 0 {
+						let lane = mask.trailing_zeros() as usize;
+						mask &= mask - 1;
+						let child_idx = quad.children[lane];
+						let child = &nodes[child_idx as usize];
+						if child.is_leaf() {
+							if let Some(payload) = child.payload {
+								callback(payload);
+							}
+						} else if sp < stack.len() && overflow.is_empty() {
+							stack[sp] = child_idx;
+							sp += 1;
+						} else {
+							overflow.push(child_idx);
+						}
 					}
 				}
 			} else {
@@ -675,33 +1045,130 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 
 	/// Front-to-back ray traversal with dynamic `t_max` pruning.
 	/// `callback(payload, current_t_max)` returns the updated (tightened) `t_max`.
-	pub fn query_ray_pruned(&self, ray: &Ray, mut callback: impl FnMut(T, f32) -> f32) {
+	pub fn query_ray_pruned(&self, ray: &Ray, callback: impl FnMut(T, f32) -> f32) {
+		let prepared = PreparedRay::new(*ray);
+		self.query_prepared_ray_pruned(&prepared, callback);
+	}
+
+	/// Front-to-back traversal using a [`PreparedRay`], dynamically pruning with tightened `t_max`.
+	pub fn query_prepared_ray_pruned(&self, prepared: &PreparedRay, callback: impl FnMut(T, f32) -> f32) {
+		let Some(root_aabb) = self.root_aabb() else {
+			return;
+		};
+		let Some(root_t) = prepared.test_aabb(&root_aabb) else {
+			return;
+		};
+		self.query_prepared_ray_pruned_with_root_t(prepared, root_t, callback);
+	}
+
+	/// Front-to-back traversal using a [`PreparedRay`] and a pre-tested root entry distance `root_t`.
+	pub fn query_prepared_ray_pruned_with_root_t(
+		&self,
+		prepared: &PreparedRay,
+		root_t: f32,
+		mut callback: impl FnMut(T, f32) -> f32,
+	) {
 		let Some(root) = self.root else {
 			return;
 		};
-		let mut parallel_mask = 0u8;
-		let mut inv_dir = Vec3::ZERO;
-		for axis in 0..3 {
-			let d = ray.direction[axis];
-			if d.abs() < 1e-12 {
-				parallel_mask |= 1 << axis;
-			} else {
-				inv_dir[axis] = 1.0 / d;
-			}
+		let origin = prepared.ray.origin;
+		let inv_dir = prepared.inv_dir;
+		let neg_orig_inv_dir = prepared.neg_orig_inv_dir;
+		let parallel_mask = prepared.parallel_mask;
+		let mut t_max = prepared.ray.max_distance;
+		if root_t > t_max {
+			return;
 		}
-		let origin = ray.origin;
-		let mut t_max = ray.max_distance;
 		let nodes = &self.nodes;
 
-		let Some(root_t) = (if parallel_mask == 0 {
-			nodes[root as usize].aabb.test_ray_inv_fast(origin, inv_dir, t_max)
-		} else {
-			nodes[root as usize]
-				.aabb
-				.test_ray_inv(origin, inv_dir, parallel_mask, t_max)
-		}) else {
+		if let Some(ref flat8) = self.flat8 {
+			let orig8 = Vec3x8::splat(origin);
+			let neg_orig_inv8 = Vec3x8::splat(neg_orig_inv_dir);
+			let inv_dir8 = Vec3x8::splat(inv_dir);
+			let mut stack = [(0u32, 0.0_f32); 128];
+			let mut sp = 1usize;
+			stack[0] = (0u32, root_t);
+			let mut overflow: Vec<(u32, f32)> = Vec::new();
+			while sp > 0 || !overflow.is_empty() {
+				let (tagged_idx, node_t) = if sp > 0 {
+					sp -= 1;
+					stack[sp]
+				} else {
+					overflow.pop().unwrap()
+				};
+				if node_t > t_max {
+					continue;
+				}
+				if (tagged_idx & LEAF_TAG) != 0 {
+					let leaf_idx = (tagged_idx & !LEAF_TAG) as usize;
+					let next_max = callback(flat8.leaves[leaf_idx], t_max);
+					if next_max < t_max {
+						t_max = next_max;
+					}
+					continue;
+				}
+				let fnode = &flat8.nodes[tagged_idx as usize];
+				let (t_enters, raw_mask) = if likely(parallel_mask == 0) {
+					Vec3x8::ray_slab_8wide_fma(fnode.min, fnode.max, neg_orig_inv8, inv_dir8, t_max)
+				} else {
+					let mins = fnode.min.to_vecs();
+					let maxs = fnode.max.to_vecs();
+					let mut t_arr = [f32::INFINITY; 8];
+					let mut mask = 0u8;
+					for k in 0..8 {
+						if (fnode.valid_mask & (1 << k)) != 0
+							&& let Some(t) = Aabb::new(mins[k], maxs[k]).test_ray_inv(origin, inv_dir, parallel_mask, t_max)
+						{
+							t_arr[k] = t;
+							mask |= 1u8 << k;
+						}
+					}
+					let _ = orig8;
+					(t_arr, mask)
+				};
+				let mut mask = raw_mask & fnode.valid_mask;
+				if mask != 0 {
+					let mut hits = [(0u32, 0.0_f32); 8];
+					let mut count = 0usize;
+					while mask != 0 {
+						let lane = mask.trailing_zeros() as usize;
+						mask &= mask - 1;
+						let tag = if (fnode.leaf_mask & (1 << lane)) != 0 {
+							LEAF_TAG
+						} else {
+							0
+						};
+						hits[count] = (fnode.children[lane] | tag, t_enters[lane]);
+						count += 1;
+					}
+					for i in 1..count {
+						let key = hits[i];
+						let mut j = i;
+						while j > 0 && hits[j - 1].1 < key.1 {
+							hits[j] = hits[j - 1];
+							j -= 1;
+						}
+						hits[j] = key;
+					}
+					for &(c, t) in &hits[..count] {
+						if sp < 128 && overflow.is_empty() {
+							stack[sp] = (c, t);
+							sp += 1;
+						} else {
+							overflow.push((c, t));
+						}
+					}
+				}
+			}
 			return;
-		};
+		}
+
+		if nodes[root as usize].is_leaf() {
+			if let Some(payload) = nodes[root as usize].payload {
+				let _ = callback(payload, t_max);
+			}
+			return;
+		}
 
 		let mut stack = [(0u32, 0.0_f32); 128];
 		let mut sp = 1usize;
@@ -719,9 +1186,9 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 			};
 		}
 
-		if parallel_mask == 0 {
+		if likely(parallel_mask == 0) {
 			let quads = &self.quads;
-			let orig4 = Vec3x4::splat(origin);
+			let neg_orig_inv4 = Vec3x4::splat(neg_orig_inv_dir);
 			let inv_dir4 = Vec3x4::splat(inv_dir);
 			loop {
 				let (idx, node_t) = if sp > 0 {
@@ -735,28 +1202,46 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 				if node_t > t_max {
 					continue;
 				}
-				let node = &nodes[idx as usize];
-				let l = node.left;
-				if l == NONE {
-					if let Some(payload) = node.payload {
+				if (idx & LEAF_TAG) != 0 {
+					let leaf_idx = (idx & !LEAF_TAG) as usize;
+					if let Some(payload) = nodes[leaf_idx].payload {
 						let next_max = callback(payload, t_max);
 						if next_max < t_max {
 							t_max = next_max;
 						}
 					}
-				} else if let Some(quad) = quads.get(idx as usize)
+					continue;
+				}
+				if let Some(quad) = quads.get(idx as usize)
 					&& quad.valid_mask != 0
 				{
-					let (t_enters, raw_mask) = Vec3x4::ray_slab_4wide(quad.min, quad.max, orig4, inv_dir4, t_max);
+					let (t_enters, raw_mask) =
+						Vec3x4::ray_slab_4wide_fma(quad.min, quad.max, neg_orig_inv4, inv_dir4, t_max);
 					let mut mask = raw_mask & quad.valid_mask;
 					if mask != 0 {
 						let mut hits = [(0u32, 0.0_f32); 4];
 						let mut count = 0usize;
-						while mask != 0 {
-							let lane = mask.trailing_zeros() as usize;
-							mask &= mask - 1;
-							hits[count] = (quad.children[lane], t_enters[lane]);
-							count += 1;
+						if likely(quad.tags_valid) {
+							while mask != 0 {
+								let lane = mask.trailing_zeros() as usize;
+								mask &= mask - 1;
+								let tag = if (quad.leaf_mask & (1 << lane)) != 0 {
+									LEAF_TAG
+								} else {
+									0
+								};
+								hits[count] = (quad.children[lane] | tag, t_enters[lane]);
+								count += 1;
+							}
+						} else {
+							while mask != 0 {
+								let lane = mask.trailing_zeros() as usize;
+								mask &= mask - 1;
+								let c = quad.children[lane];
+								let tag = if nodes[c as usize].is_leaf() { LEAF_TAG } else { 0 };
+								hits[count] = (c | tag, t_enters[lane]);
+								count += 1;
+							}
 						}
 						if count > 1 {
 							for i in 1..count {
@@ -774,26 +1259,37 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 						}
 					}
 				} else {
-					let r = node.right;
-					let hit_l = nodes[l as usize].aabb.test_ray_inv_fast(origin, inv_dir, t_max);
-					let hit_r = if r == NONE {
-						None
-					} else {
-						nodes[r as usize].aabb.test_ray_inv_fast(origin, inv_dir, t_max)
-					};
-					match (hit_l, hit_r) {
-						(Some(tl), Some(tr)) => {
-							if tl <= tr {
-								push_node!((r, tr));
-								push_node!((l, tl));
-							} else {
-								push_node!((l, tl));
-								push_node!((r, tr));
+					let node = &nodes[idx as usize];
+					let l = node.left;
+					if l == NONE {
+						if let Some(payload) = node.payload {
+							let next_max = callback(payload, t_max);
+							if next_max < t_max {
+								t_max = next_max;
 							}
 						}
-						(Some(tl), None) => push_node!((l, tl)),
-						(None, Some(tr)) => push_node!((r, tr)),
-						(None, None) => {}
+					} else {
+						let r = node.right;
+						let hit_l = nodes[l as usize].aabb.test_ray_inv_fast(origin, inv_dir, t_max);
+						let hit_r = if r == NONE {
+							None
+						} else {
+							nodes[r as usize].aabb.test_ray_inv_fast(origin, inv_dir, t_max)
+						};
+						match (hit_l, hit_r) {
+							(Some(tl), Some(tr)) => {
+								if tl <= tr {
+									push_node!((r, tr));
+									push_node!((l, tl));
+								} else {
+									push_node!((l, tl));
+									push_node!((r, tr));
+								}
+							}
+							(Some(tl), None) => push_node!((l, tl)),
+							(None, Some(tr)) => push_node!((r, tr)),
+							(None, None) => {}
+						}
 					}
 				}
 			}
@@ -828,6 +1324,320 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 						nodes[r as usize]
 							.aabb
 							.test_ray_inv(origin, inv_dir, parallel_mask, t_max)
+					};
+					match (hit_l, hit_r) {
+						(Some(tl), Some(tr)) => {
+							if tl <= tr {
+								push_node!((r, tr));
+								push_node!((l, tl));
+							} else {
+								push_node!((l, tl));
+								push_node!((r, tr));
+							}
+						}
+						(Some(tl), None) => push_node!((l, tl)),
+						(None, Some(tr)) => push_node!((r, tr)),
+						(None, None) => {}
+					}
+				}
+			}
+		}
+	}
+
+	/// Front-to-back traversal of a swept AABB (origin moved along `dir` by up to `max_dist`, inflated by `expand`),
+	/// pruning nodes farther than the tightening `best_t` bound updated via `callback(payload, &mut best_t)`.
+	pub fn query_ray_swept(
+		&self,
+		origin: Vec3,
+		dir: Vec3,
+		expand: Vec3,
+		max_dist: f32,
+		mut callback: impl FnMut(T, &mut f32),
+	) {
+		let Some(root) = self.root else {
+			return;
+		};
+		if !origin.is_finite()
+			|| !dir.is_finite()
+			|| !expand.is_finite()
+			|| !max_dist.is_finite()
+			|| max_dist < 0.0
+		{
+			return;
+		}
+		let mut parallel_mask = 0u8;
+		let mut inv_dir = Vec3::ZERO;
+		let mut neg_orig_inv_dir = Vec3::ZERO;
+		for axis in 0..3 {
+			let d = dir[axis];
+			if d.abs() < 1e-12 {
+				parallel_mask |= 1 << axis;
+			} else {
+				let inv = d.recip();
+				inv_dir[axis] = inv;
+				neg_orig_inv_dir[axis] = -origin[axis] * inv;
+			}
+		}
+
+		let root_aabb = self
+			.flat8
+			.as_ref()
+			.map_or(self.nodes[root as usize].aabb, |f| f.root_aabb);
+		let inflated_root = Aabb::new(root_aabb.min - expand, root_aabb.max + expand);
+		let root_t = if likely(parallel_mask == 0) {
+			inflated_root.test_ray_inv_fast(origin, inv_dir, max_dist)
+		} else {
+			inflated_root.test_ray_inv(origin, inv_dir, parallel_mask, max_dist)
+		};
+		let Some(root_t) = root_t else {
+			return;
+		};
+
+		let mut best_t = max_dist;
+		let nodes = &self.nodes;
+
+		if let Some(ref flat8) = self.flat8 {
+			let neg_orig_inv8 = Vec3x8::splat(neg_orig_inv_dir);
+			let inv_dir8 = Vec3x8::splat(inv_dir);
+			let exp8 = Vec3x8::splat(expand);
+			let mut stack = [(0u32, 0.0_f32); 128];
+			let mut sp = 1usize;
+			stack[0] = (0u32, root_t);
+			let mut overflow: Vec<(u32, f32)> = Vec::new();
+			while sp > 0 || !overflow.is_empty() {
+				let (tagged_idx, node_t) = if sp > 0 {
+					sp -= 1;
+					stack[sp]
+				} else {
+					overflow.pop().unwrap()
+				};
+				if node_t > best_t {
+					continue;
+				}
+				if (tagged_idx & LEAF_TAG) != 0 {
+					let leaf_idx = (tagged_idx & !LEAF_TAG) as usize;
+					callback(flat8.leaves[leaf_idx], &mut best_t);
+					continue;
+				}
+				let fnode = &flat8.nodes[tagged_idx as usize];
+				let (t_enters, raw_mask) = if likely(parallel_mask == 0) {
+					Vec3x8::ray_slab_8wide_fma(fnode.min - exp8, fnode.max + exp8, neg_orig_inv8, inv_dir8, best_t)
+				} else {
+					let mins = (fnode.min - exp8).to_vecs();
+					let maxs = (fnode.max + exp8).to_vecs();
+					let mut t_arr = [f32::INFINITY; 8];
+					let mut mask = 0u8;
+					for k in 0..8 {
+						if (fnode.valid_mask & (1 << k)) != 0
+							&& let Some(t) =
+								Aabb::new(mins[k], maxs[k]).test_ray_inv(origin, inv_dir, parallel_mask, best_t)
+						{
+							t_arr[k] = t;
+							mask |= 1u8 << k;
+						}
+					}
+					(t_arr, mask)
+				};
+				let mut mask = raw_mask & fnode.valid_mask;
+				if mask != 0 {
+					let mut hits = [(0u32, 0.0_f32); 8];
+					let mut count = 0usize;
+					while mask != 0 {
+						let lane = mask.trailing_zeros() as usize;
+						mask &= mask - 1;
+						let tag = if (fnode.leaf_mask & (1 << lane)) != 0 {
+							LEAF_TAG
+						} else {
+							0
+						};
+						hits[count] = (fnode.children[lane] | tag, t_enters[lane]);
+						count += 1;
+					}
+					for i in 1..count {
+						let key = hits[i];
+						let mut j = i;
+						while j > 0 && hits[j - 1].1 < key.1 {
+							hits[j] = hits[j - 1];
+							j -= 1;
+						}
+						hits[j] = key;
+					}
+					for &(c, t) in &hits[..count] {
+						if sp < 128 && overflow.is_empty() {
+							stack[sp] = (c, t);
+							sp += 1;
+						} else {
+							overflow.push((c, t));
+						}
+					}
+				}
+			}
+			return;
+		}
+
+		if nodes[root as usize].is_leaf() {
+			if let Some(payload) = nodes[root as usize].payload {
+				callback(payload, &mut best_t);
+			}
+			return;
+		}
+
+		let mut stack = [(0u32, 0.0_f32); 128];
+		let mut sp = 1usize;
+		stack[0] = (root, root_t);
+		let mut overflow: Vec<(u32, f32)> = Vec::new();
+
+		macro_rules! push_node {
+			($item:expr) => {
+				if sp < 128 && overflow.is_empty() {
+					stack[sp] = $item;
+					sp += 1;
+				} else {
+					overflow.push($item);
+				}
+			};
+		}
+
+		if likely(parallel_mask == 0) {
+			let quads = &self.quads;
+			let neg_orig_inv4 = Vec3x4::splat(neg_orig_inv_dir);
+			let inv_dir4 = Vec3x4::splat(inv_dir);
+			let exp4 = Vec3x4::splat(expand);
+			loop {
+				let (idx, node_t) = if sp > 0 {
+					sp -= 1;
+					stack[sp]
+				} else if let Some(top) = overflow.pop() {
+					top
+				} else {
+					break;
+				};
+				if node_t > best_t {
+					continue;
+				}
+				if (idx & LEAF_TAG) != 0 {
+					let leaf_idx = (idx & !LEAF_TAG) as usize;
+					if let Some(payload) = nodes[leaf_idx].payload {
+						callback(payload, &mut best_t);
+					}
+					continue;
+				}
+				if let Some(quad) = quads.get(idx as usize)
+					&& quad.valid_mask != 0
+				{
+					let (t_enters, raw_mask) =
+						Vec3x4::ray_slab_4wide_fma(quad.min - exp4, quad.max + exp4, neg_orig_inv4, inv_dir4, best_t);
+					let mut mask = raw_mask & quad.valid_mask;
+					if mask != 0 {
+						let mut hits = [(0u32, 0.0_f32); 4];
+						let mut count = 0usize;
+						if likely(quad.tags_valid) {
+							while mask != 0 {
+								let lane = mask.trailing_zeros() as usize;
+								mask &= mask - 1;
+								let tag = if (quad.leaf_mask & (1 << lane)) != 0 {
+									LEAF_TAG
+								} else {
+									0
+								};
+								hits[count] = (quad.children[lane] | tag, t_enters[lane]);
+								count += 1;
+							}
+						} else {
+							while mask != 0 {
+								let lane = mask.trailing_zeros() as usize;
+								mask &= mask - 1;
+								let c = quad.children[lane];
+								let tag = if nodes[c as usize].is_leaf() { LEAF_TAG } else { 0 };
+								hits[count] = (c | tag, t_enters[lane]);
+								count += 1;
+							}
+						}
+						if count > 1 {
+							for i in 1..count {
+								let key = hits[i];
+								let mut j = i;
+								while j > 0 && hits[j - 1].1 < key.1 {
+									hits[j] = hits[j - 1];
+									j -= 1;
+								}
+								hits[j] = key;
+							}
+						}
+						for &(c, t) in &hits[..count] {
+							push_node!((c, t));
+						}
+					}
+				} else {
+					let node = &nodes[idx as usize];
+					let l = node.left;
+					if l == NONE {
+						if let Some(payload) = node.payload {
+							callback(payload, &mut best_t);
+						}
+					} else {
+						let r = node.right;
+						let la = nodes[l as usize].aabb;
+						let hit_l = Aabb::new(la.min - expand, la.max + expand).test_ray_inv_fast(origin, inv_dir, best_t);
+						let hit_r = if r == NONE {
+							None
+						} else {
+							let ra = nodes[r as usize].aabb;
+							Aabb::new(ra.min - expand, ra.max + expand).test_ray_inv_fast(origin, inv_dir, best_t)
+						};
+						match (hit_l, hit_r) {
+							(Some(tl), Some(tr)) => {
+								if tl <= tr {
+									push_node!((r, tr));
+									push_node!((l, tl));
+								} else {
+									push_node!((l, tl));
+									push_node!((r, tr));
+								}
+							}
+							(Some(tl), None) => push_node!((l, tl)),
+							(None, Some(tr)) => push_node!((r, tr)),
+							(None, None) => {}
+						}
+					}
+				}
+			}
+		} else {
+			while sp > 0 || !overflow.is_empty() {
+				let (idx, node_t) = if let Some(top) = overflow.pop() {
+					top
+				} else {
+					sp -= 1;
+					stack[sp]
+				};
+				if node_t > best_t {
+					continue;
+				}
+				let node = &nodes[idx as usize];
+				let l = node.left;
+				if l == NONE {
+					if let Some(payload) = node.payload {
+						callback(payload, &mut best_t);
+					}
+				} else {
+					let r = node.right;
+					let la = nodes[l as usize].aabb;
+					let hit_l = Aabb::new(la.min - expand, la.max + expand).test_ray_inv(
+						origin,
+						inv_dir,
+						parallel_mask,
+						best_t,
+					);
+					let hit_r = if r == NONE {
+						None
+					} else {
+						let ra = nodes[r as usize].aabb;
+						Aabb::new(ra.min - expand, ra.max + expand).test_ray_inv(
+							origin,
+							inv_dir,
+							parallel_mask,
+							best_t,
+						)
 					};
 					match (hit_l, hit_r) {
 						(Some(tl), Some(tr)) => {
@@ -927,6 +1737,7 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 	}
 
 	fn insert_leaf_into_tree(&mut self, leaf_idx: u32) {
+		self.flat8 = None;
 		let Some(mut search_idx) = self.root else {
 			self.root = Some(leaf_idx);
 			self.nodes[leaf_idx as usize].parent = NONE;
@@ -988,6 +1799,7 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 	}
 
 	fn remove_leaf_from_tree(&mut self, leaf_idx: u32) {
+		self.flat8 = None;
 		if self.root == Some(leaf_idx) {
 			self.root = None;
 			return;
@@ -1405,5 +2217,47 @@ mod tests {
 		bvh.query_aabb_4wide(&q, |p| actual.push(p));
 		actual.sort_unstable();
 		assert_eq!(actual, expected);
+	}
+
+	#[test]
+	fn flat_bvh8_matches_scalar_aabb_and_ray_queries() {
+		let mut bvh: DynamicBvh<u32> = DynamicBvh::new();
+		for i in 0..160u32 {
+			let x = (i % 10) as f32 * 1.8;
+			let y = ((i / 10) % 4) as f32 * 1.4;
+			let z = (i / 40) as f32 * 2.1;
+			bvh.insert_leaf_with_margin(i, &Aabb::from_center_half_extents(Vec3::new(x, y, z), Vec3::splat(0.55)), 0.001);
+		}
+		bvh.build_flat_bvh8();
+		assert!(bvh.has_flat_bvh8());
+
+		for k in 0..8u32 {
+			let q = Aabb::from_center_half_extents(Vec3::new(k as f32 * 2.0, 2.0, 3.0), Vec3::splat(3.2));
+			let mut expected = Vec::new();
+			bvh.query_aabb(&q, |p| expected.push(p));
+			expected.sort_unstable();
+			let mut actual = Vec::new();
+			bvh.query_aabb_4wide(&q, |p| actual.push(p));
+			actual.sort_unstable();
+			assert_eq!(actual, expected);
+
+			let r = Ray::try_new(Vec3::new(-5.0, (k as f32) * 0.6, 2.0), Vec3::new(1.0, 0.05, 0.2), 40.0).unwrap();
+			let mut r_expected = Vec::new();
+			// Compare flat8 ray query against cloned non-flat8 BVH.
+			let mut plain = bvh.clone();
+			plain.flat8 = None;
+			plain.query_ray(&r, |p| r_expected.push(p));
+			r_expected.sort_unstable();
+			let mut r_actual = Vec::new();
+			bvh.query_ray(&r, |p| r_actual.push(p));
+			r_actual.sort_unstable();
+			assert_eq!(r_actual, r_expected);
+		}
+
+		// Mutation automatically invalidates flat8.
+		let extra = bvh.insert_leaf(999, &Aabb::from_center_half_extents(Vec3::splat(1.0), Vec3::splat(0.5)));
+		assert!(!bvh.has_flat_bvh8());
+		bvh.remove_leaf(extra);
+		assert!(!bvh.has_flat_bvh8());
 	}
 }

@@ -58,8 +58,8 @@ pub(crate) fn step_hierarchy(storage: &mut BodyStorage, ordered_handles: &[BodyH
 			continue;
 		};
 		let parent_pose = storage.poses[cur_dense];
-		let parent_lin_vel = storage.motions[cur_dense].linear_velocity;
-		let parent_ang_vel = storage.motions[cur_dense].angular_velocity;
+		let parent_lin_vel = storage.motions_hot[cur_dense].linear_velocity;
+		let parent_ang_vel = storage.motions_hot[cur_dense].angular_velocity;
 
 		let Some(children) = children_map.get(&current) else {
 			continue;
@@ -78,11 +78,10 @@ pub(crate) fn step_hierarchy(storage: &mut BodyStorage, ordered_handles: &[BodyH
 			let world_offset = new_pos - parent_pose.position;
 			let new_orient = parent_pose.orientation * linkage.local_orientation;
 			storage.poses[child_dense] = Pose::new(new_pos, new_orient);
-			storage.motions[child_dense].linear_velocity = parent_lin_vel + parent_ang_vel.cross(world_offset);
-			storage.motions[child_dense].angular_velocity = parent_ang_vel;
+			storage.motions_hot[child_dense].linear_velocity = parent_lin_vel + parent_ang_vel.cross(world_offset);
+			storage.motions_hot[child_dense].angular_velocity = parent_ang_vel;
 			storage.colliders[child_dense].aabb_dirty = true;
-			let state = storage.states[child_dense];
-			storage.masses[child_dense].update_world_inertia(new_orient, state.body_type, state.locked_axes);
+			storage.update_world_inertia(child_dense);
 			updated_any = true;
 			queue.push_back(child);
 		}
@@ -130,8 +129,8 @@ mod tests {
 		let rd = w.storage.dense_index(root).unwrap();
 		let root_pose = Pose::new(Vec3::new(3.0, 1.0, -2.0), Quat::from_rotation_y(1.0));
 		w.storage.poses[rd] = root_pose;
-		w.storage.motions[rd].linear_velocity = Vec3::new(1.0, 0.0, 0.0);
-		w.storage.motions[rd].angular_velocity = Vec3::new(0.0, 2.0, 0.0);
+		w.storage.motions_hot[rd].linear_velocity = Vec3::new(1.0, 0.0, 0.0);
+		w.storage.motions_hot[rd].angular_velocity = Vec3::new(0.0, 2.0, 0.0);
 		assert!(step_hierarchy(&mut w.storage, &w.ordered_handles));
 
 		let mid_pose = root_pose.compose(&Pose::new(Vec3::new(1.0, 0.0, 0.0), Quat::from_rotation_y(0.5)));
