@@ -269,13 +269,7 @@ impl PhysicsWorld {
 				joint_wake_seeds.push(other_body);
 			}
 		}
-		super::body_mut::wake_dynamic_island_from_seeds(
-			&mut self.storage,
-			&self.manifolds,
-			&self.joints,
-			&self.body_to_joints,
-			joint_wake_seeds,
-		);
+		self.wake_dynamic_island(joint_wake_seeds);
 
 		Ok(Some(SliceResult {
 			positive_body,

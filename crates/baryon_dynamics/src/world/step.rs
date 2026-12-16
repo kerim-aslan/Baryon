@@ -9,7 +9,10 @@ use crate::collision_system::{
 };
 use crate::hierarchy::step_hierarchy;
 use crate::integrator::{integrate_positions, integrate_velocities};
-use baryon_core::BodyType;
+use baryon_core::{BodyHandle, BodyPairKey, BodyType};
+use baryon_math::{Pose, Vec3};
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 use std::sync::PoisonError;
 use std::time::Instant;
 
@@ -41,7 +44,7 @@ impl PhysicsWorld {
 					}
 				}
 			}
-			self.broadphase_workspace.rebuild_slot_map(&self.non_static_handles);
+			self.awake_non_static_dirty = true;
 			self.dynamic_handles_dirty = false;
 		}
 		if self.joint_handles_dirty {
@@ -129,8 +132,10 @@ impl PhysicsWorld {
 				// 1b. Continuous collision detection.
 				let t_ccd0 = Instant::now();
 				let expansion = settings.broad_phase_velocity_expansion.max(sub_dt);
+				self.reconcile_sleeping_bvh();
 				if self.has_dirty_aabbs {
 					self.broadphase_workspace.invalidate_static_meta();
+					self.sync_dirty_sleeping_bodies();
 					let dyn_empty = {
 						let dynamic_bvh = self.dynamic_bvh.get_mut().unwrap_or_else(PoisonError::into_inner);
 						sync_dirty_bodies(
@@ -144,6 +149,8 @@ impl PhysicsWorld {
 					*self.dynamic_bvh_empty.get_mut() = dyn_empty;
 					self.has_dirty_aabbs = false;
 				}
+				self.ensure_sleeping_bvh_flat();
+				self.refresh_awake_non_static_handles();
 				let bp_config = BroadphaseConfig {
 					velocity_expansion: expansion,
 					sub_dt,
@@ -158,11 +165,14 @@ impl PhysicsWorld {
 					sub_dt,
 					&mut self.scratch_arena.ccd_candidates,
 				) {
+					if !self.sleeping_bvh.is_empty() {
+						self.wake_sleeping_ccd_targets(sub_dt, settings.max_speculative_distance);
+					}
 					let dyn_empty = {
 						let dynamic_bvh = self.dynamic_bvh.get_mut().unwrap_or_else(PoisonError::into_inner);
 						prepare_broadphase_dynamic(
 							&mut self.storage,
-							&self.non_static_handles,
+							&self.awake_non_static_handles,
 							dynamic_bvh,
 							&mut self.broadphase_workspace,
 							bp_config,
@@ -200,7 +210,7 @@ impl PhysicsWorld {
 						if did_ccd {
 							refresh_broadphase_ccd_bodies(
 								&mut self.storage,
-								&self.non_static_handles,
+								&self.awake_non_static_handles,
 								&self.scratch_arena.ccd_candidates,
 								dynamic_bvh,
 								&mut self.broadphase_workspace,
@@ -209,7 +219,7 @@ impl PhysicsWorld {
 						}
 						collect_broadphase_pairs(
 							&self.storage,
-							&self.non_static_handles,
+							&self.awake_non_static_handles,
 							&self.static_bvh,
 							dynamic_bvh,
 							&mut self.broadphase_workspace,
@@ -219,7 +229,7 @@ impl PhysicsWorld {
 					} else {
 						update_broadphase(
 							&mut self.storage,
-							&self.non_static_handles,
+							&self.awake_non_static_handles,
 							&self.static_bvh,
 							dynamic_bvh,
 							&mut self.broadphase_workspace,
@@ -230,6 +240,22 @@ impl PhysicsWorld {
 				};
 				*self.dynamic_bvh_empty.get_mut() = dyn_empty;
 				*self.bvh_query_dirty.get_mut() = false;
+				self.ensure_sleeping_bvh_flat();
+				let sleeping_pairs = if !self.sleeping_bvh.is_empty() && !self.awake_non_static_handles.is_empty() {
+					self.collect_awake_vs_sleeping_pairs(
+						settings.speculative_contacts_enabled(),
+						settings.max_speculative_distance,
+						settings.thread_count,
+					)
+				} else {
+					Vec::new()
+				};
+				if !sleeping_pairs.is_empty() {
+					let pairs = self.broadphase_workspace.pairs_mut();
+					pairs.extend_from_slice(&sleeping_pairs);
+					pairs.sort_unstable();
+					pairs.dedup();
+				}
 				if !self.joints.is_empty() {
 					let body_to_joints = &self.body_to_joints;
 					let joints = &self.joints;
@@ -274,6 +300,39 @@ impl PhysicsWorld {
 					&mut self.last_collision_events,
 				);
 				profile.narrowphase_ms += elapsed_ms(t_np0);
+
+				// 3b. Deterministic island waking for active contacts against sleeping BVH bodies.
+				if !sleeping_pairs.is_empty() {
+					let mut wake_seeds = Vec::new();
+					for &pair in &sleeping_pairs {
+						let (a, b) = (pair.0, pair.1);
+						if self.manifolds.get(&pair).is_some()
+							&& let (Some(da), Some(db)) = (self.storage.dense_index(a), self.storage.dense_index(b))
+							&& !self.storage.colliders[da].is_trigger
+							&& !self.storage.colliders[db].is_trigger
+						{
+							let st_a = self.storage.states[da];
+							if st_a.body_type == BodyType::Dynamic && st_a.is_sleeping() {
+								wake_seeds.push(a);
+							}
+							let st_b = self.storage.states[db];
+							if st_b.body_type == BodyType::Dynamic && st_b.is_sleeping() {
+								wake_seeds.push(b);
+							}
+						}
+					}
+					if !wake_seeds.is_empty() {
+						wake_seeds.sort_unstable();
+						wake_seeds.dedup();
+						super::body_mut::wake_dynamic_island_from_seeds(
+							&mut self.storage,
+							&self.manifolds,
+							&self.joints,
+							&self.body_to_joints,
+							wake_seeds,
+						);
+					}
+				}
 
 				// 4. Island construction.
 				let t_isl0 = Instant::now();
@@ -339,10 +398,14 @@ impl PhysicsWorld {
 					);
 				}
 
+				// 6d. Dual-tree BVH isolation migration for newly sleeping/woken bodies.
+				self.reconcile_sleeping_bvh();
+
 				// 7. Parent-child hierarchy propagation & deferred BVH query sync.
 				let did_hierarchy = step_hierarchy(&mut self.storage, &self.ordered_handles);
 				if did_hierarchy || (sub + 1 < num_sub && did_ccd) {
 					let t_sync0 = Instant::now();
+					self.sync_dirty_sleeping_bodies();
 					let dynamic_bvh = self.dynamic_bvh.get_mut().unwrap_or_else(PoisonError::into_inner);
 					sync_dirty_bodies(
 						&mut self.storage,
@@ -361,6 +424,9 @@ impl PhysicsWorld {
 			self.accumulator -= fixed_dt;
 		}
 
+		self.ensure_sleeping_bvh_flat();
+		self.refresh_awake_non_static_handles();
+
 		if sub_steps_left == 0 {
 			self.accumulator = 0.0;
 		}
@@ -369,5 +435,117 @@ impl PhysicsWorld {
 		profile.contact_count = self.manifolds.total_contact_count();
 		profile.total_ms = t_step_start.elapsed().as_secs_f64() * 1000.0;
 		self.last_step_profile = profile;
+	}
+
+	fn wake_sleeping_ccd_targets(&mut self, sub_dt: f32, max_speculative_distance: f32) {
+		let pad = Vec3::splat(max_speculative_distance.max(0.05));
+		let mut seeds = Vec::new();
+		for &h in &self.awake_non_static_handles {
+			let Some(d) = self.storage.dense_index(h) else {
+				continue;
+			};
+			if !self.storage.states[d].uses_ccd() {
+				continue;
+			}
+			let pose = self.storage.poses[d];
+			let disp = self.storage.motions_hot[d].linear_velocity * sub_dt;
+			let end_pose = Pose::new(pose.position + disp, pose.orientation);
+			let aabb0 = self.storage.colliders[d].world_aabb(&pose);
+			let aabb1 = self.storage.colliders[d].world_aabb(&end_pose);
+			let swept = aabb0.merged(&aabb1).expanded(pad);
+			self.sleeping_bvh.query_aabb(&swept, |other| {
+				seeds.push(other);
+			});
+		}
+		if !seeds.is_empty() {
+			self.wake_dynamic_island(seeds);
+			self.ensure_sleeping_bvh_flat();
+			self.refresh_awake_non_static_handles();
+		}
+	}
+
+	fn collect_awake_vs_sleeping_pairs(
+		&self,
+		enable_speculative: bool,
+		max_speculative_distance: f32,
+		thread_count: usize,
+	) -> Vec<BodyPairKey> {
+		let dynamic_bvh_guard = self.dynamic_bvh.read().unwrap_or_else(PoisonError::into_inner);
+		let dynamic_bvh = &*dynamic_bvh_guard;
+		let storage = &self.storage;
+		let sleeping_bvh = &self.sleeping_bvh;
+		let awake_handles = &self.awake_non_static_handles;
+		let spec_pad = if enable_speculative && max_speculative_distance > 0.0 {
+			Some(Vec3::splat(max_speculative_distance))
+		} else {
+			None
+		};
+		let query_one = |h_a: BodyHandle, out: &mut Vec<BodyPairKey>| {
+			let Some(da) = storage.dense_index(h_a) else {
+				return;
+			};
+			let state_a = storage.states[da];
+			let col_a = &storage.colliders[da];
+			let mut query_aabb = col_a
+				.tree_node
+				.and_then(|n| dynamic_bvh.node_aabb(n))
+				.unwrap_or_else(|| col_a.world_aabb(&storage.poses[da]));
+			if let Some(pad) = spec_pad
+				&& state_a.uses_speculative_contacts()
+			{
+				query_aabb = query_aabb.expanded(pad);
+			}
+			sleeping_bvh.query_aabb(&query_aabb, |h_s| {
+				if h_s == h_a {
+					return;
+				}
+				let Some(ds) = storage.dense_index(h_s) else {
+					return;
+				};
+				let col_s = &storage.colliders[ds];
+				if (col_a.filter.layer & col_s.filter.mask) == 0 || (col_s.filter.layer & col_a.filter.mask) == 0 {
+					return;
+				}
+				out.push(BodyPairKey::new(h_a, h_s));
+			});
+		};
+
+		#[cfg(feature = "parallel")]
+		let mut pairs = if thread_count > 1 && awake_handles.len() >= 64 {
+			let chunk_size = (awake_handles.len() / (thread_count * 2).max(1)).clamp(16, 256);
+			awake_handles
+				.par_chunks(chunk_size)
+				.map(|chunk| {
+					let mut local = Vec::new();
+					for &h_a in chunk {
+						query_one(h_a, &mut local);
+					}
+					local
+				})
+				.reduce(Vec::new, |mut acc, mut part| {
+					acc.append(&mut part);
+					acc
+				})
+		} else {
+			let mut local = Vec::new();
+			for &h_a in awake_handles {
+				query_one(h_a, &mut local);
+			}
+			local
+		};
+
+		#[cfg(not(feature = "parallel"))]
+		let mut pairs = {
+			let _ = thread_count;
+			let mut local = Vec::new();
+			for &h_a in awake_handles {
+				query_one(h_a, &mut local);
+			}
+			local
+		};
+
+		pairs.sort_unstable();
+		pairs.dedup();
+		pairs
 	}
 }

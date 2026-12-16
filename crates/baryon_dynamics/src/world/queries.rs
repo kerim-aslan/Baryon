@@ -182,10 +182,13 @@ impl PhysicsWorld {
 		let dyn_guard = ((filter.include_dynamic || filter.include_kinematic)
 			&& !self.dynamic_bvh_empty.load(Ordering::Acquire))
 		.then(|| self.dynamic_bvh_for_query());
+		let sleeping_bvh =
+			(filter.include_dynamic && !self.sleeping_bvh_empty.load(Ordering::Acquire)).then_some(&self.sleeping_bvh);
 		raycast_prepared_inner(
 			&self.storage,
 			&self.static_bvh,
 			dyn_guard.as_deref(),
+			sleeping_bvh,
 			&prepared,
 			filter,
 			&mut predicate,
@@ -205,13 +208,58 @@ impl PhysicsWorld {
 			&& !self.dynamic_bvh_empty.load(Ordering::Acquire))
 		.then(|| self.dynamic_bvh_for_query());
 		let dynamic_bvh = dyn_guard.as_deref();
-		for &(origin, direction, max_dist) in rays {
+		let sleeping_bvh =
+			(filter.include_dynamic && !self.sleeping_bvh_empty.load(Ordering::Acquire)).then_some(&self.sleeping_bvh);
+
+		let (chunks, remainder) = rays.as_chunks::<4>();
+		for chunk in chunks {
+			if let (Some(r0), Some(r1), Some(r2), Some(r3)) = (
+				Ray::try_new(chunk[0].0, chunk[0].1, chunk[0].2),
+				Ray::try_new(chunk[1].0, chunk[1].1, chunk[1].2),
+				Ray::try_new(chunk[2].0, chunk[2].1, chunk[2].2),
+				Ray::try_new(chunk[3].0, chunk[3].1, chunk[3].2),
+			) {
+				let prepared = [
+					PreparedRay::new(r0),
+					PreparedRay::new(r1),
+					PreparedRay::new(r2),
+					PreparedRay::new(r3),
+				];
+				let hits = raycast_packet4_inner(
+					&self.storage,
+					&self.static_bvh,
+					dynamic_bvh,
+					sleeping_bvh,
+					&prepared,
+					filter,
+				);
+				out.extend_from_slice(&hits);
+			} else {
+				for &(origin, direction, max_dist) in chunk {
+					let hit = Ray::try_new(origin, direction, max_dist).and_then(|ray| {
+						let prepared = PreparedRay::new(ray);
+						raycast_prepared_inner(
+							&self.storage,
+							&self.static_bvh,
+							dynamic_bvh,
+							sleeping_bvh,
+							&prepared,
+							filter,
+							&mut |_| true,
+						)
+					});
+					out.push(hit);
+				}
+			}
+		}
+		for &(origin, direction, max_dist) in remainder {
 			let hit = Ray::try_new(origin, direction, max_dist).and_then(|ray| {
 				let prepared = PreparedRay::new(ray);
 				raycast_prepared_inner(
 					&self.storage,
 					&self.static_bvh,
 					dynamic_bvh,
+					sleeping_bvh,
 					&prepared,
 					filter,
 					&mut |_| true,
@@ -279,6 +327,9 @@ impl PhysicsWorld {
 			let dynamic_bvh = self.dynamic_bvh_for_query();
 			dynamic_bvh.query_ray(&ray, &mut visit);
 		}
+		if filter.include_dynamic && !self.sleeping_bvh_empty.load(Ordering::Acquire) {
+			self.sleeping_bvh.query_ray(&ray, &mut visit);
+		}
 		hits.sort_by(|a, b| a.distance.total_cmp(&b.distance).then_with(|| a.body.cmp(&b.body)));
 		hits
 	}
@@ -328,6 +379,9 @@ impl PhysicsWorld {
 		if (filter.include_dynamic || filter.include_kinematic) && !self.dynamic_bvh_empty.load(Ordering::Acquire) {
 			let dynamic_bvh = self.dynamic_bvh_for_query();
 			dynamic_bvh.query_aabb(&query_aabb, &mut visit);
+		}
+		if filter.include_dynamic && !self.sleeping_bvh_empty.load(Ordering::Acquire) {
+			self.sleeping_bvh.query_aabb(&query_aabb, &mut visit);
 		}
 		out.sort_unstable();
 		out
@@ -451,6 +505,29 @@ impl PhysicsWorld {
 				);
 			});
 		}
+		if filter.include_dynamic && !self.sleeping_bvh_empty.load(Ordering::Acquire) {
+			let sleep_swept = if best.is_some() {
+				let slp_end_pose = Pose::new(start_pose.position + dir * closest_dist, start_pose.orientation);
+				let slp_end_aabb = local_aabb.transform_by_pose(&slp_end_pose);
+				start_aabb.merged(&slp_end_aabb).expanded(Vec3::splat(0.05))
+			} else {
+				swept_aabb
+			};
+			self.sleeping_bvh.query_aabb(&sleep_swept, |handle| {
+				eval_sweep_hit(
+					&self.storage,
+					shape,
+					start_pose,
+					dir,
+					max_distance,
+					filter,
+					&mut predicate,
+					handle,
+					&mut closest_dist,
+					&mut best,
+				);
+			});
+		}
 		best
 	}
 
@@ -533,6 +610,9 @@ impl PhysicsWorld {
 		if (filter.include_dynamic || filter.include_kinematic) && !self.dynamic_bvh_empty.load(Ordering::Acquire) {
 			let dynamic_bvh = self.dynamic_bvh_for_query();
 			dynamic_bvh.query_aabb(&swept_aabb, &mut visit);
+		}
+		if filter.include_dynamic && !self.sleeping_bvh_empty.load(Ordering::Acquire) {
+			self.sleeping_bvh.query_aabb(&swept_aabb, &mut visit);
 		}
 
 		hits.sort_by(|a, b| a.distance.total_cmp(&b.distance).then_with(|| a.body.cmp(&b.body)));
@@ -656,6 +736,7 @@ impl PhysicsWorld {
 			&& !self.dynamic_bvh_empty.load(Ordering::Acquire))
 		.then(|| self.dynamic_bvh_for_query());
 		let query_static = filter.include_static && !self.static_bvh.is_empty();
+		let query_sleeping = filter.include_dynamic && !self.sleeping_bvh_empty.load(Ordering::Acquire);
 
 		for _ in 0..iters {
 			let query_aabb = local_aabb.transform_by_pose(&cur_pose).expanded(Vec3::splat(0.01));
@@ -665,6 +746,9 @@ impl PhysicsWorld {
 			}
 			if let Some(dynamic_bvh) = dyn_bvh_guard.as_deref() {
 				dynamic_bvh.query_aabb(&query_aabb, |handle| candidates.push(handle));
+			}
+			if query_sleeping {
+				self.sleeping_bvh.query_aabb(&query_aabb, |handle| candidates.push(handle));
 			}
 			candidates.sort_unstable();
 			candidates.dedup();
@@ -724,6 +808,9 @@ impl PhysicsWorld {
 			}
 			if let Some(dynamic_bvh) = dyn_bvh_guard.as_deref() {
 				dynamic_bvh.query_aabb(&query_aabb, |handle| candidates.push(handle));
+			}
+			if query_sleeping {
+				self.sleeping_bvh.query_aabb(&query_aabb, |handle| candidates.push(handle));
 			}
 			candidates.sort_unstable();
 			candidates.dedup();
@@ -817,6 +904,28 @@ impl PhysicsWorld {
 				)
 			});
 		}
+		if filter.include_dynamic && !self.sleeping_bvh_empty.load(Ordering::Acquire) {
+			let sleep_limit_sq = best.map_or(max_dist_sq, |b| {
+				let bd2 = b.distance * b.distance;
+				if bd2.is_finite() {
+					(bd2 + 1e-11).min(max_dist_sq)
+				} else {
+					max_dist_sq
+				}
+			});
+			self.sleeping_bvh
+				.query_point_pruned(point, sleep_limit_sq, |handle, cur_max_d2| {
+					eval_closest_point_hit(
+						&self.storage,
+						point,
+						filter,
+						&mut predicate,
+						handle,
+						cur_max_d2,
+						&mut best,
+					)
+				});
+		}
 		best
 	}
 
@@ -836,54 +945,142 @@ fn raycast_prepared_inner(
 	storage: &crate::storage::BodyStorage,
 	static_bvh: &DynamicBvh<BodyHandle>,
 	dynamic_bvh: Option<&DynamicBvh<BodyHandle>>,
+	sleeping_bvh: Option<&DynamicBvh<BodyHandle>>,
 	prepared: &PreparedRay,
 	filter: QueryFilter,
 	predicate: &mut impl FnMut(BodyHandle) -> bool,
 ) -> Option<RaycastHit> {
 	let mut best: Option<RaycastHit> = None;
-	let static_root_t = if filter.include_static {
-		static_bvh.root_aabb().and_then(|aabb| prepared.test_aabb(&aabb))
-	} else {
-		None
-	};
-	let dyn_root_t = dynamic_bvh
-		.and_then(|bvh| bvh.root_aabb())
-		.and_then(|aabb| prepared.test_aabb(&aabb));
+	let mut entries: [Option<(&DynamicBvh<BodyHandle>, f32)>; 3] = [None, None, None];
+	let mut count = 0usize;
 
-	let mut query_bvh = |bvh: &DynamicBvh<BodyHandle>, root_t: f32, best: &mut Option<RaycastHit>, max_d: f32| {
-		let sub_prepared = prepared.with_max_distance(max_d);
-		bvh.query_prepared_ray_pruned_with_root_t(&sub_prepared, root_t, |handle, cur_t_max| {
-			eval_raycast_hit(storage, &prepared.ray, filter, predicate, handle, cur_t_max, best)
-		});
-	};
+	if filter.include_static
+		&& let Some(st_t) = static_bvh.root_aabb().and_then(|aabb| prepared.test_aabb(&aabb))
+	{
+		entries[count] = Some((static_bvh, st_t));
+		count += 1;
+	}
+	if let Some(dyn_bvh) = dynamic_bvh
+		&& let Some(dy_t) = dyn_bvh.root_aabb().and_then(|aabb| prepared.test_aabb(&aabb))
+	{
+		entries[count] = Some((dyn_bvh, dy_t));
+		count += 1;
+	}
+	if let Some(slp_bvh) = sleeping_bvh
+		&& let Some(sl_t) = slp_bvh.root_aabb().and_then(|aabb| prepared.test_aabb(&aabb))
+	{
+		entries[count] = Some((slp_bvh, sl_t));
+		count += 1;
+	}
 
-	match (static_root_t, dyn_root_t) {
-		(Some(st_t), Some(dy_t)) => {
-			if st_t <= dy_t {
-				query_bvh(static_bvh, st_t, &mut best, prepared.ray.max_distance);
-				let cur_max = best.map_or(prepared.ray.max_distance, |b| b.distance);
-				if dy_t <= cur_max
-					&& let Some(dynamic_bvh) = dynamic_bvh
-				{
-					query_bvh(dynamic_bvh, dy_t, &mut best, cur_max);
-				}
-			} else {
-				if let Some(dynamic_bvh) = dynamic_bvh {
-					query_bvh(dynamic_bvh, dy_t, &mut best, prepared.ray.max_distance);
-				}
-				let cur_max = best.map_or(prepared.ray.max_distance, |b| b.distance);
-				if st_t <= cur_max {
-					query_bvh(static_bvh, st_t, &mut best, cur_max);
+	let active = &mut entries[..count];
+	active.sort_by(|a, b| match (a, b) {
+		(Some((_, ta)), Some((_, tb))) => ta.total_cmp(tb),
+		_ => std::cmp::Ordering::Equal,
+	});
+
+	for entry in active {
+		let Some((bvh, root_t)) = *entry else {
+			continue;
+		};
+		let cur_max = best.map_or(prepared.ray.max_distance, |b| b.distance);
+		if root_t <= cur_max {
+			let sub_prepared = prepared.with_max_distance(cur_max);
+			bvh.query_prepared_ray_pruned_with_root_t(&sub_prepared, root_t, |handle, cur_t_max| {
+				eval_raycast_hit(storage, &prepared.ray, filter, predicate, handle, cur_t_max, &mut best)
+			});
+		}
+	}
+	best
+}
+
+#[inline]
+fn raycast_packet4_inner(
+	storage: &crate::storage::BodyStorage,
+	static_bvh: &DynamicBvh<BodyHandle>,
+	dynamic_bvh: Option<&DynamicBvh<BodyHandle>>,
+	sleeping_bvh: Option<&DynamicBvh<BodyHandle>>,
+	prepared: &[PreparedRay; 4],
+	filter: QueryFilter,
+) -> [Option<RaycastHit>; 4] {
+	let mut best: [Option<RaycastHit>; 4] = [None, None, None, None];
+	let mut candidate_bvhs: [Option<&DynamicBvh<BodyHandle>>; 3] = [None, None, None];
+	let mut cand_count = 0usize;
+
+	if filter.include_static {
+		candidate_bvhs[cand_count] = Some(static_bvh);
+		cand_count += 1;
+	}
+	if let Some(dyn_bvh) = dynamic_bvh {
+		candidate_bvhs[cand_count] = Some(dyn_bvh);
+		cand_count += 1;
+	}
+	if let Some(slp_bvh) = sleeping_bvh {
+		candidate_bvhs[cand_count] = Some(slp_bvh);
+		cand_count += 1;
+	}
+
+	#[derive(Clone, Copy)]
+	struct PacketBvhEntry<'a> {
+		bvh: &'a DynamicBvh<BodyHandle>,
+		min_t: f32,
+		root_t: [f32; 4],
+	}
+
+	let mut entries: [Option<PacketBvhEntry<'_>>; 3] = [None, None, None];
+	let mut count = 0usize;
+	for bvh in candidate_bvhs[..cand_count].iter().flatten() {
+		let Some(aabb) = bvh.root_aabb() else {
+			continue;
+		};
+		let mut root_t = [f32::INFINITY; 4];
+		let mut min_t = f32::INFINITY;
+		for lane in 0..4 {
+			if let Some(t) = prepared[lane].test_aabb(&aabb) {
+				root_t[lane] = t;
+				if t < min_t {
+					min_t = t;
 				}
 			}
 		}
-		(Some(st_t), None) => query_bvh(static_bvh, st_t, &mut best, prepared.ray.max_distance),
-		(None, Some(dy_t)) => {
-			if let Some(dynamic_bvh) = dynamic_bvh {
-				query_bvh(dynamic_bvh, dy_t, &mut best, prepared.ray.max_distance);
-			}
+		if min_t.is_finite() {
+			entries[count] = Some(PacketBvhEntry { bvh, min_t, root_t });
+			count += 1;
 		}
-		(None, None) => {}
+	}
+
+	let active = &mut entries[..count];
+	active.sort_by(|a, b| match (a, b) {
+		(Some(ea), Some(eb)) => ea.min_t.total_cmp(&eb.min_t),
+		_ => std::cmp::Ordering::Equal,
+	});
+
+	for entry in active {
+		let Some(PacketBvhEntry { bvh, root_t, .. }) = *entry else {
+			continue;
+		};
+		let mut any_active = false;
+		let mut sub_prepared = *prepared;
+		for lane in 0..4 {
+			let cur_max = best[lane].map_or(prepared[lane].ray.max_distance, |b| b.distance);
+			if root_t[lane] <= cur_max {
+				any_active = true;
+			}
+			sub_prepared[lane] = prepared[lane].with_max_distance(cur_max);
+		}
+		if any_active {
+			bvh.query_ray_packet4(&sub_prepared, |lane, handle, cur_t_max| {
+				eval_raycast_hit(
+					storage,
+					&prepared[lane].ray,
+					filter,
+					&mut |_| true,
+					handle,
+					cur_t_max,
+					&mut best[lane],
+				)
+			});
+		}
 	}
 	best
 }

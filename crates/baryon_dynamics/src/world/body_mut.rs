@@ -1,6 +1,7 @@
 // Copyright (C) 2025-2026 Kerim Aslan
 // SPDX-License-Identifier: GPL-3.0-only
 
+use super::BvhTree;
 use crate::body::BodyView;
 use crate::collision_system::ManifoldStore;
 use crate::joint::Joint;
@@ -9,6 +10,7 @@ use baryon_collision::DynamicBvh;
 use baryon_core::{BodyHandle, BodyType, CollisionFilter, JointHandle, Linkage, LockAxis, PhysicsError};
 use baryon_math::{Mat3, Pose, Quat, Vec3};
 use slotmap::{SecondaryMap, SlotMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 struct DenseCsr {
 	offsets: Vec<u32>,
@@ -21,9 +23,9 @@ pub(super) fn wake_dynamic_island_from_seeds(
 	joints: &SlotMap<JointHandle, Joint>,
 	body_to_joints: &SecondaryMap<BodyHandle, Vec<JointHandle>>,
 	seeds: Vec<BodyHandle>,
-) {
+) -> Vec<(BodyHandle, usize)> {
 	if seeds.is_empty() {
-		return;
+		return Vec::new();
 	}
 
 	let n_bodies = storage.handles.len();
@@ -39,7 +41,7 @@ pub(super) fn wake_dynamic_island_from_seeds(
 		}
 	}
 	if queue.is_empty() {
-		return;
+		return Vec::new();
 	}
 
 	let mut manifold_csr: Option<DenseCsr> = None;
@@ -128,6 +130,38 @@ pub(super) fn wake_dynamic_island_from_seeds(
 	for &(_, d) in &queue {
 		storage.states[d].wake();
 	}
+	queue
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn migrate_sleeping_to_dynamic(
+	handle: BodyHandle,
+	dense: usize,
+	storage: &mut BodyStorage,
+	dynamic_bvh: &mut DynamicBvh<BodyHandle>,
+	sleeping_bvh: &mut DynamicBvh<BodyHandle>,
+	body_bvh_tree: &mut SecondaryMap<BodyHandle, BvhTree>,
+	dynamic_bvh_empty: &AtomicBool,
+	sleeping_bvh_empty: &AtomicBool,
+	sleeping_bvh_dirty: &mut bool,
+	awake_non_static_dirty: &mut bool,
+) {
+	if let Some(BvhTree::Sleeping(sleep_node)) = body_bvh_tree.get(handle).copied() {
+		sleeping_bvh.remove_leaf(sleep_node);
+		*sleeping_bvh_dirty = true;
+		sleeping_bvh_empty.store(sleeping_bvh.is_empty(), Ordering::Release);
+		let world_aabb = storage.colliders[dense].world_aabb(&storage.poses[dense]);
+		let dyn_node = dynamic_bvh.insert_leaf_with_margin(
+			handle,
+			&world_aabb,
+			DynamicBvh::<BodyHandle>::DEFAULT_FAT_MARGIN,
+		);
+		storage.colliders[dense].tree_node = Some(dyn_node);
+		storage.colliders[dense].aabb_dirty = false;
+		body_bvh_tree.insert(handle, BvhTree::Dynamic);
+		dynamic_bvh_empty.store(false, Ordering::Release);
+		*awake_non_static_dirty = true;
+	}
 }
 
 /// Scoped mutable handle to a single rigid body inside [`crate::PhysicsWorld`].
@@ -139,12 +173,17 @@ pub struct BodyMut<'a> {
 	pub(super) storage: &'a mut BodyStorage,
 	pub(super) static_bvh: &'a mut DynamicBvh<BodyHandle>,
 	pub(super) dynamic_bvh: &'a mut DynamicBvh<BodyHandle>,
+	pub(super) sleeping_bvh: &'a mut DynamicBvh<BodyHandle>,
+	pub(super) body_bvh_tree: &'a mut SecondaryMap<BodyHandle, BvhTree>,
 	pub(super) manifolds: &'a ManifoldStore,
 	pub(super) joints: &'a SlotMap<JointHandle, Joint>,
 	pub(super) body_to_joints: &'a SecondaryMap<BodyHandle, Vec<JointHandle>>,
 	pub(super) dynamic_handles_dirty: &'a mut bool,
+	pub(super) awake_non_static_dirty: &'a mut bool,
+	pub(super) sleeping_bvh_dirty: &'a mut bool,
 	pub(super) static_meta_valid: &'a mut bool,
-	pub(super) dynamic_bvh_empty: &'a std::sync::atomic::AtomicBool,
+	pub(super) dynamic_bvh_empty: &'a AtomicBool,
+	pub(super) sleeping_bvh_empty: &'a AtomicBool,
 }
 
 impl<'a> BodyMut<'a> {
@@ -201,6 +240,18 @@ impl<'a> BodyMut<'a> {
 	#[inline]
 	pub fn wake(&mut self) {
 		self.storage.states[self.dense].wake();
+		migrate_sleeping_to_dynamic(
+			self.handle,
+			self.dense,
+			self.storage,
+			self.dynamic_bvh,
+			self.sleeping_bvh,
+			self.body_bvh_tree,
+			self.dynamic_bvh_empty,
+			self.sleeping_bvh_empty,
+			self.sleeping_bvh_dirty,
+			self.awake_non_static_dirty,
+		);
 	}
 
 	fn update_world_inertia(&mut self) {
@@ -209,85 +260,223 @@ impl<'a> BodyMut<'a> {
 
 	fn wake_neighbors(&mut self) {
 		let mut to_wake = vec![self.handle];
-		let is_static = self.storage.states[self.dense].body_type == BodyType::Static;
-		if let Some(node_idx) = self.storage.colliders[self.dense].tree_node {
-			let old_aabb = if is_static {
-				self.static_bvh.node_aabb(node_idx)
-			} else {
-				self.dynamic_bvh.node_aabb(node_idx)
-			};
-			if let Some(old_aabb) = old_aabb {
-				let query = old_aabb.expanded(Vec3::splat(0.05));
-				if !self.dynamic_bvh.is_empty() {
-					self.dynamic_bvh.query_aabb(&query, |other| {
-						if other != self.handle {
-							to_wake.push(other);
-						}
-					});
-				}
+		let tree = self.body_bvh_tree.get(self.handle).copied().unwrap_or(BvhTree::None);
+		let old_aabb = match tree {
+			BvhTree::Static => self.storage.colliders[self.dense]
+				.tree_node
+				.and_then(|n| self.static_bvh.node_aabb(n)),
+			BvhTree::Dynamic => self.storage.colliders[self.dense]
+				.tree_node
+				.and_then(|n| self.dynamic_bvh.node_aabb(n)),
+			BvhTree::Sleeping(sleep_node) => self.sleeping_bvh.node_aabb(sleep_node),
+			BvhTree::None => None,
+		};
+		if let Some(old_aabb) = old_aabb {
+			let query = old_aabb.expanded(Vec3::splat(0.05));
+			if !self.dynamic_bvh.is_empty() {
+				self.dynamic_bvh.query_aabb(&query, |other| {
+					if other != self.handle {
+						to_wake.push(other);
+					}
+				});
+			}
+			if !self.sleeping_bvh.is_empty() {
+				self.sleeping_bvh.query_aabb(&query, |other| {
+					if other != self.handle {
+						to_wake.push(other);
+					}
+				});
 			}
 		}
-		wake_dynamic_island_from_seeds(self.storage, self.manifolds, self.joints, self.body_to_joints, to_wake);
+		to_wake.sort_unstable();
+		to_wake.dedup();
+		let mut woken =
+			wake_dynamic_island_from_seeds(self.storage, self.manifolds, self.joints, self.body_to_joints, to_wake);
+		woken.sort_unstable_by_key(|&(h, _)| h);
+		for (h, d) in woken {
+			migrate_sleeping_to_dynamic(
+				h,
+				d,
+				self.storage,
+				self.dynamic_bvh,
+				self.sleeping_bvh,
+				self.body_bvh_tree,
+				self.dynamic_bvh_empty,
+				self.sleeping_bvh_empty,
+				self.sleeping_bvh_dirty,
+				self.awake_non_static_dirty,
+			);
+		}
 	}
 
 	fn sync_bvh_and_wake_neighbors(&mut self) {
 		let old_node = self.storage.colliders[self.dense].tree_node;
+		let old_tree = self.body_bvh_tree.get(self.handle).copied().unwrap_or(BvhTree::None);
 		let is_static = self.storage.states[self.dense].body_type == BodyType::Static;
 		let world_aabb = self.storage.colliders[self.dense].world_aabb(&self.storage.poses[self.dense]);
 		let mut to_wake = Vec::new();
-		if let Some(node_idx) = old_node {
-			let old_aabb = if is_static {
-				self.static_bvh.node_aabb(node_idx)
-			} else {
-				self.dynamic_bvh.node_aabb(node_idx)
-			};
-			if let Some(old_aabb) = old_aabb {
-				let query = old_aabb.expanded(Vec3::splat(0.05));
-				if !self.dynamic_bvh.is_empty() {
-					self.dynamic_bvh.query_aabb(&query, |other| {
-						if other != self.handle {
-							to_wake.push(other);
-						}
-					});
-				}
+		let old_aabb = match old_tree {
+			BvhTree::Static => old_node.and_then(|n| self.static_bvh.node_aabb(n)),
+			BvhTree::Dynamic => old_node.and_then(|n| self.dynamic_bvh.node_aabb(n)),
+			BvhTree::Sleeping(sleep_node) => self.sleeping_bvh.node_aabb(sleep_node),
+			BvhTree::None => None,
+		};
+		if let Some(old_aabb) = old_aabb {
+			let query = old_aabb.expanded(Vec3::splat(0.05));
+			if !self.dynamic_bvh.is_empty() {
+				self.dynamic_bvh.query_aabb(&query, |other| {
+					if other != self.handle {
+						to_wake.push(other);
+					}
+				});
+			}
+			if !self.sleeping_bvh.is_empty() {
+				self.sleeping_bvh.query_aabb(&query, |other| {
+					if other != self.handle {
+						to_wake.push(other);
+					}
+				});
 			}
 		}
+		let new_query = world_aabb.expanded(Vec3::splat(0.05));
 		if !self.dynamic_bvh.is_empty() {
-			let new_query = world_aabb.expanded(Vec3::splat(0.05));
 			self.dynamic_bvh.query_aabb(&new_query, |other| {
 				if other != self.handle {
 					to_wake.push(other);
 				}
 			});
 		}
-		wake_dynamic_island_from_seeds(self.storage, self.manifolds, self.joints, self.body_to_joints, to_wake);
-		let new_node = if let Some(node_idx) = old_node {
-			if is_static {
-				self.static_bvh.update_leaf_with_margin(
-					node_idx,
+		if !self.sleeping_bvh.is_empty() {
+			self.sleeping_bvh.query_aabb(&new_query, |other| {
+				if other != self.handle {
+					to_wake.push(other);
+				}
+			});
+		}
+		to_wake.sort_unstable();
+		to_wake.dedup();
+		let mut woken =
+			wake_dynamic_island_from_seeds(self.storage, self.manifolds, self.joints, self.body_to_joints, to_wake);
+		woken.sort_unstable_by_key(|&(h, _)| h);
+		for (h, d) in woken {
+			if h != self.handle {
+				migrate_sleeping_to_dynamic(
+					h,
+					d,
+					self.storage,
+					self.dynamic_bvh,
+					self.sleeping_bvh,
+					self.body_bvh_tree,
+					self.dynamic_bvh_empty,
+					self.sleeping_bvh_empty,
+					self.sleeping_bvh_dirty,
+					self.awake_non_static_dirty,
+				);
+			}
+		}
+
+		if is_static {
+			let new_node = match old_tree {
+				BvhTree::Static => {
+					if let Some(node_idx) = old_node {
+						self.static_bvh.update_leaf_with_margin(
+							node_idx,
+							&world_aabb,
+							DynamicBvh::<BodyHandle>::STATIC_FAT_MARGIN,
+						)
+					} else {
+						self.static_bvh.insert_leaf_with_margin(
+							self.handle,
+							&world_aabb,
+							DynamicBvh::<BodyHandle>::STATIC_FAT_MARGIN,
+						)
+					}
+				}
+				BvhTree::Dynamic => {
+					if let Some(node_idx) = old_node {
+						self.dynamic_bvh.remove_leaf(node_idx);
+						self.dynamic_bvh_empty
+							.store(self.dynamic_bvh.is_empty(), Ordering::Release);
+						*self.awake_non_static_dirty = true;
+					}
+					self.static_bvh.insert_leaf_with_margin(
+						self.handle,
+						&world_aabb,
+						DynamicBvh::<BodyHandle>::STATIC_FAT_MARGIN,
+					)
+				}
+				BvhTree::Sleeping(sleep_node) => {
+					self.sleeping_bvh.remove_leaf(sleep_node);
+					*self.sleeping_bvh_dirty = true;
+					self.sleeping_bvh_empty
+						.store(self.sleeping_bvh.is_empty(), Ordering::Release);
+					self.static_bvh.insert_leaf_with_margin(
+						self.handle,
+						&world_aabb,
+						DynamicBvh::<BodyHandle>::STATIC_FAT_MARGIN,
+					)
+				}
+				BvhTree::None => self.static_bvh.insert_leaf_with_margin(
+					self.handle,
 					&world_aabb,
 					DynamicBvh::<BodyHandle>::STATIC_FAT_MARGIN,
-				)
-			} else {
-				self.dynamic_bvh.update_leaf(node_idx, &world_aabb)
-			}
-		} else if is_static {
-			self.static_bvh.insert_leaf_with_margin(
-				self.handle,
-				&world_aabb,
-				DynamicBvh::<BodyHandle>::STATIC_FAT_MARGIN,
-			)
-		} else {
-			self.dynamic_bvh.insert_leaf(self.handle, &world_aabb)
-		};
-		self.storage.colliders[self.dense].aabb_dirty = false;
-		self.storage.colliders[self.dense].tree_node = Some(new_node);
-		if is_static {
+				),
+			};
+			self.storage.colliders[self.dense].tree_node = Some(new_node);
+			self.body_bvh_tree.insert(self.handle, BvhTree::Static);
 			*self.static_meta_valid = false;
 		} else {
+			let new_node = match old_tree {
+				BvhTree::Dynamic => {
+					if let Some(node_idx) = old_node {
+						self.dynamic_bvh.update_leaf(node_idx, &world_aabb)
+					} else {
+						self.dynamic_bvh.insert_leaf_with_margin(
+							self.handle,
+							&world_aabb,
+							DynamicBvh::<BodyHandle>::DEFAULT_FAT_MARGIN,
+						)
+					}
+				}
+				BvhTree::Sleeping(sleep_node) => {
+					self.sleeping_bvh.remove_leaf(sleep_node);
+					*self.sleeping_bvh_dirty = true;
+					self.sleeping_bvh_empty
+						.store(self.sleeping_bvh.is_empty(), Ordering::Release);
+					*self.awake_non_static_dirty = true;
+					self.dynamic_bvh.insert_leaf_with_margin(
+						self.handle,
+						&world_aabb,
+						DynamicBvh::<BodyHandle>::DEFAULT_FAT_MARGIN,
+					)
+				}
+				BvhTree::Static => {
+					if let Some(node_idx) = old_node {
+						self.static_bvh.remove_leaf(node_idx);
+						*self.static_meta_valid = false;
+					}
+					*self.awake_non_static_dirty = true;
+					self.dynamic_bvh.insert_leaf_with_margin(
+						self.handle,
+						&world_aabb,
+						DynamicBvh::<BodyHandle>::DEFAULT_FAT_MARGIN,
+					)
+				}
+				BvhTree::None => {
+					*self.awake_non_static_dirty = true;
+					self.dynamic_bvh.insert_leaf_with_margin(
+						self.handle,
+						&world_aabb,
+						DynamicBvh::<BodyHandle>::DEFAULT_FAT_MARGIN,
+					)
+				}
+			};
+			self.storage.colliders[self.dense].tree_node = Some(new_node);
+			self.body_bvh_tree.insert(self.handle, BvhTree::Dynamic);
 			self.dynamic_bvh_empty
-				.store(self.dynamic_bvh.is_empty(), std::sync::atomic::Ordering::Release);
+				.store(self.dynamic_bvh.is_empty(), Ordering::Release);
 		}
+		self.storage.colliders[self.dense].aabb_dirty = false;
 	}
 
 	/// Moves the body to `pos` and refreshes its BVH leaf.
@@ -301,7 +490,7 @@ impl<'a> BodyMut<'a> {
 		}
 		self.storage.poses[self.dense].position = pos;
 		self.storage.colliders[self.dense].aabb_dirty = true;
-		self.wake();
+		self.storage.states[self.dense].wake();
 		self.sync_bvh_and_wake_neighbors();
 		Ok(())
 	}
@@ -318,7 +507,7 @@ impl<'a> BodyMut<'a> {
 		let pos = self.storage.poses[self.dense].position;
 		self.storage.poses[self.dense] = Pose::new(pos, orientation);
 		self.storage.colliders[self.dense].aabb_dirty = true;
-		self.wake();
+		self.storage.states[self.dense].wake();
 		self.update_world_inertia();
 		self.sync_bvh_and_wake_neighbors();
 		Ok(())
@@ -335,7 +524,7 @@ impl<'a> BodyMut<'a> {
 		}
 		self.storage.poses[self.dense] = Pose::new(pose.position, pose.orientation);
 		self.storage.colliders[self.dense].aabb_dirty = true;
-		self.wake();
+		self.storage.states[self.dense].wake();
 		self.update_world_inertia();
 		self.sync_bvh_and_wake_neighbors();
 		Ok(())
@@ -492,7 +681,6 @@ impl<'a> BodyMut<'a> {
 
 	/// Changes the body's [`BodyType`], recomputing inverse mass and world inertia.
 	pub fn set_body_type(&mut self, body_type: BodyType) {
-		let was_static = self.storage.states[self.dense].body_type == BodyType::Static;
 		let now_static = body_type == BodyType::Static;
 		let state = &mut self.storage.states[self.dense];
 		state.body_type = body_type;
@@ -509,31 +697,59 @@ impl<'a> BodyMut<'a> {
 			self.wake();
 			self.update_world_inertia();
 		}
-		if was_static != now_static
-			&& let Some(node_idx) = self.storage.colliders[self.dense].tree_node
-		{
-			if was_static {
-				self.static_bvh.remove_leaf(node_idx);
-			} else {
-				self.dynamic_bvh.remove_leaf(node_idx);
+		let old_tree = self.body_bvh_tree.get(self.handle).copied().unwrap_or(BvhTree::None);
+		let needs_move = if now_static {
+			old_tree != BvhTree::Static
+		} else {
+			old_tree != BvhTree::Dynamic
+		};
+		if needs_move {
+			match old_tree {
+				BvhTree::Static => {
+					if let Some(node_idx) = self.storage.colliders[self.dense].tree_node.take() {
+						self.static_bvh.remove_leaf(node_idx);
+						*self.static_meta_valid = false;
+					}
+				}
+				BvhTree::Dynamic => {
+					if let Some(node_idx) = self.storage.colliders[self.dense].tree_node.take() {
+						self.dynamic_bvh.remove_leaf(node_idx);
+						self.dynamic_bvh_empty
+							.store(self.dynamic_bvh.is_empty(), Ordering::Release);
+					}
+				}
+				BvhTree::Sleeping(sleep_node) => {
+					self.sleeping_bvh.remove_leaf(sleep_node);
+					*self.sleeping_bvh_dirty = true;
+					self.sleeping_bvh_empty
+						.store(self.sleeping_bvh.is_empty(), Ordering::Release);
+				}
+				BvhTree::None => {}
 			}
 			let world_aabb = self.storage.colliders[self.dense].world_aabb(&self.storage.poses[self.dense]);
-			let new_node = if now_static {
-				self.static_bvh.insert_leaf_with_margin(
+			if now_static {
+				let new_node = self.static_bvh.insert_leaf_with_margin(
 					self.handle,
 					&world_aabb,
 					DynamicBvh::<BodyHandle>::STATIC_FAT_MARGIN,
-				)
+				);
+				self.storage.colliders[self.dense].tree_node = Some(new_node);
+				self.body_bvh_tree.insert(self.handle, BvhTree::Static);
+				*self.static_meta_valid = false;
 			} else {
-				self.dynamic_bvh.insert_leaf(self.handle, &world_aabb)
-			};
-			self.storage.colliders[self.dense].tree_node = Some(new_node);
+				let new_node = self.dynamic_bvh.insert_leaf_with_margin(
+					self.handle,
+					&world_aabb,
+					DynamicBvh::<BodyHandle>::DEFAULT_FAT_MARGIN,
+				);
+				self.storage.colliders[self.dense].tree_node = Some(new_node);
+				self.body_bvh_tree.insert(self.handle, BvhTree::Dynamic);
+				self.dynamic_bvh_empty.store(false, Ordering::Release);
+			}
 			self.storage.colliders[self.dense].aabb_dirty = false;
-			*self.static_meta_valid = false;
-			self.dynamic_bvh_empty
-				.store(self.dynamic_bvh.is_empty(), std::sync::atomic::Ordering::Release);
 		}
 		*self.dynamic_handles_dirty = true;
+		*self.awake_non_static_dirty = true;
 		self.wake_neighbors();
 	}
 

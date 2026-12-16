@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use baryon_core::BodyHandle;
-use baryon_math::{Vec3, try_normalize_vec3};
+use baryon_math::{Pose, Quat, Vec3, try_normalize_vec3};
 
 /// Single contact point within a [`ContactManifold`].
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -67,6 +67,24 @@ pub struct ContactManifold {
 	/// Relative surface conveyor velocity supplied by `ContactModify`.
 	#[cfg_attr(feature = "serde", serde(default))]
 	pub tangent_velocity: Vec3,
+	/// Relative position of `body_b` in `body_a`'s local frame at the last full narrowphase refresh.
+	#[cfg_attr(feature = "serde", serde(default))]
+	pub prev_rel_pos: Vec3,
+	/// Relative orientation (`pose_a.orientation.conjugate() * pose_b.orientation`) at the last full refresh.
+	#[cfg_attr(feature = "serde", serde(default))]
+	pub prev_rel_rot: Quat,
+	/// Unit contact normal (`B -> A`) in `body_a`'s local space at the last full refresh.
+	#[cfg_attr(feature = "serde", serde(default))]
+	pub local_normal_a: Vec3,
+	/// Collider shape revision of `body_a` at the last full refresh.
+	#[cfg_attr(feature = "serde", serde(default))]
+	pub cached_shape_rev_a: u32,
+	/// Collider shape revision of `body_b` at the last full refresh.
+	#[cfg_attr(feature = "serde", serde(default))]
+	pub cached_shape_rev_b: u32,
+	/// Consecutive steps this manifold has been reused from cache without a full refresh.
+	#[cfg_attr(feature = "serde", serde(default))]
+	pub cache_age: u8,
 }
 
 impl ContactManifold {
@@ -92,7 +110,25 @@ impl ContactManifold {
 			restitution_override_val: 0.0,
 			rolling_friction_override_val: 0.0,
 			tangent_velocity: Vec3::ZERO,
+			prev_rel_pos: Vec3::ZERO,
+			prev_rel_rot: Quat::IDENTITY,
+			local_normal_a: Vec3::ZERO,
+			cached_shape_rev_a: 0,
+			cached_shape_rev_b: 0,
+			cache_age: 0,
 		}
+	}
+
+	/// Records the relative transform, local normal, and shape revisions after a full narrowphase refresh.
+	#[inline]
+	pub fn stamp_cache(&mut self, pose_a: &Pose, pose_b: &Pose, shape_rev_a: u32, shape_rev_b: u32) {
+		let inv_rot_a = pose_a.orientation.conjugate();
+		self.prev_rel_pos = inv_rot_a * (pose_b.position - pose_a.position);
+		self.prev_rel_rot = inv_rot_a * pose_b.orientation;
+		self.local_normal_a = inv_rot_a * self.normal;
+		self.cached_shape_rev_a = shape_rev_a;
+		self.cached_shape_rev_b = shape_rev_b;
+		self.cache_age = 0;
 	}
 
 	/// Returns the optional per-manifold friction override supplied by `ContactModify`.

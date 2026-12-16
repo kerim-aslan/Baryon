@@ -7,6 +7,23 @@ use core::hint::likely;
 const NONE: u32 = u32::MAX;
 const LEAF_TAG: u32 = 1u32 << 31;
 
+#[derive(Clone, Copy)]
+struct PacketStackEntry {
+	tagged_idx: u32,
+	active_mask: u8,
+	min_t: f32,
+	lane_t: [f32; 4],
+}
+
+impl PacketStackEntry {
+	const EMPTY: Self = Self {
+		tagged_idx: 0,
+		active_mask: 0,
+		min_t: f32::INFINITY,
+		lane_t: [f32::INFINITY; 4],
+	};
+}
+
 #[cfg(feature = "serde")]
 mod opt_u32_sentinel {
 	use super::NONE;
@@ -1344,6 +1361,437 @@ impl<T: Copy + Eq> DynamicBvh<T> {
 		}
 	}
 
+	/// Front-to-back 4-ray packet traversal with independent per-lane dynamic `t_max` pruning.
+	///
+	/// Invokes `callback(lane, payload, current_t_max)` for each hit leaf and active ray lane `0..=3`,
+	/// tightening that lane's `t_max` when the returned value is smaller. Falls back to individual
+	/// single-ray queries when rays have near-parallel axes or span different direction octants.
+	pub fn query_ray_packet4(&self, rays: &[PreparedRay; 4], mut callback: impl FnMut(usize, T, f32) -> f32) {
+		let Some(root) = self.root else {
+			return;
+		};
+		let p_mask = rays[0].parallel_mask | rays[1].parallel_mask | rays[2].parallel_mask | rays[3].parallel_mask;
+		let sx0 = rays[0].inv_dir.x >= 0.0;
+		let sy0 = rays[0].inv_dir.y >= 0.0;
+		let sz0 = rays[0].inv_dir.z >= 0.0;
+		let coherent = p_mask == 0
+			&& (1..4).all(|i| {
+				(rays[i].inv_dir.x >= 0.0) == sx0
+					&& (rays[i].inv_dir.y >= 0.0) == sy0
+					&& (rays[i].inv_dir.z >= 0.0) == sz0
+			});
+		if !coherent {
+			for (lane, ray) in rays.iter().enumerate() {
+				self.query_prepared_ray_pruned(ray, |payload, t_max| callback(lane, payload, t_max));
+			}
+			return;
+		}
+
+		let root_aabb = self
+			.flat8
+			.as_ref()
+			.map_or(self.nodes[root as usize].aabb, |f| f.root_aabb);
+		let mut lane_t_max = [
+			rays[0].ray.max_distance,
+			rays[1].ray.max_distance,
+			rays[2].ray.max_distance,
+			rays[3].ray.max_distance,
+		];
+		let mut root_lane_t = [f32::INFINITY; 4];
+		let mut active_root_mask = 0u8;
+		for lane in 0..4 {
+			if let Some(t) = rays[lane].test_aabb(&root_aabb) {
+				root_lane_t[lane] = t;
+				active_root_mask |= 1u8 << lane;
+			}
+		}
+		if active_root_mask == 0 {
+			return;
+		}
+		if active_root_mask.count_ones() == 1 {
+			let lane = active_root_mask.trailing_zeros() as usize;
+			self.query_prepared_ray_pruned_with_root_t(&rays[lane], root_lane_t[lane], |payload, t_max| {
+				callback(lane, payload, t_max)
+			});
+			return;
+		}
+		let root_min_t = root_lane_t[0]
+			.min(root_lane_t[1])
+			.min(root_lane_t[2])
+			.min(root_lane_t[3]);
+
+		if let Some(ref flat8) = self.flat8 {
+			if flat8.nodes.is_empty() {
+				return;
+			}
+			let neg_orig_inv8 = [
+				Vec3x8::splat(rays[0].neg_orig_inv_dir),
+				Vec3x8::splat(rays[1].neg_orig_inv_dir),
+				Vec3x8::splat(rays[2].neg_orig_inv_dir),
+				Vec3x8::splat(rays[3].neg_orig_inv_dir),
+			];
+			let inv_dir8 = [
+				Vec3x8::splat(rays[0].inv_dir),
+				Vec3x8::splat(rays[1].inv_dir),
+				Vec3x8::splat(rays[2].inv_dir),
+				Vec3x8::splat(rays[3].inv_dir),
+			];
+			let mut stack = [PacketStackEntry::EMPTY; 128];
+			let mut sp = 1usize;
+			stack[0] = PacketStackEntry {
+				tagged_idx: 0,
+				active_mask: active_root_mask,
+				min_t: root_min_t,
+				lane_t: root_lane_t,
+			};
+			let mut overflow: Vec<PacketStackEntry> = Vec::new();
+			loop {
+				let entry = if likely(overflow.is_empty()) {
+					if sp == 0 {
+						break;
+					}
+					sp -= 1;
+					stack[sp]
+				} else if let Some(top) = overflow.pop() {
+					top
+				} else {
+					break;
+				};
+
+				let mut active_mask = entry.active_mask;
+				let mut tmp = active_mask;
+				while tmp != 0 {
+					let lane = tmp.trailing_zeros() as usize;
+					tmp &= tmp - 1;
+					if entry.lane_t[lane] > lane_t_max[lane] {
+						active_mask &= !(1u8 << lane);
+					}
+				}
+				if active_mask == 0 {
+					continue;
+				}
+
+				if (entry.tagged_idx & LEAF_TAG) != 0 {
+					let payload = flat8.leaves[(entry.tagged_idx & !LEAF_TAG) as usize];
+					let mut lmask = active_mask;
+					while lmask != 0 {
+						let lane = lmask.trailing_zeros() as usize;
+						lmask &= lmask - 1;
+						let cur = lane_t_max[lane];
+						let next_max = callback(lane, payload, cur);
+						if next_max < cur {
+							lane_t_max[lane] = next_max;
+						}
+					}
+					continue;
+				}
+
+				let fnode = &flat8.nodes[entry.tagged_idx as usize];
+				if fnode.valid_mask == 0 {
+					continue;
+				}
+				let mut child_active = [0u8; 8];
+				let mut child_lane_t = [[f32::INFINITY; 4]; 8];
+				let mut any_child_mask = 0u8;
+
+				let mut lmask = active_mask;
+				while lmask != 0 {
+					let lane = lmask.trailing_zeros() as usize;
+					lmask &= lmask - 1;
+					let (t_enters, raw_mask) = Vec3x8::ray_slab_8wide_fma(
+						fnode.min,
+						fnode.max,
+						neg_orig_inv8[lane],
+						inv_dir8[lane],
+						lane_t_max[lane],
+					);
+					let mut hit_children = raw_mask & fnode.valid_mask;
+					any_child_mask |= hit_children;
+					let lane_bit = 1u8 << lane;
+					while hit_children != 0 {
+						let c = hit_children.trailing_zeros() as usize;
+						hit_children &= hit_children - 1;
+						child_active[c] |= lane_bit;
+						child_lane_t[c][lane] = t_enters[c];
+					}
+				}
+
+				if any_child_mask != 0 {
+					let mut hits = [PacketStackEntry::EMPTY; 8];
+					let mut count = 0usize;
+					while any_child_mask != 0 {
+						let c = any_child_mask.trailing_zeros() as usize;
+						any_child_mask &= any_child_mask - 1;
+						let lt = child_lane_t[c];
+						let min_t = lt[0].min(lt[1]).min(lt[2]).min(lt[3]);
+						let tag = if (fnode.leaf_mask & (1 << c)) != 0 { LEAF_TAG } else { 0 };
+						hits[count] = PacketStackEntry {
+							tagged_idx: fnode.children[c] | tag,
+							active_mask: child_active[c],
+							min_t,
+							lane_t: lt,
+						};
+						count += 1;
+					}
+					for i in 1..count {
+						let key = hits[i];
+						let mut j = i;
+						while j > 0 && hits[j - 1].min_t < key.min_t {
+							hits[j] = hits[j - 1];
+							j -= 1;
+						}
+						hits[j] = key;
+					}
+					for &item in &hits[..count] {
+						if sp < 128 && overflow.is_empty() {
+							stack[sp] = item;
+							sp += 1;
+						} else {
+							overflow.push(item);
+						}
+					}
+				}
+			}
+			return;
+		}
+
+		let nodes = &self.nodes;
+		if nodes[root as usize].is_leaf() {
+			if let Some(payload) = nodes[root as usize].payload {
+				let mut lmask = active_root_mask;
+				while lmask != 0 {
+					let lane = lmask.trailing_zeros() as usize;
+					lmask &= lmask - 1;
+					let cur = lane_t_max[lane];
+					let next_max = callback(lane, payload, cur);
+					if next_max < cur {
+						lane_t_max[lane] = next_max;
+					}
+				}
+			}
+			return;
+		}
+
+		let quads = &self.quads;
+		let neg_orig_inv4 = [
+			Vec3x4::splat(rays[0].neg_orig_inv_dir),
+			Vec3x4::splat(rays[1].neg_orig_inv_dir),
+			Vec3x4::splat(rays[2].neg_orig_inv_dir),
+			Vec3x4::splat(rays[3].neg_orig_inv_dir),
+		];
+		let inv_dir4 = [
+			Vec3x4::splat(rays[0].inv_dir),
+			Vec3x4::splat(rays[1].inv_dir),
+			Vec3x4::splat(rays[2].inv_dir),
+			Vec3x4::splat(rays[3].inv_dir),
+		];
+		let mut stack = [PacketStackEntry::EMPTY; 128];
+		let mut sp = 1usize;
+		stack[0] = PacketStackEntry {
+			tagged_idx: root,
+			active_mask: active_root_mask,
+			min_t: root_min_t,
+			lane_t: root_lane_t,
+		};
+		let mut overflow: Vec<PacketStackEntry> = Vec::new();
+
+		macro_rules! push_entry {
+			($item:expr) => {
+				if sp < 128 && overflow.is_empty() {
+					stack[sp] = $item;
+					sp += 1;
+				} else {
+					overflow.push($item);
+				}
+			};
+		}
+
+		loop {
+			let entry = if likely(overflow.is_empty()) {
+				if sp == 0 {
+					break;
+				}
+				sp -= 1;
+				stack[sp]
+			} else if let Some(top) = overflow.pop() {
+				top
+			} else {
+				break;
+			};
+
+			let mut active_mask = entry.active_mask;
+			let mut tmp = active_mask;
+			while tmp != 0 {
+				let lane = tmp.trailing_zeros() as usize;
+				tmp &= tmp - 1;
+				if entry.lane_t[lane] > lane_t_max[lane] {
+					active_mask &= !(1u8 << lane);
+				}
+			}
+			if active_mask == 0 {
+				continue;
+			}
+
+			if (entry.tagged_idx & LEAF_TAG) != 0 {
+				let leaf_idx = (entry.tagged_idx & !LEAF_TAG) as usize;
+				if let Some(payload) = nodes[leaf_idx].payload {
+					let mut lmask = active_mask;
+					while lmask != 0 {
+						let lane = lmask.trailing_zeros() as usize;
+						lmask &= lmask - 1;
+						let cur = lane_t_max[lane];
+						let next_max = callback(lane, payload, cur);
+						if next_max < cur {
+							lane_t_max[lane] = next_max;
+						}
+					}
+				}
+				continue;
+			}
+
+			if let Some(quad) = quads.get(entry.tagged_idx as usize)
+				&& quad.valid_mask != 0
+			{
+				let mut child_active = [0u8; 4];
+				let mut child_lane_t = [[f32::INFINITY; 4]; 4];
+				let mut any_child_mask = 0u8;
+
+				let mut lmask = active_mask;
+				while lmask != 0 {
+					let lane = lmask.trailing_zeros() as usize;
+					lmask &= lmask - 1;
+					let (t_enters, raw_mask) = Vec3x4::ray_slab_4wide_fma(
+						quad.min,
+						quad.max,
+						neg_orig_inv4[lane],
+						inv_dir4[lane],
+						lane_t_max[lane],
+					);
+					let mut hit_children = raw_mask & quad.valid_mask;
+					any_child_mask |= hit_children;
+					let lane_bit = 1u8 << lane;
+					while hit_children != 0 {
+						let c = hit_children.trailing_zeros() as usize;
+						hit_children &= hit_children - 1;
+						child_active[c] |= lane_bit;
+						child_lane_t[c][lane] = t_enters[c];
+					}
+				}
+
+				if any_child_mask != 0 {
+					let mut hits = [PacketStackEntry::EMPTY; 4];
+					let mut count = 0usize;
+					while any_child_mask != 0 {
+						let c = any_child_mask.trailing_zeros() as usize;
+						any_child_mask &= any_child_mask - 1;
+						let child_idx = quad.children[c];
+						let lt = child_lane_t[c];
+						let min_t = lt[0].min(lt[1]).min(lt[2]).min(lt[3]);
+						let is_leaf = if likely(quad.tags_valid) {
+							(quad.leaf_mask & (1 << c)) != 0
+						} else {
+							nodes[child_idx as usize].is_leaf()
+						};
+						let tag = if is_leaf { LEAF_TAG } else { 0 };
+						hits[count] = PacketStackEntry {
+							tagged_idx: child_idx | tag,
+							active_mask: child_active[c],
+							min_t,
+							lane_t: lt,
+						};
+						count += 1;
+					}
+					if count > 1 {
+						for i in 1..count {
+							let key = hits[i];
+							let mut j = i;
+							while j > 0 && hits[j - 1].min_t < key.min_t {
+								hits[j] = hits[j - 1];
+								j -= 1;
+							}
+							hits[j] = key;
+						}
+					}
+					for &item in &hits[..count] {
+						push_entry!(item);
+					}
+				}
+			} else {
+				let node = &nodes[entry.tagged_idx as usize];
+				let l = node.left;
+				if l == NONE {
+					if let Some(payload) = node.payload {
+						let mut lmask = active_mask;
+						while lmask != 0 {
+							let lane = lmask.trailing_zeros() as usize;
+							lmask &= lmask - 1;
+							let cur = lane_t_max[lane];
+							let next_max = callback(lane, payload, cur);
+							if next_max < cur {
+								lane_t_max[lane] = next_max;
+							}
+						}
+					}
+				} else {
+					let r = node.right;
+					let mut l_active = 0u8;
+					let mut l_t = [f32::INFINITY; 4];
+					let mut r_active = 0u8;
+					let mut r_t = [f32::INFINITY; 4];
+					let mut lmask = active_mask;
+					while lmask != 0 {
+						let lane = lmask.trailing_zeros() as usize;
+						lmask &= lmask - 1;
+						let lane_bit = 1u8 << lane;
+						if let Some(tl) = nodes[l as usize].aabb.test_ray_inv_fast(
+							rays[lane].ray.origin,
+							rays[lane].inv_dir,
+							lane_t_max[lane],
+						) {
+							l_active |= lane_bit;
+							l_t[lane] = tl;
+						}
+						if r != NONE
+							&& let Some(tr) = nodes[r as usize].aabb.test_ray_inv_fast(
+								rays[lane].ray.origin,
+								rays[lane].inv_dir,
+								lane_t_max[lane],
+							) {
+							r_active |= lane_bit;
+							r_t[lane] = tr;
+						}
+					}
+					let l_entry = (l_active != 0).then(|| PacketStackEntry {
+						tagged_idx: l,
+						active_mask: l_active,
+						min_t: l_t[0].min(l_t[1]).min(l_t[2]).min(l_t[3]),
+						lane_t: l_t,
+					});
+					let r_entry = (r_active != 0).then(|| PacketStackEntry {
+						tagged_idx: r,
+						active_mask: r_active,
+						min_t: r_t[0].min(r_t[1]).min(r_t[2]).min(r_t[3]),
+						lane_t: r_t,
+					});
+					match (l_entry, r_entry) {
+						(Some(le), Some(re)) => {
+							if le.min_t <= re.min_t {
+								push_entry!(re);
+								push_entry!(le);
+							} else {
+								push_entry!(le);
+								push_entry!(re);
+							}
+						}
+						(Some(le), None) => push_entry!(le),
+						(None, Some(re)) => push_entry!(re),
+						(None, None) => {}
+					}
+				}
+			}
+		}
+	}
+
 	/// Front-to-back traversal of a swept AABB (origin moved along `dir` by up to `max_dist`, inflated by `expand`),
 	/// pruning nodes farther than the tightening `best_t` bound updated via `callback(payload, &mut best_t)`.
 	pub fn query_ray_swept(
@@ -2259,5 +2707,164 @@ mod tests {
 		assert!(!bvh.has_flat_bvh8());
 		bvh.remove_leaf(extra);
 		assert!(!bvh.has_flat_bvh8());
+	}
+
+	#[test]
+	fn query_ray_packet4_matches_single_ray_pruned_bit_exact() {
+		let mut bvh: DynamicBvh<u32> = DynamicBvh::new();
+		let mut leaf_aabbs: Vec<Aabb> = Vec::new();
+		for i in 0..180u32 {
+			let x = (i % 10) as f32 * 1.7;
+			let y = ((i / 10) % 4) as f32 * 1.4;
+			let z = (i / 40) as f32 * 1.9;
+			let aabb = Aabb::from_center_half_extents(Vec3::new(x, y, z), Vec3::splat(0.55));
+			leaf_aabbs.push(aabb);
+			bvh.insert_leaf_with_margin(i, &aabb, 0.001);
+		}
+		// Add overlapping leaves to exercise exact distance ties and payload tie-breaking.
+		for k in 0..6u32 {
+			let aabb = Aabb::from_center_half_extents(Vec3::new(3.4, 1.4, 1.9), Vec3::splat(0.55));
+			leaf_aabbs.push(aabb);
+			bvh.insert_leaf_with_margin(180 + k, &aabb, 0.001);
+		}
+
+		let bundles: [[Ray; 4]; 6] = [
+			// Coherent positive octant
+			[
+				Ray::try_new(Vec3::new(-3.0, 0.2, 0.1), Vec3::new(1.0, 0.15, 0.25), 50.0).unwrap(),
+				Ray::try_new(Vec3::new(-3.0, 1.4, 1.9), Vec3::new(1.0, 0.12, 0.22), 50.0).unwrap(),
+				Ray::try_new(Vec3::new(-2.5, 2.8, 3.8), Vec3::new(1.0, 0.18, 0.10), 50.0).unwrap(),
+				Ray::try_new(Vec3::new(-3.0, 1.5, 2.0), Vec3::new(1.0, 0.08, 0.14), 50.0).unwrap(),
+			],
+			// Coherent negative octant
+			[
+				Ray::try_new(Vec3::new(22.0, 7.0, 10.0), Vec3::new(-1.0, -0.2, -0.3), 60.0).unwrap(),
+				Ray::try_new(Vec3::new(20.0, 6.0, 9.0), Vec3::new(-0.9, -0.25, -0.2), 60.0).unwrap(),
+				Ray::try_new(Vec3::new(24.0, 8.0, 11.0), Vec3::new(-1.0, -0.15, -0.35), 60.0).unwrap(),
+				Ray::try_new(Vec3::new(18.0, 5.0, 8.0), Vec3::new(-0.8, -0.3, -0.25), 60.0).unwrap(),
+			],
+			// Partial hit + single-active-lane + short max_distance
+			[
+				Ray::try_new(Vec3::new(-50.0, -50.0, -50.0), Vec3::new(1.0, 0.1, 0.1), 5.0).unwrap(),
+				Ray::try_new(Vec3::new(-2.0, 1.4, 1.9), Vec3::new(1.0, 0.05, 0.05), 25.0).unwrap(),
+				Ray::try_new(Vec3::new(50.0, 50.0, 50.0), Vec3::new(1.0, 0.2, 0.3), 10.0).unwrap(),
+				Ray::try_new(Vec3::new(-100.0, 100.0, -100.0), Vec3::new(1.0, 0.3, 0.2), 4.0).unwrap(),
+			],
+			// All-miss bundle
+			[
+				Ray::try_new(Vec3::new(-30.0, -30.0, -30.0), Vec3::new(-1.0, -0.2, -0.1), 20.0).unwrap(),
+				Ray::try_new(Vec3::new(-31.0, -30.0, -30.0), Vec3::new(-1.0, -0.1, -0.2), 20.0).unwrap(),
+				Ray::try_new(Vec3::new(80.0, 80.0, 80.0), Vec3::new(-1.0, -0.1, -0.1), 5.0).unwrap(),
+				Ray::try_new(Vec3::new(90.0, 90.0, 90.0), Vec3::new(-1.0, -0.2, -0.2), 5.0).unwrap(),
+			],
+			// Incoherent / opposite-direction bundle
+			[
+				Ray::try_new(Vec3::new(-3.0, 1.4, 1.9), Vec3::new(1.0, 0.1, 0.1), 40.0).unwrap(),
+				Ray::try_new(Vec3::new(20.0, 1.4, 1.9), Vec3::new(-1.0, 0.1, 0.1), 40.0).unwrap(),
+				Ray::try_new(Vec3::new(5.0, -4.0, 2.0), Vec3::new(0.1, 1.0, -0.2), 40.0).unwrap(),
+				Ray::try_new(Vec3::new(5.0, 8.0, 9.0), Vec3::new(-0.2, -0.8, -0.4), 40.0).unwrap(),
+			],
+			// Near-parallel / axis-aligned bundle (parallel_mask != 0)
+			[
+				Ray::try_new(Vec3::new(-2.0, 1.4, 1.9), Vec3::X, 40.0).unwrap(),
+				Ray::try_new(Vec3::new(3.4, -2.0, 1.9), Vec3::Y, 40.0).unwrap(),
+				Ray::try_new(Vec3::new(3.4, 1.4, -2.0), Vec3::Z, 40.0).unwrap(),
+				Ray::try_new(Vec3::new(3.4, 1.4, 1.9), Vec3::new(1.0, 0.0, 0.2), 40.0).unwrap(),
+			],
+		];
+
+		let verify_tree = |tree: &DynamicBvh<u32>, label: &str| {
+			for (b_idx, bundle) in bundles.iter().enumerate() {
+				let prepared = [
+					PreparedRay::new(bundle[0]),
+					PreparedRay::new(bundle[1]),
+					PreparedRay::new(bundle[2]),
+					PreparedRay::new(bundle[3]),
+				];
+
+				let mut expected_best: [Option<(u32, f32)>; 4] = [None; 4];
+				let mut expected_visited: [Vec<u32>; 4] = Default::default();
+				for lane in 0..4 {
+					tree.query_ray_pruned(&bundle[lane], |payload, cur_t_max| {
+						let pre = PreparedRay::new(bundle[lane]).with_max_distance(cur_t_max);
+						if let Some(t) = pre.test_aabb(&leaf_aabbs[payload as usize]) {
+							let better = expected_best[lane]
+								.is_none_or(|(bp, bt)| t < bt || (t == bt && payload < bp));
+							if better {
+								expected_best[lane] = Some((payload, t));
+								return t;
+							}
+						}
+						cur_t_max
+					});
+					tree.query_ray(&bundle[lane], |payload| expected_visited[lane].push(payload));
+					expected_visited[lane].sort_unstable();
+				}
+
+				let mut actual_best: [Option<(u32, f32)>; 4] = [None; 4];
+				tree.query_ray_packet4(&prepared, |lane, payload, cur_t_max| {
+					let pre = prepared[lane].with_max_distance(cur_t_max);
+					if let Some(t) = pre.test_aabb(&leaf_aabbs[payload as usize]) {
+						let better = actual_best[lane]
+							.is_none_or(|(bp, bt)| t < bt || (t == bt && payload < bp));
+						if better {
+							actual_best[lane] = Some((payload, t));
+							return t;
+						}
+					}
+					cur_t_max
+				});
+
+				let mut actual_visited: [Vec<u32>; 4] = Default::default();
+				tree.query_ray_packet4(&prepared, |lane, payload, cur_t_max| {
+					actual_visited[lane].push(payload);
+					cur_t_max
+				});
+
+				for lane in 0..4 {
+					match (actual_best[lane], expected_best[lane]) {
+						(Some((ap, at)), Some((ep, et))) => {
+							assert_eq!(ap, ep, "{label} bundle {b_idx} lane {lane} payload mismatch");
+							assert_eq!(
+								at.to_bits(),
+								et.to_bits(),
+								"{label} bundle {b_idx} lane {lane} t mismatch: {at} vs {et}"
+							);
+						}
+						(None, None) => {}
+						(a, e) => panic!("{label} bundle {b_idx} lane {lane} hit mismatch: {a:?} vs {e:?}"),
+					}
+					actual_visited[lane].sort_unstable();
+					assert_eq!(
+						actual_visited[lane], expected_visited[lane],
+						"{label} bundle {b_idx} lane {lane} unpruned visited set mismatch"
+					);
+				}
+			}
+		};
+
+		// 1. Non-flat8 QuadAabb4 tree
+		assert!(!bvh.has_flat_bvh8());
+		verify_tree(&bvh, "quad");
+
+		// 2. Binary fallback (quad cache cleared)
+		let mut no_quads = bvh.clone();
+		no_quads.quads.clear();
+		verify_tree(&no_quads, "binary");
+
+		// 3. FlatBvh8 tree
+		bvh.build_flat_bvh8();
+		assert!(bvh.has_flat_bvh8());
+		verify_tree(&bvh, "flat8");
+
+		// 4. Single-leaf and empty trees
+		let mut single: DynamicBvh<u32> = DynamicBvh::new();
+		single.insert_leaf_with_margin(0, &leaf_aabbs[0], 0.001);
+		verify_tree(&single, "single_quad");
+		single.build_flat_bvh8();
+		verify_tree(&single, "single_flat8");
+
+		let empty: DynamicBvh<u32> = DynamicBvh::new();
+		verify_tree(&empty, "empty");
 	}
 }

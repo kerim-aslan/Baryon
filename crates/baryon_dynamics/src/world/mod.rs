@@ -70,6 +70,16 @@ pub struct StepProfile {
 	pub broadphase_pair_count: usize,
 }
 
+/// BVH tree residency for a live body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum BvhTree {
+	#[default]
+	None,
+	Static,
+	Dynamic,
+	Sleeping(u32),
+}
+
 /// Top-level 3D rigid body physics simulation world backed by generational SoA storage.
 pub struct PhysicsWorld {
 	pub(crate) storage: BodyStorage,
@@ -79,6 +89,12 @@ pub struct PhysicsWorld {
 	pub(crate) dynamic_bvh: RwLock<DynamicBvh<BodyHandle>>,
 	pub(crate) dynamic_bvh_empty: AtomicBool,
 	pub(crate) bvh_query_dirty: AtomicBool,
+	pub(crate) sleeping_bvh: DynamicBvh<BodyHandle>,
+	pub(crate) sleeping_bvh_dirty: bool,
+	pub(crate) sleeping_bvh_empty: AtomicBool,
+	pub(crate) body_bvh_tree: SecondaryMap<BodyHandle, BvhTree>,
+	pub(crate) awake_non_static_handles: Vec<BodyHandle>,
+	pub(crate) awake_non_static_dirty: bool,
 	pub(crate) manifolds: ManifoldStore,
 	pub(crate) island_builder: IslandBuilder,
 	pub(crate) solver_workspace: SolverWorkspace,
@@ -125,19 +141,29 @@ impl std::fmt::Debug for PhysicsWorld {
 
 impl Clone for PhysicsWorld {
 	fn clone(&self) -> Self {
+		let synced_dynamic_bvh = if self.bvh_query_dirty.load(Ordering::Acquire) {
+			self.dynamic_bvh_for_query().clone()
+		} else {
+			self.dynamic_bvh
+				.read()
+				.unwrap_or_else(PoisonError::into_inner)
+				.clone()
+		};
+		let dynamic_bvh_empty = synced_dynamic_bvh.is_empty();
 		Self {
 			storage: self.storage.clone(),
 			joints: self.joints.clone(),
 			body_to_joints: self.body_to_joints.clone(),
 			static_bvh: self.static_bvh.clone(),
-			dynamic_bvh: RwLock::new(
-				self.dynamic_bvh
-					.read()
-					.unwrap_or_else(PoisonError::into_inner)
-					.clone(),
-			),
-			dynamic_bvh_empty: AtomicBool::new(self.dynamic_bvh_empty.load(Ordering::Acquire)),
-			bvh_query_dirty: AtomicBool::new(self.bvh_query_dirty.load(Ordering::Acquire)),
+			dynamic_bvh: RwLock::new(synced_dynamic_bvh),
+			dynamic_bvh_empty: AtomicBool::new(dynamic_bvh_empty),
+			bvh_query_dirty: AtomicBool::new(false),
+			sleeping_bvh: self.sleeping_bvh.clone(),
+			sleeping_bvh_dirty: self.sleeping_bvh_dirty,
+			sleeping_bvh_empty: AtomicBool::new(self.sleeping_bvh_empty.load(Ordering::Acquire)),
+			body_bvh_tree: self.body_bvh_tree.clone(),
+			awake_non_static_handles: Vec::new(),
+			awake_non_static_dirty: true,
 			manifolds: self.manifolds.clone(),
 			island_builder: self.island_builder.clone(),
 			solver_workspace: SolverWorkspace::default(),
@@ -188,6 +214,12 @@ impl PhysicsWorld {
 			dynamic_bvh: RwLock::new(DynamicBvh::new()),
 			dynamic_bvh_empty: AtomicBool::new(true),
 			bvh_query_dirty: AtomicBool::new(false),
+			sleeping_bvh: DynamicBvh::new(),
+			sleeping_bvh_dirty: false,
+			sleeping_bvh_empty: AtomicBool::new(true),
+			body_bvh_tree: SecondaryMap::new(),
+			awake_non_static_handles: Vec::new(),
+			awake_non_static_dirty: false,
 			manifolds: ManifoldStore::new(),
 			island_builder: IslandBuilder::new(),
 			solver_workspace: SolverWorkspace::default(),
@@ -242,10 +274,11 @@ impl PhysicsWorld {
 			.settings
 			.broad_phase_velocity_expansion
 			.max(self.settings.fixed_time_step);
-		let handles_dirty = self.ordered_handles_dirty || self.dynamic_handles_dirty;
+		let handles_dirty =
+			self.ordered_handles_dirty || self.dynamic_handles_dirty || self.awake_non_static_dirty;
 		crate::collision_system::sync_bvh_for_queries_readonly(
 			&self.storage,
-			&self.non_static_handles,
+			&self.awake_non_static_handles,
 			handles_dirty,
 			&mut dynamic_bvh,
 			expansion,
@@ -254,10 +287,172 @@ impl PhysicsWorld {
 		self.bvh_query_dirty.store(false, Ordering::Release);
 	}
 
-	pub(crate) fn ensure_bvh_synced_mut(&mut self) {
-		if self.has_dirty_aabbs {
+	#[inline]
+	pub(crate) fn ensure_sleeping_bvh_flat(&mut self) {
+		if self.sleeping_bvh_dirty {
+			self.sleeping_bvh.build_flat_bvh8();
+			self.sleeping_bvh_dirty = false;
+		}
+	}
+
+	pub(crate) fn refresh_awake_non_static_handles(&mut self) {
+		if self.awake_non_static_dirty {
+			self.awake_non_static_handles.clear();
+			for &h in &self.non_static_handles {
+				if self.body_bvh_tree.get(h).copied() == Some(BvhTree::Dynamic) {
+					self.awake_non_static_handles.push(h);
+				}
+			}
+			self.broadphase_workspace
+				.rebuild_slot_map(&self.awake_non_static_handles);
+			self.awake_non_static_dirty = false;
+		}
+	}
+
+	pub(crate) fn sync_dirty_sleeping_bodies(&mut self) {
+		for i in 0..self.dynamic_handles.len() {
+			let h = self.dynamic_handles[i];
+			if let Some(BvhTree::Sleeping(node_idx)) = self.body_bvh_tree.get(h).copied()
+				&& let Some(d) = self.storage.dense_index(h)
+				&& self.storage.colliders[d].aabb_dirty
+			{
+				let world_aabb = self.storage.colliders[d].world_aabb(&self.storage.poses[d]);
+				let new_node = self.sleeping_bvh.update_leaf_with_margin(
+					node_idx,
+					&world_aabb,
+					DynamicBvh::<BodyHandle>::STATIC_FAT_MARGIN,
+				);
+				self.body_bvh_tree.insert(h, BvhTree::Sleeping(new_node));
+				self.storage.colliders[d].aabb_dirty = false;
+				self.sleeping_bvh_dirty = true;
+			}
+		}
+	}
+
+	pub(crate) fn reconcile_sleeping_bvh(&mut self) {
+		let mut moved = false;
+		{
+			let dynamic_bvh = self.dynamic_bvh.get_mut().unwrap_or_else(PoisonError::into_inner);
+			for &h in &self.dynamic_handles {
+				let Some(d) = self.storage.dense_index(h) else {
+					continue;
+				};
+				let is_sleeping = self.storage.states[d].is_sleeping();
+				let tree = self.body_bvh_tree.get(h).copied().unwrap_or(BvhTree::None);
+				match (is_sleeping, tree) {
+					(true, BvhTree::Dynamic) => {
+						if let Some(node_idx) = self.storage.colliders[d].tree_node.take() {
+							dynamic_bvh.remove_leaf(node_idx);
+						}
+						let world_aabb = self.storage.colliders[d].world_aabb(&self.storage.poses[d]);
+						let sleep_node = self.sleeping_bvh.insert_leaf_with_margin(
+							h,
+							&world_aabb,
+							DynamicBvh::<BodyHandle>::STATIC_FAT_MARGIN,
+						);
+						self.storage.colliders[d].aabb_dirty = false;
+						self.body_bvh_tree.insert(h, BvhTree::Sleeping(sleep_node));
+						self.sleeping_bvh_dirty = true;
+						self.awake_non_static_dirty = true;
+						moved = true;
+					}
+					(false, BvhTree::Sleeping(sleep_node)) => {
+						self.sleeping_bvh.remove_leaf(sleep_node);
+						let world_aabb = self.storage.colliders[d].world_aabb(&self.storage.poses[d]);
+						let dyn_node = dynamic_bvh.insert_leaf_with_margin(
+							h,
+							&world_aabb,
+							DynamicBvh::<BodyHandle>::DEFAULT_FAT_MARGIN,
+						);
+						self.storage.colliders[d].tree_node = Some(dyn_node);
+						self.storage.colliders[d].aabb_dirty = false;
+						self.body_bvh_tree.insert(h, BvhTree::Dynamic);
+						self.sleeping_bvh_dirty = true;
+						self.awake_non_static_dirty = true;
+						moved = true;
+					}
+					_ => {}
+				}
+			}
+			if moved {
+				*self.dynamic_bvh_empty.get_mut() = dynamic_bvh.is_empty();
+			}
+		}
+		if moved {
+			*self.sleeping_bvh_empty.get_mut() = self.sleeping_bvh.is_empty();
+		}
+	}
+
+	pub(crate) fn wake_body_dense(&mut self, handle: BodyHandle, dense: usize) {
+		self.storage.states[dense].wake();
+		if matches!(self.body_bvh_tree.get(handle).copied(), Some(BvhTree::Sleeping(_))) {
+			let dynamic_bvh = self.dynamic_bvh.get_mut().unwrap_or_else(PoisonError::into_inner);
+			body_mut::migrate_sleeping_to_dynamic(
+				handle,
+				dense,
+				&mut self.storage,
+				dynamic_bvh,
+				&mut self.sleeping_bvh,
+				&mut self.body_bvh_tree,
+				&self.dynamic_bvh_empty,
+				&self.sleeping_bvh_empty,
+				&mut self.sleeping_bvh_dirty,
+				&mut self.awake_non_static_dirty,
+			);
+		}
+	}
+
+	pub(crate) fn wake_all_bodies(&mut self) {
+		for st in &mut self.storage.states {
+			st.wake();
+		}
+		if !self.sleeping_bvh.is_empty() {
 			self.refresh_handle_caches();
+			self.reconcile_sleeping_bvh();
+			self.ensure_sleeping_bvh_flat();
+		}
+	}
+
+	pub(crate) fn wake_dynamic_island(&mut self, mut seeds: Vec<BodyHandle>) {
+		if seeds.is_empty() {
+			return;
+		}
+		seeds.sort_unstable();
+		seeds.dedup();
+		let mut woken = body_mut::wake_dynamic_island_from_seeds(
+			&mut self.storage,
+			&self.manifolds,
+			&self.joints,
+			&self.body_to_joints,
+			seeds,
+		);
+		if woken.is_empty() {
+			return;
+		}
+		woken.sort_unstable_by_key(|&(h, _)| h);
+		let dynamic_bvh = self.dynamic_bvh.get_mut().unwrap_or_else(PoisonError::into_inner);
+		for (h, d) in woken {
+			body_mut::migrate_sleeping_to_dynamic(
+				h,
+				d,
+				&mut self.storage,
+				dynamic_bvh,
+				&mut self.sleeping_bvh,
+				&mut self.body_bvh_tree,
+				&self.dynamic_bvh_empty,
+				&self.sleeping_bvh_empty,
+				&mut self.sleeping_bvh_dirty,
+				&mut self.awake_non_static_dirty,
+			);
+		}
+	}
+
+	pub(crate) fn ensure_bvh_synced_mut(&mut self) {
+		self.refresh_handle_caches();
+		self.reconcile_sleeping_bvh();
+		if self.has_dirty_aabbs {
 			self.broadphase_workspace.invalidate_static_meta();
+			self.sync_dirty_sleeping_bodies();
 			let dynamic_bvh = self.dynamic_bvh.get_mut().unwrap_or_else(PoisonError::into_inner);
 			crate::collision_system::sync_dirty_bodies(
 				&mut self.storage,
@@ -269,7 +464,7 @@ impl PhysicsWorld {
 			self.has_dirty_aabbs = false;
 		}
 		if *self.bvh_query_dirty.get_mut() {
-			self.refresh_handle_caches();
+			self.refresh_awake_non_static_handles();
 			let expansion = self
 				.settings
 				.broad_phase_velocity_expansion
@@ -277,7 +472,7 @@ impl PhysicsWorld {
 			let dynamic_bvh = self.dynamic_bvh.get_mut().unwrap_or_else(PoisonError::into_inner);
 			crate::collision_system::sync_bvh_for_queries(
 				&mut self.storage,
-				&self.non_static_handles,
+				&self.awake_non_static_handles,
 				dynamic_bvh,
 				&mut self.broadphase_workspace,
 				expansion,
@@ -286,6 +481,7 @@ impl PhysicsWorld {
 			*self.dynamic_bvh_empty.get_mut() = dynamic_bvh.is_empty();
 			*self.bvh_query_dirty.get_mut() = false;
 		}
+		self.ensure_sleeping_bvh_flat();
 	}
 
 	/// Borrows the active [`SimulationSettings`].
@@ -299,9 +495,7 @@ impl PhysicsWorld {
 	pub fn set_settings(&mut self, settings: SimulationSettings) {
 		self.settings = settings.sanitized();
 		if !self.settings.sleeping_enabled() {
-			for st in &mut self.storage.states {
-				st.wake();
-			}
+			self.wake_all_bodies();
 		}
 	}
 
@@ -309,9 +503,7 @@ impl PhysicsWorld {
 	pub fn set_acceleration_field(&mut self, acceleration: Vec3) {
 		if acceleration.is_finite() {
 			if (self.acceleration_field - acceleration).length_squared() > 1e-12 {
-				for st in &mut self.storage.states {
-					st.wake();
-				}
+				self.wake_all_bodies();
 			}
 			self.acceleration_field = acceleration;
 		}
@@ -422,6 +614,7 @@ impl PhysicsWorld {
 				.read()
 				.unwrap_or_else(PoisonError::into_inner)
 				.update_leaf_calls()
+			+ self.sleeping_bvh.update_leaf_calls()
 	}
 
 	/// Removes all bodies, joints, manifolds, and BVH nodes while preserving settings.
@@ -433,6 +626,12 @@ impl PhysicsWorld {
 		self.dynamic_bvh_mut().clear();
 		*self.dynamic_bvh_empty.get_mut() = true;
 		*self.bvh_query_dirty.get_mut() = false;
+		self.sleeping_bvh.clear();
+		self.sleeping_bvh_dirty = false;
+		*self.sleeping_bvh_empty.get_mut() = true;
+		self.body_bvh_tree.clear();
+		self.awake_non_static_handles.clear();
+		self.awake_non_static_dirty = false;
 		self.manifolds.clear();
 		self.solver_workspace.clear();
 		self.broadphase_workspace.clear();
@@ -458,21 +657,39 @@ impl PhysicsWorld {
 		let world_aabb = record.collider.world_aabb(&record.pose);
 		let body_type = record.state.body_type;
 		let is_static = body_type == BodyType::Static;
+		let is_sleeping_dyn = body_type == BodyType::Dynamic && record.state.is_sleeping();
 		let handle = self.storage.insert(record);
 		if let Some(dense) = self.storage.dense_index(handle) {
-			let node = if is_static {
+			if is_static {
 				self.broadphase_workspace.invalidate_static_meta();
-				self.static_bvh.insert_leaf_with_margin(
+				let node = self.static_bvh.insert_leaf_with_margin(
 					handle,
 					&world_aabb,
 					DynamicBvh::<BodyHandle>::STATIC_FAT_MARGIN,
-				)
+				);
+				self.storage.colliders[dense].tree_node = Some(node);
+				self.body_bvh_tree.insert(handle, BvhTree::Static);
+			} else if is_sleeping_dyn {
+				let sleep_node = self.sleeping_bvh.insert_leaf_with_margin(
+					handle,
+					&world_aabb,
+					DynamicBvh::<BodyHandle>::STATIC_FAT_MARGIN,
+				);
+				self.storage.colliders[dense].tree_node = None;
+				self.body_bvh_tree.insert(handle, BvhTree::Sleeping(sleep_node));
+				self.sleeping_bvh_dirty = true;
+				*self.sleeping_bvh_empty.get_mut() = false;
 			} else {
 				*self.dynamic_bvh_empty.get_mut() = false;
 				let dynamic_bvh = self.dynamic_bvh.get_mut().unwrap_or_else(PoisonError::into_inner);
-				dynamic_bvh.insert_leaf(handle, &world_aabb)
-			};
-			self.storage.colliders[dense].tree_node = Some(node);
+				let node = dynamic_bvh.insert_leaf_with_margin(
+					handle,
+					&world_aabb,
+					DynamicBvh::<BodyHandle>::DEFAULT_FAT_MARGIN,
+				);
+				self.storage.colliders[dense].tree_node = Some(node);
+				self.body_bvh_tree.insert(handle, BvhTree::Dynamic);
+			}
 
 			if !self.ordered_handles_dirty && !self.dynamic_handles_dirty {
 				if self.ordered_handles.last().is_none_or(|&last| handle > last) {
@@ -482,11 +699,16 @@ impl PhysicsWorld {
 						self.dynamic_dense.push(dense);
 					}
 					if !is_static {
-						let pos = self.non_static_handles.len();
 						self.non_static_handles.push(handle);
 						self.non_static_dense.push(dense);
-						self.broadphase_workspace
-							.insert_slot_map_entry(handle, pos, &self.non_static_handles);
+						if !is_sleeping_dyn && !self.awake_non_static_dirty {
+							let pos = self.awake_non_static_handles.len();
+							self.awake_non_static_handles.push(handle);
+							self.broadphase_workspace
+								.insert_slot_map_entry(handle, pos, &self.awake_non_static_handles);
+						} else if !is_sleeping_dyn {
+							self.awake_non_static_dirty = true;
+						}
 					}
 				} else {
 					if let Err(pos) = self.ordered_handles.binary_search(&handle) {
@@ -501,17 +723,29 @@ impl PhysicsWorld {
 					if !is_static && let Err(pos) = self.non_static_handles.binary_search(&handle) {
 						self.non_static_handles.insert(pos, handle);
 						self.non_static_dense.insert(pos, dense);
-						self.broadphase_workspace
-							.insert_slot_map_entry(handle, pos, &self.non_static_handles);
+						if !is_sleeping_dyn && !self.awake_non_static_dirty {
+							if let Err(awake_pos) = self.awake_non_static_handles.binary_search(&handle) {
+								self.awake_non_static_handles.insert(awake_pos, handle);
+								self.broadphase_workspace.insert_slot_map_entry(
+									handle,
+									awake_pos,
+									&self.awake_non_static_handles,
+								);
+							}
+						} else if !is_sleeping_dyn {
+							self.awake_non_static_dirty = true;
+						}
 					}
 				}
 			} else {
 				self.ordered_handles_dirty = true;
 				self.dynamic_handles_dirty = true;
+				self.awake_non_static_dirty = true;
 			}
 		} else {
 			self.ordered_handles_dirty = true;
 			self.dynamic_handles_dirty = true;
+			self.awake_non_static_dirty = true;
 		}
 		self.body_to_joints.insert(handle, Vec::new());
 		handle
@@ -549,28 +783,36 @@ impl PhysicsWorld {
 			return Err(PhysicsError::BodyNotFound);
 		};
 		let tree_node = self.storage.colliders[dense].tree_node;
-		let is_static = self.storage.states[dense].body_type == BodyType::Static;
+		let owning_tree = self.body_bvh_tree.get(handle).copied().unwrap_or(BvhTree::None);
 
 		let mut to_wake: Vec<BodyHandle> = Vec::new();
-		if let Some(node_idx) = tree_node {
-			let aabb = if is_static {
-				self.static_bvh.node_aabb(node_idx)
-			} else {
+		let aabb = match owning_tree {
+			BvhTree::Static => tree_node.and_then(|node_idx| self.static_bvh.node_aabb(node_idx)),
+			BvhTree::Dynamic => tree_node.and_then(|node_idx| {
 				self.dynamic_bvh
 					.get_mut()
 					.unwrap_or_else(PoisonError::into_inner)
 					.node_aabb(node_idx)
-			};
-			if let Some(aabb) = aabb {
-				let query = aabb.expanded(Vec3::splat(0.05));
-				let dynamic_bvh = self.dynamic_bvh.get_mut().unwrap_or_else(PoisonError::into_inner);
-				if !dynamic_bvh.is_empty() {
-					dynamic_bvh.query_aabb(&query, |other| {
-						if other != handle {
-							to_wake.push(other);
-						}
-					});
-				}
+			}),
+			BvhTree::Sleeping(sleep_node) => self.sleeping_bvh.node_aabb(sleep_node),
+			BvhTree::None => None,
+		};
+		if let Some(aabb) = aabb {
+			let query = aabb.expanded(Vec3::splat(0.05));
+			let dynamic_bvh = self.dynamic_bvh.get_mut().unwrap_or_else(PoisonError::into_inner);
+			if !dynamic_bvh.is_empty() {
+				dynamic_bvh.query_aabb(&query, |other| {
+					if other != handle {
+						to_wake.push(other);
+					}
+				});
+			}
+			if !self.sleeping_bvh.is_empty() {
+				self.sleeping_bvh.query_aabb(&query, |other| {
+					if other != handle {
+						to_wake.push(other);
+					}
+				});
 			}
 		}
 
@@ -599,19 +841,31 @@ impl PhysicsWorld {
 			}
 		}
 
-		if let Some(node_idx) = tree_node {
-			if is_static {
-				self.broadphase_workspace.invalidate_static_meta();
-				self.static_bvh.remove_leaf(node_idx);
-			} else {
-				let dyn_empty = {
-					let dynamic_bvh = self.dynamic_bvh_mut();
-					dynamic_bvh.remove_leaf(node_idx);
-					dynamic_bvh.is_empty()
-				};
-				*self.dynamic_bvh_empty.get_mut() = dyn_empty;
+		match owning_tree {
+			BvhTree::Static => {
+				if let Some(node_idx) = tree_node {
+					self.broadphase_workspace.invalidate_static_meta();
+					self.static_bvh.remove_leaf(node_idx);
+				}
 			}
+			BvhTree::Dynamic => {
+				if let Some(node_idx) = tree_node {
+					let dyn_empty = {
+						let dynamic_bvh = self.dynamic_bvh_mut();
+						dynamic_bvh.remove_leaf(node_idx);
+						dynamic_bvh.is_empty()
+					};
+					*self.dynamic_bvh_empty.get_mut() = dyn_empty;
+				}
+			}
+			BvhTree::Sleeping(sleep_node) => {
+				self.sleeping_bvh.remove_leaf(sleep_node);
+				self.sleeping_bvh_dirty = true;
+				*self.sleeping_bvh_empty.get_mut() = self.sleeping_bvh.is_empty();
+			}
+			BvhTree::None => {}
 		}
+		self.body_bvh_tree.remove(handle);
 		for linkage in &mut self.storage.linkages {
 			if linkage.is_some_and(|l| l.parent == Some(handle)) {
 				*linkage = None;
@@ -634,8 +888,15 @@ impl PhysicsWorld {
 			{
 				self.non_static_handles.remove(pos);
 				self.non_static_dense.remove(pos);
-				self.broadphase_workspace
-					.remove_slot_map_entry(handle, pos, &self.non_static_handles);
+			}
+			if owning_tree == BvhTree::Dynamic && !self.awake_non_static_dirty {
+				if let Ok(pos) = self.awake_non_static_handles.binary_search(&handle) {
+					self.awake_non_static_handles.remove(pos);
+					self.broadphase_workspace
+						.remove_slot_map_entry(handle, pos, &self.awake_non_static_handles);
+				} else {
+					self.awake_non_static_dirty = true;
+				}
 			}
 			if dense < self.storage.handles.len() {
 				let moved_handle = self.storage.handles[dense];
@@ -654,16 +915,12 @@ impl PhysicsWorld {
 		} else {
 			self.ordered_handles_dirty = true;
 			self.dynamic_handles_dirty = true;
+			self.awake_non_static_dirty = true;
 		}
 		self.joint_handles_dirty = true;
 
-		body_mut::wake_dynamic_island_from_seeds(
-			&mut self.storage,
-			&self.manifolds,
-			&self.joints,
-			&self.body_to_joints,
-			to_wake,
-		);
+		self.wake_dynamic_island(to_wake);
+		self.ensure_sleeping_bvh_flat();
 		Ok(())
 	}
 
@@ -689,12 +946,17 @@ impl PhysicsWorld {
 			storage: &mut self.storage,
 			static_bvh: &mut self.static_bvh,
 			dynamic_bvh: self.dynamic_bvh.get_mut().unwrap_or_else(PoisonError::into_inner),
+			sleeping_bvh: &mut self.sleeping_bvh,
+			body_bvh_tree: &mut self.body_bvh_tree,
 			manifolds: &self.manifolds,
 			joints: &self.joints,
 			body_to_joints: &self.body_to_joints,
 			dynamic_handles_dirty: &mut self.dynamic_handles_dirty,
+			awake_non_static_dirty: &mut self.awake_non_static_dirty,
+			sleeping_bvh_dirty: &mut self.sleeping_bvh_dirty,
 			static_meta_valid: &mut self.broadphase_workspace.static_meta_valid,
 			dynamic_bvh_empty: &self.dynamic_bvh_empty,
+			sleeping_bvh_empty: &self.sleeping_bvh_empty,
 		})
 	}
 
@@ -728,8 +990,8 @@ impl PhysicsWorld {
 		if let Some(list) = self.body_to_joints.get_mut(desc.body_b) {
 			list.push(jh);
 		}
-		self.storage.states[da].wake();
-		self.storage.states[db].wake();
+		self.wake_body_dense(desc.body_a, da);
+		self.wake_body_dense(desc.body_b, db);
 		self.joint_handles_dirty = true;
 		Ok(jh)
 	}
@@ -750,10 +1012,10 @@ impl PhysicsWorld {
 			list.retain(|&x| x != handle);
 		}
 		if let Some(da) = self.storage.dense_index(joint.common.body_a) {
-			self.storage.states[da].wake();
+			self.wake_body_dense(joint.common.body_a, da);
 		}
 		if let Some(db) = self.storage.dense_index(joint.common.body_b) {
-			self.storage.states[db].wake();
+			self.wake_body_dense(joint.common.body_b, db);
 		}
 		self.joint_handles_dirty = true;
 		Ok(())

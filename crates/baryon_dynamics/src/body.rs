@@ -117,6 +117,9 @@ pub struct ColliderState {
 	pub(crate) tree_node: Option<u32>,
 	/// Dirty marker set when pose/shape changes outside broadphase.
 	pub(crate) aabb_dirty: bool,
+	/// Monotonic revision counter bumped whenever the collider's shape is modified.
+	#[cfg_attr(feature = "serde", serde(default))]
+	pub(crate) shape_revision: u32,
 }
 
 impl ColliderState {
@@ -133,6 +136,7 @@ impl ColliderState {
 			is_trigger,
 			tree_node: None,
 			aabb_dirty: false,
+			shape_revision: 0,
 		}
 	}
 

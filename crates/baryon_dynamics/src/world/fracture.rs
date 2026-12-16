@@ -398,13 +398,7 @@ impl PhysicsWorld {
 				joint_wake_seeds.push(other_body);
 			}
 		}
-		super::body_mut::wake_dynamic_island_from_seeds(
-			&mut self.storage,
-			&self.manifolds,
-			&self.joints,
-			&self.body_to_joints,
-			joint_wake_seeds,
-		);
+		self.wake_dynamic_island(joint_wake_seeds);
 
 		let result_pieces = spawned_handles
 			.into_iter()

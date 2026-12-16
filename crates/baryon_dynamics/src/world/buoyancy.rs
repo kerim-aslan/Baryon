@@ -132,7 +132,7 @@ impl PhysicsWorld {
 		mot_cold.external_force += total_force;
 		mot_cold.external_torque += total_torque;
 		if total_force.length_squared() > 1e-12 || total_torque.length_squared() > 1e-12 {
-			self.storage.states[dense].wake();
+			self.wake_body_dense(handle, dense);
 		}
 
 		Some(BuoyancySample {
@@ -184,7 +184,11 @@ impl PhysicsWorld {
 			self.ensure_bvh_synced_mut();
 			let mut hits = Vec::new();
 			self.dynamic_bvh_mut().query_aabb(&bounds, |handle| hits.push(handle));
+			if !self.sleeping_bvh.is_empty() {
+				self.sleeping_bvh.query_aabb(&bounds, |handle| hits.push(handle));
+			}
 			hits.sort_unstable();
+			hits.dedup();
 			hits
 		} else {
 			self.refresh_handle_caches();

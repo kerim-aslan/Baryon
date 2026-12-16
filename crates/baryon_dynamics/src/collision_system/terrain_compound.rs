@@ -1,7 +1,7 @@
 // Copyright (C) 2025-2026 Kerim Aslan
 // SPDX-License-Identifier: GPL-3.0-only
 
-use super::{ManifoldLookup, PairContactSlot};
+use super::PairContactSlot;
 use crate::body::BodyView;
 use baryon_collision::{
 	ClippedManifoldQuery, ContactManifold, ContactPoint, NarrowPhase, Shape, Triangle, make_surface_contact,
@@ -821,12 +821,12 @@ fn dispatch_convex_vs_terrain_query(
 	}
 }
 
-pub(super) fn process_mesh_collision<M: ManifoldLookup>(
+pub(super) fn process_mesh_collision(
 	pair: BodyPairKey,
 	body_a: BodyView<'_>,
 	body_b: BodyView<'_>,
 	is_mesh_b: bool,
-	old_manifolds: &M,
+	old_opt: Option<&ContactManifold>,
 	slot: &mut PairContactSlot,
 ) {
 	let (h_conv, h_mesh, body_conv, body_mesh) = if is_mesh_b {
@@ -853,17 +853,17 @@ pub(super) fn process_mesh_collision<M: ManifoldLookup>(
 		slot,
 	);
 
-	if let (Some(manifold), Some(old)) = (&mut slot.manifold, old_manifolds.get_manifold(&pair)) {
+	if let (Some(manifold), Some(old)) = (&mut slot.manifold, old_opt) {
 		manifold.inherit_impulses(old, PhysicsConstants::CONTACT_POINT_MATCH_RADIUS_SQ);
 	}
 }
 
-pub(super) fn process_heightfield_collision<M: ManifoldLookup>(
+pub(super) fn process_heightfield_collision(
 	pair: BodyPairKey,
 	body_a: BodyView<'_>,
 	body_b: BodyView<'_>,
 	is_hf_b: bool,
-	old_manifolds: &M,
+	old_opt: Option<&ContactManifold>,
 	slot: &mut PairContactSlot,
 ) {
 	let (h_conv, h_hf, body_conv, body_hf) = if is_hf_b {
@@ -889,7 +889,7 @@ pub(super) fn process_heightfield_collision<M: ManifoldLookup>(
 		slot,
 	);
 
-	if let (Some(manifold), Some(old)) = (&mut slot.manifold, old_manifolds.get_manifold(&pair)) {
+	if let (Some(manifold), Some(old)) = (&mut slot.manifold, old_opt) {
 		manifold.inherit_impulses(old, PhysicsConstants::CONTACT_POINT_MATCH_RADIUS_SQ);
 	}
 }
@@ -990,11 +990,11 @@ fn flatten_compound<'a>(shape: &'a Shape, pose: Pose, out: &mut CompoundSubList<
 }
 
 #[allow(clippy::too_many_lines)]
-pub(super) fn process_compound_collision<M: ManifoldLookup>(
+pub(super) fn process_compound_collision(
 	pair: BodyPairKey,
 	body_a: BodyView<'_>,
 	body_b: BodyView<'_>,
-	old_manifolds: &M,
+	old_opt: Option<&ContactManifold>,
 	slot: &mut PairContactSlot,
 ) {
 	let mut list_a = CompoundSubList::new(&body_a.collider.shape);
@@ -1361,7 +1361,7 @@ pub(super) fn process_compound_collision<M: ManifoldLookup>(
 		manifold.penetration = max_pen;
 		manifold.compute_tangents();
 		manifold.reduce_contacts(accumulated.as_slice());
-		if let Some(old) = old_manifolds.get_manifold(&pair) {
+		if let Some(old) = old_opt {
 			manifold.inherit_impulses(old, PhysicsConstants::CONTACT_POINT_MATCH_RADIUS_SQ);
 		}
 		slot.manifold = Some(manifold);

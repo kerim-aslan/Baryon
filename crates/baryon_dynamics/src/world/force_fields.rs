@@ -320,7 +320,7 @@ impl PhysicsWorld {
 			let motion = &mut self.storage.motions_hot[dense];
 			motion.linear_velocity += impulse_vec * mass.inverse_mass;
 			motion.angular_velocity += mass.inverse_inertia_tensor * r.cross(impulse_vec);
-			self.storage.states[dense].wake();
+			self.wake_body_dense(handle, dense);
 			affected.push(handle);
 		}
 
@@ -391,7 +391,7 @@ impl PhysicsWorld {
 			}
 
 			self.storage.motions_cold[dense].external_force += force;
-			self.storage.states[dense].wake();
+			self.wake_body_dense(handle, dense);
 			affected.push(handle);
 		}
 
@@ -440,7 +440,7 @@ impl PhysicsWorld {
 			}
 
 			motion.external_force += force;
-			self.storage.states[dense].wake();
+			self.wake_body_dense(handle, dense);
 			affected.push(handle);
 		}
 
@@ -498,7 +498,7 @@ impl PhysicsWorld {
 			}
 
 			self.storage.motions_cold[dense].external_force += force;
-			self.storage.states[dense].wake();
+			self.wake_body_dense(handle, dense);
 			affected.push(handle);
 		}
 

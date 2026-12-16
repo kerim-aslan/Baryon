@@ -40,30 +40,75 @@ impl PhysicsWorld {
 			.iter()
 			.any(|s| s.body_type == baryon_core::BodyType::Static);
 		let rebuild_legacy = has_static_bodies && self.static_bvh.is_empty();
-		let dynamic_bvh = self
-			.dynamic_bvh
-			.get_mut()
-			.unwrap_or_else(std::sync::PoisonError::into_inner);
-		if rebuild_legacy {
-			self.static_bvh.clear();
-			dynamic_bvh.clear();
-		}
-		for (dense, &h) in self.storage.handles.iter().enumerate() {
-			if rebuild_legacy || self.storage.colliders[dense].tree_node.is_none() {
-				let world_aabb = self.storage.colliders[dense].world_aabb(&self.storage.poses[dense]);
-				let node = if self.storage.states[dense].body_type == baryon_core::BodyType::Static {
-					self.static_bvh.insert_leaf_with_margin(
+		self.sleeping_bvh.clear();
+		self.body_bvh_tree.clear();
+		self.awake_non_static_handles.clear();
+		let dyn_empty = {
+			let dynamic_bvh = self
+				.dynamic_bvh
+				.get_mut()
+				.unwrap_or_else(std::sync::PoisonError::into_inner);
+			if rebuild_legacy {
+				self.static_bvh.clear();
+				dynamic_bvh.clear();
+			}
+			let mut sorted_entries: Vec<(baryon_core::BodyHandle, usize)> = self
+				.storage
+				.handles
+				.iter()
+				.enumerate()
+				.map(|(dense, &h)| (h, dense))
+				.collect();
+			sorted_entries.sort_unstable_by_key(|&(h, _)| h);
+			for (h, dense) in sorted_entries {
+				let body_type = self.storage.states[dense].body_type;
+				let is_sleeping = self.storage.states[dense].is_sleeping();
+				if body_type == baryon_core::BodyType::Static {
+					if rebuild_legacy || self.storage.colliders[dense].tree_node.is_none() {
+						let world_aabb = self.storage.colliders[dense].world_aabb(&self.storage.poses[dense]);
+						let node = self.static_bvh.insert_leaf_with_margin(
+							h,
+							&world_aabb,
+							baryon_collision::DynamicBvh::<baryon_core::BodyHandle>::STATIC_FAT_MARGIN,
+						);
+						self.storage.colliders[dense].tree_node = Some(node);
+					}
+					self.body_bvh_tree.insert(h, super::BvhTree::Static);
+				} else if body_type == baryon_core::BodyType::Dynamic && is_sleeping {
+					if !rebuild_legacy
+						&& let Some(old_node) = self.storage.colliders[dense].tree_node.take()
+					{
+						dynamic_bvh.remove_leaf(old_node);
+					}
+					self.storage.colliders[dense].tree_node = None;
+					self.storage.colliders[dense].aabb_dirty = false;
+					let world_aabb = self.storage.colliders[dense].world_aabb(&self.storage.poses[dense]);
+					let sleep_node = self.sleeping_bvh.insert_leaf_with_margin(
 						h,
 						&world_aabb,
 						baryon_collision::DynamicBvh::<baryon_core::BodyHandle>::STATIC_FAT_MARGIN,
-					)
+					);
+					self.body_bvh_tree.insert(h, super::BvhTree::Sleeping(sleep_node));
 				} else {
-					dynamic_bvh.insert_leaf(h, &world_aabb)
-				};
-				self.storage.colliders[dense].tree_node = Some(node);
+					if rebuild_legacy || self.storage.colliders[dense].tree_node.is_none() {
+						let world_aabb = self.storage.colliders[dense].world_aabb(&self.storage.poses[dense]);
+						let node = dynamic_bvh.insert_leaf_with_margin(
+							h,
+							&world_aabb,
+							baryon_collision::DynamicBvh::<baryon_core::BodyHandle>::DEFAULT_FAT_MARGIN,
+						);
+						self.storage.colliders[dense].tree_node = Some(node);
+					}
+					self.body_bvh_tree.insert(h, super::BvhTree::Dynamic);
+				}
 			}
-		}
-		*self.dynamic_bvh_empty.get_mut() = dynamic_bvh.is_empty();
+			dynamic_bvh.is_empty()
+		};
+		*self.dynamic_bvh_empty.get_mut() = dyn_empty;
+		*self.sleeping_bvh_empty.get_mut() = self.sleeping_bvh.is_empty();
+		self.sleeping_bvh_dirty = !self.sleeping_bvh.is_empty();
+		self.ensure_sleeping_bvh_flat();
+		self.awake_non_static_dirty = true;
 		self.manifolds = ManifoldStore::from_btree_map(&snapshot.manifolds);
 		self.settings = snapshot.settings.sanitized();
 		self.acceleration_field = snapshot.acceleration_field;
