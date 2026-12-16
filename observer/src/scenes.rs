@@ -4,10 +4,20 @@
 use baryon::collision::{CompoundChild, HeightfieldData, StaticMeshData};
 use baryon::math::{Pose, Quat, Vec3};
 use baryon::{
-	BodyDesc, BodyType, JointDesc, LockAxis, PhysicsWorld, RaycastVehicle, RaycastVehicleDesc, Shape, WheelCastMode,
+	BodyDesc, BodyHandle, BodyType, CharacterControllerConfig, JointDesc, KinematicCharacterController, LockAxis,
+	PhysicsWorld, RaycastVehicle, RaycastVehicleDesc, Shape, WheelCastMode,
 };
 use std::f32::consts::FRAC_PI_4;
 use std::sync::Arc;
+
+#[derive(Debug, Clone)]
+pub struct KccRig {
+	pub controller: KinematicCharacterController,
+	pub platform_body: Option<BodyHandle>,
+	pub vy: f32,
+	pub crouched: bool,
+	pub sim_time: f32,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SceneKind {
@@ -38,10 +48,14 @@ pub enum SceneKind {
 	ForceFieldsShowcase,
 	VehicleTestTrack,
 	VehicleTerrainSlope,
+	KccStairsAndRamp,
+	KccMovingPlatform,
+	KccPushAndCorner,
+	KccCrouchTunnel,
 }
 
 impl SceneKind {
-	pub const ALL: [Self; 27] = [
+	pub const ALL: [Self; 31] = [
 		Self::BoxStacking,
 		Self::TunnelingCcd,
 		Self::Ccd850Mps,
@@ -69,6 +83,10 @@ impl SceneKind {
 		Self::ForceFieldsShowcase,
 		Self::VehicleTestTrack,
 		Self::VehicleTerrainSlope,
+		Self::KccStairsAndRamp,
+		Self::KccMovingPlatform,
+		Self::KccPushAndCorner,
+		Self::KccCrouchTunnel,
 	];
 
 	#[must_use]
@@ -101,6 +119,10 @@ impl SceneKind {
 			Self::ForceFieldsShowcase => "Force Fields (Zero-G, Wind, Blast)",
 			Self::VehicleTestTrack => "Raycast Vehicle — Test Track & Obstacles",
 			Self::VehicleTerrainSlope => "Raycast Vehicle — Terrain & Hills",
+			Self::KccStairsAndRamp => "KCC — Stairs, Ramp & Steep Slope",
+			Self::KccMovingPlatform => "KCC — Moving & Rotating Platform",
+			Self::KccPushAndCorner => "KCC — Dynamic Push Crates & V-Corner",
+			Self::KccCrouchTunnel => "KCC — Crouch Tunnel & Ceiling Check",
 		}
 	}
 
@@ -174,6 +196,18 @@ impl SceneKind {
 			Self::VehicleTerrainSlope => {
 				"SphereSweep suspension traversing rolling HeightfieldData hills and valleys with dynamic crates."
 			}
+			Self::KccStairsAndRamp => {
+				"Kinematic Character Controller climbing 0.22m stairs, snapping down a 25-deg ramp, and rejecting a 60-deg steep wall."
+			}
+			Self::KccMovingPlatform => {
+				"Kinematic Character Controller riding an oscillating & Y-rotating kinematic turntable platform with synced yaw carry."
+			}
+			Self::KccPushAndCorner => {
+				"Kinematic Character Controller pushing 15kg dynamic crates smoothly without launching, then sliding into a V-corner."
+			}
+			Self::KccCrouchTunnel => {
+				"Kinematic Character Controller crouching via try_set_shape under a 1.25m overhead tunnel with ceiling clearance blocking."
+			}
 		}
 	}
 }
@@ -197,10 +231,15 @@ fn terrain_height(wx: f32, wz: f32) -> f32 {
 
 #[cfg(test)]
 pub fn load_scene(world: &mut PhysicsWorld, kind: SceneKind) {
-	let _ = load_scene_with_vehicle(world, kind);
+	let _ = load_scene_full(world, kind);
 }
 
+#[cfg(test)]
 pub fn load_scene_with_vehicle(world: &mut PhysicsWorld, kind: SceneKind) -> Option<RaycastVehicle> {
+	load_scene_full(world, kind).0
+}
+
+pub fn load_scene_full(world: &mut PhysicsWorld, kind: SceneKind) -> (Option<RaycastVehicle>, Option<KccRig>) {
 	world.clear();
 	let mut settings = *world.settings();
 	settings.set_gyroscopic_torque(false);
@@ -208,6 +247,7 @@ pub fn load_scene_with_vehicle(world: &mut PhysicsWorld, kind: SceneKind) -> Opt
 	world.set_settings(settings);
 	world.set_acceleration_field(Vec3::new(0.0, -9.81, 0.0));
 	let mut spawned_vehicle: Option<RaycastVehicle> = None;
+	let mut spawned_kcc: Option<KccRig> = None;
 
 	match kind {
 		SceneKind::BoxStacking => {
@@ -333,7 +373,7 @@ pub fn load_scene_with_vehicle(world: &mut PhysicsWorld, kind: SceneKind) -> Opt
 				body_type: BodyType::Static,
 				..Default::default()
 			}) else {
-				return None;
+				return (None, None);
 			};
 			let mut prev = anchor;
 			let mut prev_pos = Vec3::new(0.0, 9.0, 0.0);
@@ -375,7 +415,7 @@ pub fn load_scene_with_vehicle(world: &mut PhysicsWorld, kind: SceneKind) -> Opt
 				body_type: BodyType::Static,
 				..Default::default()
 			}) else {
-				return None;
+				return (None, None);
 			};
 			if let Ok(beam) = world.create_body(BodyDesc {
 				pose: Pose::from_position(Vec3::new(1.5, 6.0, 0.0)),
@@ -1454,6 +1494,205 @@ pub fn load_scene_with_vehicle(world: &mut PhysicsWorld, kind: SceneKind) -> Opt
 				});
 			}
 		}
+		SceneKind::KccStairsAndRamp => {
+			add_ground(world, 22.0);
+			let step_h = 0.22_f32;
+			let step_d = 0.50_f32;
+			for i in 0..6 {
+				let top_y = (i + 1) as f32 * step_h;
+				let cx = -4.0 + (i as f32).mul_add(step_d, step_d * 0.5);
+				let _ = world.create_body(BodyDesc {
+					pose: Pose::from_position(Vec3::new(cx, top_y * 0.5, 0.0)),
+					shape: Shape::Box {
+						half_extents: Vec3::new(step_d * 0.5, top_y * 0.5, 1.4),
+					},
+					body_type: BodyType::Static,
+					..Default::default()
+				});
+			}
+			let landing_top = 6.0 * step_h;
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(0.5, landing_top * 0.5, 0.0)),
+				shape: Shape::Box {
+					half_extents: Vec3::new(1.5, landing_top * 0.5, 1.4),
+				},
+				body_type: BodyType::Static,
+				..Default::default()
+			});
+			let ramp_rot = Quat::from_rotation_z(-25.0_f32.to_radians());
+			let ramp_half_len = 1.75_f32;
+			let ramp_thick = 0.16_f32;
+			let ramp_center = Vec3::new(2.0, landing_top, 0.0) - (ramp_rot * Vec3::new(-ramp_half_len, ramp_thick, 0.0));
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::new(ramp_center, ramp_rot),
+				shape: Shape::Box {
+					half_extents: Vec3::new(ramp_half_len, ramp_thick, 1.4),
+				},
+				body_type: BodyType::Static,
+				..Default::default()
+			});
+			// 60 deg steep wall beside stairs at z = -3.4.
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::new(Vec3::new(-1.5, 1.2, -3.4), Quat::from_rotation_z(60.0_f32.to_radians())),
+				shape: Shape::Box {
+					half_extents: Vec3::new(1.8, 0.18, 1.0),
+				},
+				body_type: BodyType::Static,
+				..Default::default()
+			});
+
+			if let Ok(char_body) = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(-5.4, 0.865, 0.0)),
+				shape: Shape::Capsule {
+					radius: 0.35,
+					height: 1.0,
+				},
+				body_type: BodyType::Kinematic,
+				..Default::default()
+			}) && let Ok(controller) =
+				KinematicCharacterController::from_body(world, char_body, CharacterControllerConfig::default())
+			{
+				spawned_kcc = Some(KccRig {
+					controller,
+					platform_body: None,
+					vy: 0.0,
+					crouched: false,
+					sim_time: 0.0,
+				});
+			}
+		}
+		SceneKind::KccMovingPlatform => {
+			add_ground(world, 20.0);
+			let platform_body = world
+				.create_body(BodyDesc {
+					pose: Pose::from_position(Vec3::new(0.0, 0.42, 0.0)),
+					shape: Shape::Box {
+						half_extents: Vec3::new(2.0, 0.18, 2.0),
+					},
+					body_type: BodyType::Kinematic,
+					..Default::default()
+				})
+				.ok();
+			if let Ok(char_body) = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(0.9, 1.47, 0.45)),
+				shape: Shape::Capsule {
+					radius: 0.35,
+					height: 1.0,
+				},
+				body_type: BodyType::Kinematic,
+				..Default::default()
+			}) && let Ok(controller) =
+				KinematicCharacterController::from_body(world, char_body, CharacterControllerConfig::default())
+			{
+				spawned_kcc = Some(KccRig {
+					controller,
+					platform_body,
+					vy: 0.0,
+					crouched: false,
+					sim_time: 0.0,
+				});
+			}
+		}
+		SceneKind::KccPushAndCorner => {
+			add_ground(world, 22.0);
+			for pos in [
+				Vec3::new(-1.0, 0.45, 0.0),
+				Vec3::new(0.2, 0.45, 0.0),
+				Vec3::new(0.2, 0.45, -1.0),
+				Vec3::new(0.2, 0.45, 1.0),
+			] {
+				let _ = world.create_body(BodyDesc {
+					pose: Pose::from_position(pos),
+					shape: Shape::Box {
+						half_extents: Vec3::splat(0.45),
+					},
+					body_type: BodyType::Dynamic,
+					mass: 15.0,
+					friction: 0.42,
+					..Default::default()
+				});
+			}
+			// Converging V-corner at x ~ +6.5.
+			let angle = 25.0_f32.to_radians();
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::new(Vec3::new(5.0, 1.4, -2.1), Quat::from_rotation_y(-angle)),
+				shape: Shape::Box {
+					half_extents: Vec3::new(3.2, 1.4, 0.25),
+				},
+				body_type: BodyType::Static,
+				..Default::default()
+			});
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::new(Vec3::new(5.0, 1.4, 2.1), Quat::from_rotation_y(angle)),
+				shape: Shape::Box {
+					half_extents: Vec3::new(3.2, 1.4, 0.25),
+				},
+				body_type: BodyType::Static,
+				..Default::default()
+			});
+			if let Ok(char_body) = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(-3.2, 0.865, 0.0)),
+				shape: Shape::Capsule {
+					radius: 0.35,
+					height: 1.0,
+				},
+				body_type: BodyType::Kinematic,
+				..Default::default()
+			}) && let Ok(controller) =
+				KinematicCharacterController::from_body(world, char_body, CharacterControllerConfig::default())
+			{
+				spawned_kcc = Some(KccRig {
+					controller,
+					platform_body: None,
+					vy: 0.0,
+					crouched: false,
+					sim_time: 0.0,
+				});
+			}
+		}
+		SceneKind::KccCrouchTunnel => {
+			add_ground(world, 20.0);
+			// Low overhead slab (bottom clearance = 1.25m) on 4 corner pillars.
+			let _ = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(0.0, 1.50, 0.0)),
+				shape: Shape::Box {
+					half_extents: Vec3::new(2.0, 0.25, 2.0),
+				},
+				body_type: BodyType::Static,
+				..Default::default()
+			});
+			for x_off in [-1.75_f32, 1.75_f32] {
+				for z_off in [-1.75_f32, 1.75_f32] {
+					let _ = world.create_body(BodyDesc {
+						pose: Pose::from_position(Vec3::new(x_off, 0.625, z_off)),
+						shape: Shape::Box {
+							half_extents: Vec3::new(0.20, 0.625, 0.20),
+						},
+						body_type: BodyType::Static,
+						..Default::default()
+					});
+				}
+			}
+			if let Ok(char_body) = world.create_body(BodyDesc {
+				pose: Pose::from_position(Vec3::new(-4.2, 0.865, 0.0)),
+				shape: Shape::Capsule {
+					radius: 0.35,
+					height: 1.0,
+				},
+				body_type: BodyType::Kinematic,
+				..Default::default()
+			}) && let Ok(controller) =
+				KinematicCharacterController::from_body(world, char_body, CharacterControllerConfig::default())
+			{
+				spawned_kcc = Some(KccRig {
+					controller,
+					platform_body: None,
+					vy: 0.0,
+					crouched: false,
+					sim_time: 0.0,
+				});
+			}
+		}
 	}
-	spawned_vehicle
+	(spawned_vehicle, spawned_kcc)
 }

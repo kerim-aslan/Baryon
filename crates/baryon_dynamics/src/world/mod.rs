@@ -3,6 +3,7 @@
 
 mod body_mut;
 mod buoyancy;
+mod character;
 mod force_fields;
 mod fracture;
 mod hooks;
@@ -16,6 +17,9 @@ mod vehicle;
 
 pub use body_mut::BodyMut;
 pub use buoyancy::{BuoyancyFluid, BuoyancySample};
+pub use character::{
+	CharacterContact, CharacterControllerConfig, CharacterMoveResult, GroundState, KinematicCharacterController,
+};
 pub use force_fields::{ExplosionDesc, FieldRegion, ForceFalloff, GravityZoneDesc, RadialForceFieldDesc, WindFieldDesc};
 pub use fracture::{FractureOptions, FracturePiece, FractureResult};
 pub use hooks::{ContactFilter, ContactFilterContext, ContactModify, ContactModifyContext};

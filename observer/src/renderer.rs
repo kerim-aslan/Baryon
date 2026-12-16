@@ -218,6 +218,19 @@ impl RenderFrameData {
 			event_lines,
 		}
 	}
+
+	pub fn attach_kcc(&mut self, kcc: &baryon::KinematicCharacterController) {
+		if self.follow_target.is_none() {
+			self.follow_target = Some(kcc.position());
+		}
+		let gs = kcc.ground_state();
+		if gs.grounded {
+			self.contacts.push(RenderContact {
+				position: gs.ground_point,
+				normal: gs.ground_normal,
+			});
+		}
+	}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

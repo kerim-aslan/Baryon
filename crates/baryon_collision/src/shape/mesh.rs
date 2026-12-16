@@ -433,6 +433,21 @@ impl StaticMeshData {
 		max_dist: f32,
 		mut callback: impl FnMut(&Triangle, &mut f32),
 	) {
+		self.query_ray_swept_with_edges(origin, dir, expand, max_dist, |tri, _, best_t| {
+			callback(tri, best_t);
+		});
+	}
+
+	/// Traverses the BVH front-to-back along a swept ray `(origin, dir)` inflated by `expand`,
+	/// pruning nodes and triangles farther than `best_t` and providing each triangle's active-edge mask.
+	pub fn query_ray_swept_with_edges(
+		&self,
+		origin: Vec3,
+		dir: Vec3,
+		expand: Vec3,
+		max_dist: f32,
+		mut callback: impl FnMut(&Triangle, u8, &mut f32),
+	) {
 		if self.nodes.is_empty() || !origin.is_finite() || !dir.is_finite() || !max_dist.is_finite() || max_dist < 0.0
 		{
 			return;
@@ -523,7 +538,7 @@ impl StaticMeshData {
 						if let Some(tri_t) = tri_hit
 							&& tri_t <= best_t
 						{
-							callback(&td.tri, &mut best_t);
+							callback(&td.tri, td.active_edges, &mut best_t);
 						}
 					}
 				}

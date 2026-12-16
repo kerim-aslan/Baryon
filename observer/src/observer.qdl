@@ -279,7 +279,11 @@ root qstd::vbox {
             "Buoyant River Current & Shards",
             "Force Fields (Zero-G, Wind, Blast)",
             "Raycast Vehicle — Test Track & Obstacles",
-            "Raycast Vehicle — Terrain & Hills"
+            "Raycast Vehicle — Terrain & Hills",
+            "KCC — Stairs, Ramp & Steep Slope",
+            "KCC — Moving & Rotating Platform",
+            "KCC — Dynamic Push Crates & V-Corner",
+            "KCC — Crouch Tunnel & Ceiling Check"
           ]
           selected: 0
           on_changed: "SelectScene"

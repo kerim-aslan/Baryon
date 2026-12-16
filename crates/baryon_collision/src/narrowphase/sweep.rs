@@ -59,7 +59,7 @@ impl NarrowPhase {
 		}
 		if let Shape::Heightfield(hf_b) = shape_b {
 			return sweep_against_triangles(shape_a, start_pose_a, dir, max_distance, pose_b, |qaabb, cb| {
-				hf_b.query_triangles(qaabb, cb)
+				hf_b.query_triangles_with_edges(qaabb, cb);
 			});
 		}
 
@@ -92,9 +92,11 @@ impl NarrowPhase {
 		}
 
 		if !skip_initial_overlap && Self::test_overlap(shape_a, start_pose_a, shape_b, pose_b) {
+			let (point, normal) = Self::compute_penetration(shape_a, start_pose_a, shape_b, pose_b)
+				.map_or((start_pose_a.position, -dir), |pen| (pen.point, pen.normal));
 			return Some(SweepHit {
-				point: start_pose_a.position,
-				normal: -dir,
+				point,
+				normal,
 				distance: 0.0,
 				fraction: 0.0,
 				body: None,
@@ -120,7 +122,12 @@ impl NarrowPhase {
 			if dist <= HIT_TOLERANCE {
 				let fraction = (t / max_distance).clamp(0.0, 1.0);
 				let (point, normal) = if dist < 1e-4 {
-					(last_valid_pt_b, last_valid_norm)
+					if t == 0.0 {
+						Self::compute_penetration(shape_a, start_pose_a, shape_b, pose_b)
+							.map_or((last_valid_pt_b, last_valid_norm), |pen| (pen.point, pen.normal))
+					} else {
+						(last_valid_pt_b, last_valid_norm)
+					}
 				} else {
 					(pt_b, try_normalize_vec3(pt_a - pt_b).unwrap_or(-dir))
 				};
@@ -167,16 +174,23 @@ fn sweep_against_static_mesh(
 	let expand = (local_aabb.max - local_aabb.min) * 0.5 + Vec3::splat(1e-3);
 
 	let mut best: Option<SweepHit> = None;
-	mesh_b.query_ray_swept(c0, local_dir, expand, max_distance, |tri, best_t| {
+	mesh_b.query_ray_swept_with_edges(c0, local_dir, expand, max_distance, |tri, active_edges, best_t| {
 		let tri_shape = Shape::Triangle(*tri);
-		if let Some(hit) = NarrowPhase::sweep_shape(shape_a, start_pose_a, dir, *best_t, &tri_shape, pose_b)
-			&& best.is_none_or(|b| hit.distance < b.distance)
-		{
-			*best_t = hit.distance;
-			best = Some(SweepHit {
-				fraction: (hit.distance / max_distance).clamp(0.0, 1.0),
-				..hit
-			});
+		if let Some(mut hit) = NarrowPhase::sweep_shape(shape_a, start_pose_a, dir, *best_t, &tri_shape, pose_b) {
+			let raw_normal = hit.normal;
+			let filtered_normal =
+				NarrowPhase::filter_triangle_contact_normal(tri, pose_b, active_edges, hit.point, raw_normal);
+			if hit.distance > 0.0 && filtered_normal.dot(raw_normal) < 0.999 && dir.dot(filtered_normal) >= -1e-4 {
+				return;
+			}
+			hit.normal = filtered_normal;
+			if best.is_none_or(|b| hit.distance < b.distance) {
+				*best_t = hit.distance;
+				best = Some(SweepHit {
+					fraction: (hit.distance / max_distance).clamp(0.0, 1.0),
+					..hit
+				});
+			}
 		}
 	});
 	best
@@ -283,7 +297,7 @@ fn sweep_against_triangles(
 	dir: Vec3,
 	max_distance: f32,
 	pose_b: &Pose,
-	query_fn: impl FnOnce(&Aabb, &mut dyn FnMut(&Triangle)),
+	query_fn: impl FnOnce(&Aabb, &mut dyn FnMut(&Triangle, u8)),
 ) -> Option<SweepHit> {
 	let inv_rot = pose_b.orientation.conjugate();
 	let local_start = Pose::new(
@@ -301,16 +315,23 @@ fn sweep_against_triangles(
 		.expanded(Vec3::splat(0.1));
 
 	let mut best: Option<SweepHit> = None;
-	let mut cb = |tri: &Triangle| {
+	let mut cb = |tri: &Triangle, active_edges: u8| {
 		let tri_shape = Shape::Triangle(*tri);
 		let limit = best.map_or(max_distance, |b| b.distance);
-		if let Some(hit) = NarrowPhase::sweep_shape(shape_a, start_pose_a, dir, limit, &tri_shape, pose_b)
-			&& best.is_none_or(|b| hit.distance < b.distance)
-		{
-			best = Some(SweepHit {
-				fraction: (hit.distance / max_distance).clamp(0.0, 1.0),
-				..hit
-			});
+		if let Some(mut hit) = NarrowPhase::sweep_shape(shape_a, start_pose_a, dir, limit, &tri_shape, pose_b) {
+			let raw_normal = hit.normal;
+			let filtered_normal =
+				NarrowPhase::filter_triangle_contact_normal(tri, pose_b, active_edges, hit.point, raw_normal);
+			if hit.distance > 0.0 && filtered_normal.dot(raw_normal) < 0.999 && dir.dot(filtered_normal) >= -1e-4 {
+				return;
+			}
+			hit.normal = filtered_normal;
+			if best.is_none_or(|b| hit.distance < b.distance) {
+				best = Some(SweepHit {
+					fraction: (hit.distance / max_distance).clamp(0.0, 1.0),
+					..hit
+				});
+			}
 		}
 	};
 	query_fn(&qaabb, &mut cb);
@@ -702,5 +723,95 @@ mod tests {
 				}
 			}
 		}
+	}
+
+	#[test]
+	fn initial_overlap_capsule_and_box_return_true_contact_normal() {
+		let wall = Shape::Box {
+			half_extents: Vec3::new(1.0, 2.0, 5.0),
+		};
+		let wall_pose = Pose::from_position(Vec3::new(1.2, 0.0, 0.0));
+
+		// Capsule overlaps wall on +X side (true B -> A normal is -X), while sweeping parallel along +Z.
+		let cap = Shape::Capsule {
+			radius: 0.35,
+			height: 1.0,
+		};
+		let cap_pose = Pose::from_position(Vec3::new(0.0, 0.0, 0.0));
+		let cap_hit = NarrowPhase::sweep_shape(&cap, &cap_pose, Vec3::Z, 5.0, &wall, &wall_pose)
+			.expect("overlapping capsule should hit at t=0");
+		assert_eq!(cap_hit.distance, 0.0);
+		assert!(
+			cap_hit.normal.x < -0.9 && cap_hit.normal.z.abs() < 0.1,
+			"expected -X normal, got {:?}",
+			cap_hit.normal
+		);
+
+		// Box overlaps wall on +X side while sweeping parallel along +Z.
+		let box_a = Shape::Box {
+			half_extents: Vec3::splat(0.35),
+		};
+		let box_hit = NarrowPhase::sweep_shape(&box_a, &cap_pose, Vec3::Z, 5.0, &wall, &wall_pose)
+			.expect("overlapping box should hit at t=0");
+		assert_eq!(box_hit.distance, 0.0);
+		assert!(
+			box_hit.normal.x < -0.9 && box_hit.normal.z.abs() < 0.1,
+			"expected -X normal, got {:?}",
+			box_hit.normal
+		);
+	}
+
+	#[test]
+	fn sweep_across_flat_mesh_and_heightfield_seams_suppresses_ghost_edges() {
+		use crate::shape::HeightfieldData;
+
+		let cap = Shape::Capsule {
+			radius: 0.35,
+			height: 1.0,
+		};
+		// Flat 4x4m quad split along diagonal at y = 0.
+		let verts = [
+			Vec3::new(-4.0, 0.0, -4.0),
+			Vec3::new(4.0, 0.0, -4.0),
+			Vec3::new(4.0, 0.0, 4.0),
+			Vec3::new(-4.0, 0.0, 4.0),
+		];
+		let inds = [0u32, 2, 1, 0, 3, 2];
+		let mesh = Shape::StaticMesh(Arc::new(StaticMeshData::new(&verts, &inds).unwrap()));
+
+		// Horizontal sweep hovering slightly above floor across diagonal seam must not snag.
+		let horiz_start = Pose::from_position(Vec3::new(-2.0, 0.855, 0.0));
+		assert!(
+			NarrowPhase::sweep_shape(&cap, &horiz_start, Vec3::X, 4.0, &mesh, &Pose::IDENTITY).is_none(),
+			"capsule sweeping horizontally across flat mesh seam must not snag"
+		);
+
+		// Downward sweep directly onto internal seam returns +Y face normal.
+		let down_hit = NarrowPhase::sweep_shape(
+			&cap,
+			&Pose::from_position(Vec3::new(0.0, 1.5, 0.0)),
+			Vec3::NEG_Y,
+			2.0,
+			&mesh,
+			&Pose::IDENTITY,
+		)
+		.expect("downward sweep onto mesh seam should hit");
+		assert!(down_hit.normal.y > 0.99, "expected +Y normal, got {:?}", down_hit.normal);
+
+		let hf = Shape::Heightfield(Arc::new(HeightfieldData::new(5, 5, 2.0, vec![0.0; 25], true)));
+		assert!(
+			NarrowPhase::sweep_shape(&cap, &horiz_start, Vec3::X, 4.0, &hf, &Pose::IDENTITY).is_none(),
+			"capsule sweeping horizontally across flat heightfield seam must not snag"
+		);
+		let hf_down = NarrowPhase::sweep_shape(
+			&cap,
+			&Pose::from_position(Vec3::new(0.0, 1.5, 0.0)),
+			Vec3::NEG_Y,
+			2.0,
+			&hf,
+			&Pose::IDENTITY,
+		)
+		.expect("downward sweep onto heightfield seam should hit");
+		assert!(hf_down.normal.y > 0.99, "expected +Y normal, got {:?}", hf_down.normal);
 	}
 }

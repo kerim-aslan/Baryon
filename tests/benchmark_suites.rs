@@ -8,7 +8,7 @@
 
 use baryon::collision::StaticMeshData;
 use baryon::math::{Pose, Quat, Vec3};
-use baryon::{BodyDesc, BodyType, JointDesc, PhysicsWorld, Shape, SimulationSettings};
+use baryon::{BodyDesc, BodyType, JointDesc, PhysicsWorld, QueryFilter, Shape, SimulationSettings};
 use std::sync::Arc;
 
 fn add_floor(world: &mut PhysicsWorld, half_w: f32) {
@@ -632,7 +632,7 @@ fn run_baryon_head_to_head_suite() {
 			w.step(dt);
 			series.push(t0.elapsed().as_secs_f64() * 1000.0);
 			if s == 59 {
-				let rt0 = Instant::now();
+				let mut rays = Vec::with_capacity(10_000);
 				for i in 0..10_000 {
 					let a = (i as f32) * 0.618_034 * std::f32::consts::TAU;
 					let from = Vec3::new(a.cos() * 16.0, 12.0 + (i % 7) as f32 * 0.5, a.sin() * 16.0);
@@ -642,11 +642,13 @@ fn run_baryon_head_to_head_suite() {
 						(((i / 13) % 13) as f32 - 6.0) * 0.6,
 					);
 					let dir = (target - from).normalize();
-					if w.raycast(from, dir, 60.0, u32::MAX).is_some() {
-						ray_hits += 1;
-					}
+					rays.push((from, dir, 60.0));
 				}
+				let mut hits = Vec::with_capacity(10_000);
+				let rt0 = Instant::now();
+				w.raycast_batch(&rays, QueryFilter::ALL, &mut hits);
 				ray_total_ms = rt0.elapsed().as_secs_f64() * 1000.0;
+				ray_hits = hits.iter().filter(|h| h.is_some()).count();
 			}
 		}
 		finish("dense_pile_1000", bodies, 0.0, series)

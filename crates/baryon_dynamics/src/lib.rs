@@ -26,9 +26,10 @@ pub use joint::{Joint, JointCommon, JointDesc, JointKind, JointKindDesc};
 #[cfg(feature = "serde")]
 pub use snapshot::WorldSnapshot;
 pub use world::{
-	AntiRollBarDesc, BodyMut, BuoyancyFluid, BuoyancySample, ContactFilter, ContactFilterContext, ContactModify,
-	ContactModifyContext, ExplosionDesc, FieldRegion, ForceFalloff, FractureOptions, FracturePiece, FractureResult,
-	GravityZoneDesc, JointMut, PhysicsWorld, QueryFilter, RadialForceFieldDesc, RaycastVehicle, RaycastVehicleDesc,
+	AntiRollBarDesc, BodyMut, BuoyancyFluid, BuoyancySample, CharacterContact, CharacterControllerConfig,
+	CharacterMoveResult, ContactFilter, ContactFilterContext, ContactModify, ContactModifyContext, ExplosionDesc,
+	FieldRegion, ForceFalloff, FractureOptions, FracturePiece, FractureResult, GravityZoneDesc, GroundState, JointMut,
+	KinematicCharacterController, PhysicsWorld, QueryFilter, RadialForceFieldDesc, RaycastVehicle, RaycastVehicleDesc,
 	SliceJointPolicy, SliceOptions, SliceResult, SolverProfile, StepProfile, TireModel, VehicleControl, WheelCastMode,
 	WheelDesc, WheelState, WindFieldDesc,
 };

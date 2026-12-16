@@ -37,10 +37,11 @@ pub mod world {
 	#[cfg(feature = "serde")]
 	pub use baryon_dynamics::WorldSnapshot;
 	pub use baryon_dynamics::{
-		AntiRollBarDesc, BodyDesc, BodyMut, BodyRecord, BodyView, BuoyancyFluid, BuoyancySample, ColliderState,
-		ContactFilter, ContactFilterContext, ContactModify, ContactModifyContext, ExplosionDesc, FieldRegion,
-		ForceFalloff, FractureOptions, FracturePiece, FractureResult, GravityZoneDesc, Joint, JointCommon, JointDesc,
-		JointKind, JointKindDesc, JointMut, PhysicsWorld, QueryFilter, RadialForceFieldDesc, RaycastVehicle,
+		AntiRollBarDesc, BodyDesc, BodyMut, BodyRecord, BodyView, BuoyancyFluid, BuoyancySample, CharacterContact,
+		CharacterControllerConfig, CharacterMoveResult, ColliderState, ContactFilter, ContactFilterContext,
+		ContactModify, ContactModifyContext, ExplosionDesc, FieldRegion, ForceFalloff, FractureOptions, FracturePiece,
+		FractureResult, GravityZoneDesc, GroundState, Joint, JointCommon, JointDesc, JointKind, JointKindDesc, JointMut,
+		KinematicCharacterController, PhysicsWorld, QueryFilter, RadialForceFieldDesc, RaycastVehicle,
 		RaycastVehicleDesc, SliceJointPolicy, SliceOptions, SliceResult, SolverProfile, StepProfile, TireModel,
 		VehicleControl, WheelCastMode, WheelDesc, WheelState, WindFieldDesc,
 	};
@@ -56,9 +57,10 @@ pub use handles::{
 	BodyHandle, BodyType, CollisionFilter, JointHandle, LockAxis, PhysicsConstants, PhysicsError, SimulationSettings,
 };
 pub use world::{
-	AntiRollBarDesc, BodyDesc, BodyMut, BodyView, BuoyancyFluid, BuoyancySample, ExplosionDesc, FieldRegion,
-	ForceFalloff, FractureOptions, FracturePiece, FractureResult, GravityZoneDesc, JointDesc, JointKind, JointKindDesc,
-	JointMut, PhysicsWorld, QueryFilter, RadialForceFieldDesc, RaycastVehicle, RaycastVehicleDesc, SliceJointPolicy,
-	SliceOptions, SliceResult, SolverProfile, StepProfile, TireModel, VehicleControl, WheelCastMode, WheelDesc,
-	WheelState, WindFieldDesc,
+	AntiRollBarDesc, BodyDesc, BodyMut, BodyView, BuoyancyFluid, BuoyancySample, CharacterContact,
+	CharacterControllerConfig, CharacterMoveResult, ExplosionDesc, FieldRegion, ForceFalloff, FractureOptions,
+	FracturePiece, FractureResult, GravityZoneDesc, GroundState, JointDesc, JointKind, JointKindDesc, JointMut,
+	KinematicCharacterController, PhysicsWorld, QueryFilter, RadialForceFieldDesc, RaycastVehicle, RaycastVehicleDesc,
+	SliceJointPolicy, SliceOptions, SliceResult, SolverProfile, StepProfile, TireModel, VehicleControl, WheelCastMode,
+	WheelDesc, WheelState, WindFieldDesc,
 };

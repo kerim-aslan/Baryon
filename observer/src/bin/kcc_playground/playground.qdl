@@ -1,0 +1,119 @@
+styles {
+  hud_big {
+    font_size: 16
+  }
+  hud_med {
+    font_size: 13
+  }
+  hud_small {
+    font_size: 12
+  }
+}
+
+root qstd::vbox {
+  spacing: 8
+  paddings: 10
+  color: "monet(SurfaceContainerLowest)"
+
+  node qstd::hbox {
+    anchor: "top-fill"
+    spacing: 10
+    paddings: 10
+    color: "monet(SurfaceContainer)"
+    corner_radius: 14
+    scrollable: true
+
+    node qstd::text {
+      text: "KCC PLAYGROUND"
+      color: "monet(Primary)"
+      font_size: 17
+    }
+
+    node qstd::text "hud_scenario" {
+      style: "hud_med"
+      text: "Stairs & Ramp"
+      color: "monet(Secondary)"
+    }
+
+    node qstd::button {
+      text: "1: Stairs"
+      variant: "tonal"
+      on_click: "ZoneStairs"
+    }
+
+    node qstd::button {
+      text: "2: Platform"
+      variant: "tonal"
+      on_click: "ZonePlatform"
+    }
+
+    node qstd::button {
+      text: "3: Push Boxes"
+      variant: "tonal"
+      on_click: "ZonePush"
+    }
+
+    node qstd::button {
+      text: "4: Crouch Tunnel"
+      variant: "tonal"
+      on_click: "ZoneCrouch"
+    }
+
+    node qstd::button {
+      text: "Crouch (C)"
+      variant: "outlined"
+      on_click: "ToggleCrouch"
+    }
+
+    node qstd::button {
+      text: "Reset (R)"
+      variant: "outlined"
+      on_click: "ResetZone"
+    }
+
+    node qstd::button "btn_pause" {
+      text: "Pause (P)"
+      variant: "filled"
+      on_click: "TogglePause"
+    }
+  }
+
+  node kcc_playground::viewport "kcc_viewport" {
+    anchor: "fill"
+    corner_radius: 14
+    border_width: 1.5
+  }
+
+  node qstd::hbox {
+    anchor: "bottom-fill"
+    spacing: 18
+    paddings: 10
+    color: "monet(SurfaceContainer)"
+    corner_radius: 14
+    scrollable: true
+
+    node qstd::text "hud_ground" {
+      style: "hud_med"
+      text: "Grounded: YES | Slope: 0.0 deg"
+      color: "monet(Primary)"
+    }
+
+    node qstd::text "hud_flags" {
+      style: "hud_med"
+      text: "StepUp: NO | Snap: NO | Pose: STAND"
+      color: "monet(OnSurface)"
+    }
+
+    node qstd::text "hud_pos" {
+      style: "hud_small"
+      text: "Pos: (0.00, 0.86, 0.00)"
+      color: "monet(OnSurfaceVariant)"
+    }
+
+    node qstd::text {
+      style: "hud_small"
+      text: "[WASD] Move | [Space] Jump | [C] Crouch | [1-4] Zones"
+      color: "monet(OnSurfaceVariant)"
+    }
+  }
+}

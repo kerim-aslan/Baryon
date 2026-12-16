@@ -7,14 +7,14 @@ license.workspace = true
 
 [workspace]
 members = [
-    "crates/baryon_math",
-    "crates/baryon_core",
-    "crates/baryon_collision",
-    "crates/baryon_dynamics",
-    "xtask",
+"crates/baryon_math",
+"crates/baryon_core",
+"crates/baryon_collision",
+"crates/baryon_dynamics",
+"xtask",
 ]
 exclude = [
-    "observer",
+"observer",
 ]
 resolver = "2"
 
@@ -56,14 +56,14 @@ baryon_dynamics = { path = "crates/baryon_dynamics" }
 default = ["parallel", "wide_simd"]
 parallel = ["baryon_dynamics/parallel"]
 wide_simd = [
-    "baryon_math/wide_simd",
-    "baryon_dynamics/wide_simd",
+"baryon_math/wide_simd",
+"baryon_dynamics/wide_simd",
 ]
 serde = [
-    "baryon_math/serde",
-    "baryon_core/serde",
-    "baryon_collision/serde",
-    "baryon_dynamics/serde",
+"baryon_math/serde",
+"baryon_core/serde",
+"baryon_collision/serde",
+"baryon_dynamics/serde",
 ]
 
 [dependencies]
@@ -111,6 +111,8 @@ workspace = true
 opt-level = 3
 lto = "fat"
 codegen-units = 1
+panic = "abort"
+strip = "symbols"
 
 [profile.bench]
 inherits = "release"

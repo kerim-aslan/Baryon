@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::BvhTree;
-use crate::body::BodyView;
+use crate::body::{BodyView, ColliderState};
 use crate::collision_system::ManifoldStore;
 use crate::joint::Joint;
 use crate::storage::BodyStorage;
-use baryon_collision::DynamicBvh;
+use baryon_collision::{DynamicBvh, Shape};
 use baryon_core::{BodyHandle, BodyType, CollisionFilter, JointHandle, Linkage, LockAxis, PhysicsError};
 use baryon_math::{Mat3, Pose, Quat, Vec3};
 use slotmap::{SecondaryMap, SlotMap};
@@ -528,6 +528,20 @@ impl<'a> BodyMut<'a> {
 		self.update_world_inertia();
 		self.sync_bvh_and_wake_neighbors();
 		Ok(())
+	}
+
+	/// Replaces the body's collision shape, increments `shape_revision`,
+	/// recalculates local and world BVH bounds, and wakes neighboring sleeping bodies.
+	pub fn set_shape(&mut self, shape: Shape) {
+		let col = &mut self.storage.colliders[self.dense];
+		let rebuilt = ColliderState::new(shape, col.filter, col.is_trigger);
+		col.shape = rebuilt.shape;
+		col.local_aabb = rebuilt.local_aabb;
+		col.bounding_radius = rebuilt.bounding_radius;
+		col.shape_revision = col.shape_revision.wrapping_add(1);
+		col.aabb_dirty = true;
+		self.storage.states[self.dense].wake();
+		self.sync_bvh_and_wake_neighbors();
 	}
 
 	/// Sets linear velocity (m/s) and wakes the body.

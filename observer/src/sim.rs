@@ -3,7 +3,7 @@
 
 use crate::render_worker::RenderSignal;
 use crate::renderer::{RenderFrameData, SlicedMeshMap};
-use crate::scenes::{SceneKind, load_scene_with_vehicle};
+use crate::scenes::{KccRig, SceneKind, load_scene_full};
 use baryon::math::{Aabb, Plane, Pose, Quat, Vec3};
 use baryon::{
 	BodyDesc, BodyHandle, BodyType, BuoyancyFluid, CollisionEvent, ExplosionDesc, FieldRegion, ForceFalloff,
@@ -234,11 +234,100 @@ pub(crate) fn compute_vehicle_autopilot(
 	}
 }
 
+fn step_kcc_rig(
+	world: &mut PhysicsWorld,
+	scene: SceneKind,
+	rig: &mut KccRig,
+	step_counter: u64,
+	dt: f32,
+	event_log: &mut VecDeque<String>,
+) {
+	rig.sim_time += dt;
+	let standing = Shape::Capsule {
+		radius: 0.35,
+		height: 1.0,
+	};
+	let crouched = Shape::Capsule {
+		radius: 0.35,
+		height: 0.3,
+	};
+
+	if let Some(pb) = rig.platform_body {
+		let px = (rig.sim_time * 1.1).sin() * 2.8;
+		let py = (rig.sim_time * 0.9).sin().mul_add(0.20, 0.42);
+		let rot = Quat::from_rotation_y(rig.sim_time * 0.75);
+		if let Ok(mut pm) = world.body_mut(pb) {
+			let _ = pm.set_pose(Pose::new(Vec3::new(px, py, 0.0), rot));
+		}
+	}
+
+	let (wish_horiz, jump) = match scene {
+		SceneKind::KccStairsAndRamp => {
+			let phase = step_counter % 440;
+			let vx = if phase < 220 { 4.2 } else { -4.2 };
+			(Vec3::new(vx, 0.0, 0.0), false)
+		}
+		SceneKind::KccMovingPlatform => {
+			let jump = step_counter % 240 == 120;
+			(Vec3::ZERO, jump)
+		}
+		SceneKind::KccPushAndCorner => {
+			let phase = step_counter % 360;
+			let vx = if phase < 240 { 3.8 } else { -2.2 };
+			(Vec3::new(vx, 0.0, 0.0), false)
+		}
+		SceneKind::KccCrouchTunnel => {
+			let phase = step_counter % 320;
+			let vx = if phase < 160 { 3.6 } else { -3.6 };
+			let x = rig.controller.position().x;
+			let near_tunnel = x.abs() < 2.6;
+			if near_tunnel && !rig.crouched {
+				if let Ok(true) = rig.controller.try_set_shape(world, crouched) {
+					rig.crouched = true;
+					push_event_log(event_log, format!("[#{step_counter}] KCC crouched (tunnel)"));
+				}
+			} else if rig.crouched {
+				if x.abs() < 1.2 && step_counter.is_multiple_of(45) {
+					if let Ok(false) = rig.controller.try_set_shape(world, standing) {
+						push_event_log(
+							event_log,
+							format!("[#{step_counter}] KCC uncrouch blocked by 1.25m ceiling"),
+						);
+					}
+				} else if !near_tunnel
+					&& let Ok(true) = rig.controller.try_set_shape(world, standing)
+				{
+					rig.crouched = false;
+					push_event_log(event_log, format!("[#{step_counter}] KCC uncrouched (clear)"));
+				}
+			}
+			(Vec3::new(vx, 0.0, 0.0), false)
+		}
+		_ => (Vec3::ZERO, false),
+	};
+
+	if rig.controller.is_grounded() {
+		rig.vy = if jump { 5.8 } else { -2.0 };
+	} else {
+		rig.vy = (-18.0_f32).mul_add(dt, rig.vy).max(-22.0);
+	}
+
+	let disp = Vec3::new(wish_horiz.x * dt, rig.vy * dt, wish_horiz.z * dt);
+	let res = rig.controller.move_character(world, disp, dt);
+	if res.stepped_up && step_counter.is_multiple_of(12) {
+		push_event_log(
+			event_log,
+			format!("[#{step_counter}] KCC step-up (y={:.2}m)", res.pose.position.y),
+		);
+	}
+}
+
 #[allow(clippy::too_many_arguments)]
 fn step_physics_world(
 	world: &mut PhysicsWorld,
 	current_scene: SceneKind,
 	active_vehicle: &mut Option<RaycastVehicle>,
+	active_kcc: &mut Option<KccRig>,
 	vehicle_autopilot: bool,
 	manual_control: VehicleControl,
 	sliced_meshes: &mut SlicedMeshMap,
@@ -254,6 +343,10 @@ fn step_physics_world(
 			| SceneKind::ForceFieldsShowcase
 			| SceneKind::VehicleTestTrack
 			| SceneKind::VehicleTerrainSlope
+			| SceneKind::KccStairsAndRamp
+			| SceneKind::KccMovingPlatform
+			| SceneKind::KccPushAndCorner
+			| SceneKind::KccCrouchTunnel
 	) {
 		*pre_step_accum += dt;
 		let fixed_dt = world.settings().fixed_time_step;
@@ -270,6 +363,9 @@ fn step_physics_world(
 				};
 				veh.set_control(ctrl);
 				let _ = veh.step(world, fixed_dt);
+			}
+			if let Some(rig) = active_kcc.as_mut() {
+				step_kcc_rig(world, current_scene, rig, *step_counter, fixed_dt, event_log);
 			}
 			world.step(fixed_dt);
 			*step_counter += 1;
@@ -406,7 +502,7 @@ pub fn spawn_physics_thread(
 		.spawn(move || {
 			let mut world = PhysicsWorld::new();
 			let mut current_scene = SceneKind::BoxStacking;
-			let mut active_vehicle = load_scene_with_vehicle(&mut world, current_scene);
+			let (mut active_vehicle, mut active_kcc) = load_scene_full(&mut world, current_scene);
 			let mut vehicle_autopilot = true;
 			let mut manual_vehicle_control = VehicleControl::default();
 
@@ -433,8 +529,9 @@ pub fn spawn_physics_thread(
 			               is_paused: bool,
 			               log: &VecDeque<String>,
 			               veh: Option<&RaycastVehicle>,
+			               kcc: Option<&KccRig>,
 			               autopilot: bool| {
-				let snap = Arc::new(RenderFrameData::from_world_with_vehicle(
+				let mut frame = RenderFrameData::from_world_with_vehicle(
 					w,
 					meshes,
 					sc,
@@ -442,7 +539,11 @@ pub fn spawn_physics_thread(
 					log.iter().cloned().collect(),
 					veh,
 					autopilot,
-				));
+				);
+				if let Some(rig) = kcc {
+					frame.attach_kcc(&rig.controller);
+				}
+				let snap = Arc::new(frame);
 				if let Ok(mut guard) = latest_frame.lock() {
 					*guard = snap;
 				}
@@ -461,6 +562,7 @@ pub fn spawn_physics_thread(
 				paused,
 				&event_log,
 				active_vehicle.as_ref(),
+				active_kcc.as_ref(),
 				vehicle_autopilot,
 			);
 
@@ -515,6 +617,7 @@ pub fn spawn_physics_thread(
 								&mut world,
 								current_scene,
 								&mut active_vehicle,
+								&mut active_kcc,
 								vehicle_autopilot,
 								manual_vehicle_control,
 								&mut sliced_meshes,
@@ -526,7 +629,9 @@ pub fn spawn_physics_thread(
 							state_mutated = true;
 						}
 						PhysicsCommand::ResetScene => {
-							active_vehicle = load_scene_with_vehicle(&mut world, current_scene);
+							let (v, k) = load_scene_full(&mut world, current_scene);
+							active_vehicle = v;
+							active_kcc = k;
 							apply_initial_bullet_speed(&mut world, current_scene, bullet_speed);
 							event_log.clear();
 							sliced_meshes.clear();
@@ -550,7 +655,9 @@ pub fn spawn_physics_thread(
 						}
 						PhysicsCommand::SelectScene(scene) => {
 							current_scene = scene;
-							active_vehicle = load_scene_with_vehicle(&mut world, current_scene);
+							let (v, k) = load_scene_full(&mut world, current_scene);
+							active_vehicle = v;
+							active_kcc = k;
 							apply_initial_bullet_speed(&mut world, current_scene, bullet_speed);
 							event_log.clear();
 							sliced_meshes.clear();
@@ -847,6 +954,7 @@ pub fn spawn_physics_thread(
 								&mut world,
 								current_scene,
 								&mut active_vehicle,
+								&mut active_kcc,
 								vehicle_autopilot,
 								manual_vehicle_control,
 								&mut sliced_meshes,
@@ -868,6 +976,7 @@ pub fn spawn_physics_thread(
 						paused,
 						&event_log,
 						active_vehicle.as_ref(),
+						active_kcc.as_ref(),
 						vehicle_autopilot,
 					);
 				}

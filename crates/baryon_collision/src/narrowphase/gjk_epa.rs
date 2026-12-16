@@ -243,8 +243,114 @@ fn closest_point_on_tetrahedron_to_origin(a: Vec3, b: Vec3, c: Vec3, d: Vec3) ->
 	Some((best, u, v, w, x))
 }
 
+fn closest_point_segment_aabb(l0: Vec3, l1: Vec3, h: Vec3) -> (Vec3, Vec3) {
+	let d = l1 - l0;
+	let mut breaks = [0.0_f32; 8];
+	breaks[0] = 0.0;
+	breaks[1] = 1.0;
+	let mut count = 2usize;
+
+	for axis in 0..3 {
+		let da = d[axis];
+		if da.abs() > 1e-8 {
+			let inv = da.recip();
+			for bound in [-h[axis], h[axis]] {
+				let t = (bound - l0[axis]) * inv;
+				if t > 1e-6 && t < 1.0 - 1e-6 && count < breaks.len() {
+					breaks[count] = t;
+					count += 1;
+				}
+			}
+		}
+	}
+
+	breaks[..count].sort_by(f32::total_cmp);
+
+	let mut best_d2 = f32::INFINITY;
+	let mut best_seg = l0;
+	let mut best_box = l0.clamp(-h, h);
+
+	for i in 0..(count - 1) {
+		let ta = breaks[i];
+		let tb = breaks[i + 1];
+		if tb - ta < 1e-8 && i > 0 {
+			continue;
+		}
+		let tm = 0.5 * (ta + tb);
+		let pm = l0 + d * tm;
+		let mut num = 0.0_f32;
+		let mut den = 0.0_f32;
+		for axis in 0..3 {
+			if pm[axis] < -h[axis] {
+				num += (l0[axis] + h[axis]) * d[axis];
+				den += d[axis] * d[axis];
+			} else if pm[axis] > h[axis] {
+				num += (l0[axis] - h[axis]) * d[axis];
+				den += d[axis] * d[axis];
+			}
+		}
+		let t_star = if den > 1e-12 {
+			(-num / den).clamp(ta, tb)
+		} else {
+			tm
+		};
+		let seg = l0 + d * t_star;
+		let bx = seg.clamp(-h, h);
+		let d2 = (seg - bx).length_squared();
+		if d2 < best_d2 {
+			best_d2 = d2;
+			best_seg = seg;
+			best_box = bx;
+		}
+	}
+
+	(best_seg, best_box)
+}
+
+fn capsule_box_distance(
+	radius: f32,
+	height: f32,
+	cap_pose: &Pose,
+	half_extents: Vec3,
+	box_pose: &Pose,
+) -> (f32, Vec3, Vec3) {
+	let axis_w = cap_pose.orientation * Vec3::Y;
+	let half_h = 0.5 * height;
+	let p0_w = cap_pose.position - axis_w * half_h;
+	let p1_w = cap_pose.position + axis_w * half_h;
+
+	let inv_box_rot = box_pose.orientation.conjugate();
+	let l0 = inv_box_rot * (p0_w - box_pose.position);
+	let l1 = inv_box_rot * (p1_w - box_pose.position);
+
+	let (best_seg, best_box) = closest_point_segment_aabb(l0, l1, half_extents);
+	let seg_w = box_pose.position + box_pose.orientation * best_seg;
+	let box_w = box_pose.position + box_pose.orientation * best_box;
+	let diff = seg_w - box_w;
+	let d = diff.length();
+	if d > 1e-8 {
+		let sep = (d - radius).max(0.0);
+		let n = diff / d;
+		(sep, seg_w - n * radius, box_w)
+	} else {
+		let mut best_axis = 0usize;
+		let mut min_pen = f32::INFINITY;
+		for axis in 0..3 {
+			let pen = half_extents[axis] - best_seg[axis].abs();
+			if pen < min_pen {
+				min_pen = pen;
+				best_axis = axis;
+			}
+		}
+		let mut local_n = Vec3::ZERO;
+		local_n[best_axis] = if best_seg[best_axis] >= 0.0 { 1.0 } else { -1.0 };
+		let n = box_pose.orientation * local_n;
+		(0.0, seg_w - n * radius, box_w)
+	}
+}
+
 fn gjk_distance_impl(shape_a: &Shape, pose_a: &Pose, shape_b: &Shape, pose_b: &Pose) -> (f32, Vec3, Vec3) {
-	// Exact analytical fast-paths for Sphere vs Sphere and Sphere vs Box (avoids GJK simplex cancellation on high-aspect boxes).
+	// Exact analytical fast-paths for Sphere/Capsule/Box pairs (avoids GJK simplex cancellation on high-aspect boxes).
 	match (shape_a, shape_b) {
 		(Shape::Sphere { radius: ra }, Shape::Sphere { radius: rb }) => {
 			let diff = pose_a.position - pose_b.position;
@@ -272,6 +378,13 @@ fn gjk_distance_impl(shape_a: &Shape, pose_a: &Pose, shape_b: &Shape, pose_b: &P
 			let sep = (d - *radius).max(0.0);
 			let n = if d > 1e-8 { diff / d } else { Vec3::Y };
 			return (sep, closest_a, pose_b.position + n * *radius);
+		}
+		(Shape::Capsule { radius, height }, Shape::Box { half_extents }) => {
+			return capsule_box_distance(*radius, *height, pose_a, *half_extents, pose_b);
+		}
+		(Shape::Box { half_extents }, Shape::Capsule { radius, height }) => {
+			let (sep, p_cap, p_box) = capsule_box_distance(*radius, *height, pose_b, *half_extents, pose_a);
+			return (sep, p_box, p_cap);
 		}
 		// SAT-based Box vs Box: iterative GJK diverges on high-aspect-ratio rotated boxes
 		// because the initial simplex vertex lands on a far corner of the Minkowski difference,
