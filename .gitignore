@@ -16,8 +16,6 @@ Thumbs.db
 /benchmarks/
 /tests/peel_*.rs
 /tests/benchmark_suites.rs
-/benchmarks
-/benches
 *.csv
 *.zip
 *.exe

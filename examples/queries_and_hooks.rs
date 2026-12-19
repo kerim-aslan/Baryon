@@ -31,7 +31,7 @@ impl ContactModify for ConveyorBelt {
 		if ctx.manifold.body_a == self.belt_id || ctx.manifold.body_b == self.belt_id {
 			let sign = if ctx.manifold.body_a == self.belt_id { -1.0 } else { 1.0 };
 			ctx.manifold.tangent_velocity = Vec3::new(self.speed_x * sign, 0.0, 0.0);
-			ctx.manifold.friction_override = Some(0.95);
+			ctx.manifold.set_friction_override(Some(0.95));
 		}
 		true
 	}

@@ -45,9 +45,9 @@ struct OverrideMaterialModify {
 
 impl ContactModify for OverrideMaterialModify {
 	fn modify_contacts(&self, ctx: &mut ContactModifyContext<'_>) -> bool {
-		ctx.manifold.friction_override = self.friction;
-		ctx.manifold.restitution_override = self.restitution;
-		ctx.manifold.rolling_friction_override = self.rolling_friction;
+		ctx.manifold.set_friction_override(self.friction);
+		ctx.manifold.set_restitution_override(self.restitution);
+		ctx.manifold.set_rolling_friction_override(self.rolling_friction);
 		ctx.manifold.tangent_velocity = self.tangent_velocity;
 		self.accept
 	}

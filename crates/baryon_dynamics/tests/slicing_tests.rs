@@ -364,7 +364,8 @@ fn sliced_convex_hulls_rest_without_sinking_or_jitter() {
 	for bh in [res.positive_body, res.negative_body] {
 		let v = world.body(bh).unwrap();
 		let min_y = match &v.collider.shape {
-			Shape::ConvexHull { vertices } => vertices
+			Shape::ConvexHull(hull) => hull
+				.vertices()
 				.iter()
 				.map(|&p| v.pose.transform_point(p).y)
 				.fold(f32::INFINITY, f32::min),
@@ -504,7 +505,8 @@ fn slicing_showcase_five_consecutive_slices_stay_stable_and_finite() {
 					awake_cnt += 1;
 				}
 				let min_y = match &v.collider.shape {
-					Shape::ConvexHull { vertices } => vertices
+					Shape::ConvexHull(hull) => hull
+						.vertices()
 						.iter()
 						.map(|&p| v.pose.transform_point(p).y)
 						.fold(f32::INFINITY, f32::min),

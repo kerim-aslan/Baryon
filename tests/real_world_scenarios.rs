@@ -275,7 +275,7 @@ fn s4_factory_conveyor_belt_and_selective_gate() {
 			if ctx.manifold.body_a == self.belt || ctx.manifold.body_b == self.belt {
 				let sign = if ctx.manifold.body_a == self.belt { -1.0 } else { 1.0 };
 				ctx.manifold.tangent_velocity = Vec3::new(4.5 * sign, 0.0, 0.0);
-				ctx.manifold.friction_override = Some(0.95);
+				ctx.manifold.set_friction_override(Some(0.95));
 			}
 			true
 		}
@@ -518,7 +518,7 @@ fn s7_pinball_table_ccd_bumpers_and_triggers() {
 	impl ContactModify for BumperRestitutionModify {
 		fn modify_contacts(&self, ctx: &mut ContactModifyContext<'_>) -> bool {
 			if ctx.manifold.body_a == self.bumper || ctx.manifold.body_b == self.bumper {
-				ctx.manifold.restitution_override = Some(0.95);
+				ctx.manifold.set_restitution_override(Some(0.95));
 			}
 			true
 		}
