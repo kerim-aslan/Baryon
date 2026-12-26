@@ -2,9 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::{Pose, Ray, Vec3};
-use core::simd::cmp::SimdPartialOrd;
-use core::simd::f32x4;
-use core::simd::num::SimdFloat;
+use crate::lanes::*;
 
 /// Axis-aligned bounding box in 3D space.
 #[repr(C)]

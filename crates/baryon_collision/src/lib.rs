@@ -5,7 +5,6 @@
 //! contact generation, contact manifolds, and spatial queries for Baryon.
 
 #![forbid(unsafe_code)]
-#![feature(likely_unlikely)]
 
 /// Exact submerged volume and center-of-buoyancy queries for convex and compound shapes.
 pub mod buoyancy;

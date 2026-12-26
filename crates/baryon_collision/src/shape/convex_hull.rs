@@ -4,7 +4,7 @@
 use super::{MAX_SUPPORTING_FACE_VERTS, SupportingFace};
 use baryon_core::PhysicsError;
 use baryon_math::{Aabb, F32x8, Mat3, Pose, Ray, Vec3, try_inverse_mat3, try_normalize_vec3};
-use core::hint::unlikely;
+use baryon_math::hint::unlikely;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 

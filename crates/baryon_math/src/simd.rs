@@ -5,12 +5,8 @@
 //! backed by nightly `core::simd` (`portable_simd`).
 
 use crate::Vec3;
+use crate::lanes::*;
 use core::ops::{Add, AddAssign, BitAnd, BitOr, Div, Mul, MulAssign, Neg, Not, Sub, SubAssign};
-use core::simd::Select;
-use core::simd::cmp::{SimdPartialEq, SimdPartialOrd};
-use core::simd::num::SimdFloat;
-use core::simd::{f32x4, f32x8, mask32x4, mask32x8, simd_swizzle};
-use std::simd::StdFloat;
 
 /// Four-lane SIMD boolean mask produced by [`F32x4`] comparisons.
 #[derive(Copy, Clone, Debug)]

@@ -2,11 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::{DVec3, Mat3, Vec3};
-use core::hint::{likely, unlikely};
+use crate::lanes::*;
+use crate::hint::{likely, unlikely};
 use core::ops::{Mul, Neg};
-use core::simd::cmp::SimdPartialOrd;
-use core::simd::num::SimdFloat;
-use core::simd::{f32x4, simd_swizzle};
 
 /// Unit quaternion representing a 3D rotation in `f32`.
 #[repr(C)]

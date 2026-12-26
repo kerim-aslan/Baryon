@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::{DVec3, Quat, Vec3, Vec3A};
+use crate::lanes::*;
 use core::ops::{Add, Mul, Sub};
-use core::simd::{f32x4, simd_swizzle};
 
 /// Column-major 3x3 `f32` matrix.
 #[repr(C)]

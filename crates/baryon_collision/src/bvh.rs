@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use baryon_math::{Aabb, Ray, Vec3, Vec3x4, Vec3x8};
-use core::hint::likely;
+use baryon_math::hint::likely;
 
 const NONE: u32 = u32::MAX;
 const LEAF_TAG: u32 = 1u32 << 31;

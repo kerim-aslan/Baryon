@@ -7,7 +7,7 @@ use crate::query::DepenetrationHit;
 use crate::shape::{Shape, Triangle};
 use baryon_core::BodyHandle;
 use baryon_math::{Aabb, Pose, Vec3};
-use core::hint::unlikely;
+use baryon_math::hint::unlikely;
 
 impl NarrowPhase {
 	/// Computes the minimum translation vector (MTD) contact separating overlapping `shape_a`

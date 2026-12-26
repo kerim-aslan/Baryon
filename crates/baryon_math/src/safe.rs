@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::{DQuat, Mat3, Quat, Vec3};
-use core::hint::{likely, unlikely};
+use crate::hint::{likely, unlikely};
 
 /// Normalizes a `Vec3` safely, returning `None` if zero-length or non-finite.
 #[inline]

@@ -4,7 +4,7 @@
 use crate::storage::BodyStorage;
 use baryon_core::{BodyState, BodyType, LockAxis, MassPropsCold, MassPropsHot, MotionCold, MotionHot};
 use baryon_math::{DVec3, F32x4, F32x8, Pose, Vec3, Vec3x4, Vec3x8, integrate_quat_delta};
-use core::hint::{likely, unlikely};
+use baryon_math::hint::{likely, unlikely};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 

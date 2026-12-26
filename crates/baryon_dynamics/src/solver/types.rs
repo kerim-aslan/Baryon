@@ -13,7 +13,7 @@ use crate::joint::Joint;
 use baryon_core::{BodyHandle, BodyState, BodyType, JointHandle, LockAxis, MassPropsCold, MassPropsHot, Material, MotionHot, PhysicsConstants};
 use baryon_math::{Mat3, Pose, Quat, SymMat3, Vec3, integrate_quat_delta};
 use bumpalo::Bump;
-use core::hint::unlikely;
+use baryon_math::hint::unlikely;
 #[cfg(feature = "parallel")]
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use rustc_hash::FxHashMap;

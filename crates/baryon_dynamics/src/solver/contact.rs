@@ -14,7 +14,7 @@ use baryon_core::PhysicsConstants;
 use baryon_math::{
 	F32x4, F32x8, Mask32x4, Mask32x8, Pose, Quat, SymMat3, Vec3, Vec3x4, Vec3x8, integrate_quat_delta,
 };
-use core::hint::{likely, unlikely};
+use baryon_math::hint::{likely, unlikely};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prestep_contact(

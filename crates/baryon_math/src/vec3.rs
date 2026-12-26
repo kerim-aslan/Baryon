@@ -2,10 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::{Vec2, Vec4};
-use core::hint::{likely, unlikely};
+use crate::lanes::*;
+use crate::hint::{likely, unlikely};
 use core::ops::{Add, AddAssign, Div, DivAssign, Index, IndexMut, Mul, MulAssign, Neg, Sub, SubAssign};
-use core::simd::num::SimdFloat;
-use core::simd::{f32x4, simd_swizzle};
 
 /// Three-dimensional `f32` vector.
 #[repr(C)]

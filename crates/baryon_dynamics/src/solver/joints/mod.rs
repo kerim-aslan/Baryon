@@ -12,7 +12,7 @@ use crate::events::JointBreakEvent;
 use crate::joint::{Joint, JointKind};
 use baryon_core::{BodyHandle, JointHandle, LockAxis, MassPropsCold};
 use baryon_math::{Mat3, Pose, Quat, SymMat3, Vec3, solve_sym3, try_inverse_mat3, try_normalize_vec3};
-use core::hint::likely;
+use baryon_math::hint::likely;
 
 #[cfg(feature = "parallel")]
 use super::types::{AtomicSolverVel, NgsPair};

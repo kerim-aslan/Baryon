@@ -4,7 +4,7 @@
 use super::{ACTIVE_EDGE_01, ACTIVE_EDGE_12, ACTIVE_EDGE_20, ACTIVE_EDGES_ALL, Triangle, is_convex_dihedral};
 use baryon_core::PhysicsError;
 use baryon_math::{Aabb, F32x4, Mask32x4, Vec3, Vec3x4, Vec3x8, try_normalize_vec3};
-use core::hint::{likely, unlikely};
+use baryon_math::hint::{likely, unlikely};
 use std::collections::BTreeMap;
 
 type QuantizedEdgeKey = ([i64; 3], [i64; 3]);

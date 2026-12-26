@@ -4,10 +4,11 @@
 //! Zero-dependency deterministic 3D math library for the Baryon physics engine.
 
 #![forbid(unsafe_code)]
-#![feature(portable_simd)]
-#![feature(likely_unlikely)]
+#![cfg_attr(portable_simd_gate, feature(portable_simd))]
 
 mod aabb;
+pub mod hint;
+mod lanes;
 mod mat3;
 mod mat4;
 mod plane;
